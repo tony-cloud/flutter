@@ -100,24 +100,16 @@ String signHardenedShorebirdYaml(
     );
   }
   final developmentExceptions = compiled[kShorebirdSecurityDevelopmentExceptionsKey] == true;
-  final ShorebirdReleaseTrust trust = loadShorebirdReleaseTrust(environment, fileSystem);
-  if (trust.development && !developmentExceptions) {
-    throw const FormatException(
-      'The release root is the DEVELOPMENT-ONLY root, whose private key is public; only a '
-      'development build ($kShorebirdSecurityDevelopmentExceptionsEnvVar=true) may use it',
-    );
-  }
-  final ShorebirdBuildManifestSigner signer = _manifestSigner(
+  final (
+    ShorebirdReleaseTrust trust,
+    ShorebirdBuildManifestSigner signer,
+  ) = _loadManifestSigningInputs(
     environment,
     fileSystem,
-    runSigner ?? _runSigner,
+    developmentExceptions: developmentExceptions,
+    runSigner: runSigner ?? _runSigner,
+    now: (clock ?? DateTime.now)().toUtc(),
   );
-  final DateTime now = (clock ?? DateTime.now)().toUtc();
-  try {
-    trust.roleKey(ShorebirdSigningRole.buildManifest, signer.keyId, at: now);
-  } on ShorebirdReleaseTrustException catch (error) {
-    throw FormatException('The build-manifest signer is not authorized: $error');
-  }
   final String output = appendShorebirdBuildManifest(
     text.endsWith('\n') ? text : '$text\n',
     signer: signer,
@@ -152,6 +144,52 @@ String signHardenedShorebirdYaml(
         .writeAsStringSync(shorebirdCanonicalJson(record), flush: true);
   }
   return output;
+}
+
+/// Checks production release trust and signer authorization before a build.
+/// An external signer's configured key ID is checked without invoking it.
+void validateShorebirdReleaseTrustForBuild({
+  required Map<String, String> environment,
+  required FileSystem fileSystem,
+  required DateTime now,
+}) {
+  final String? development = environment[kShorebirdSecurityDevelopmentExceptionsEnvVar];
+  if (development != null && development != 'false') {
+    throw const FormatException(
+      'Production releases require $kShorebirdSecurityDevelopmentExceptionsEnvVar '
+      'to be unset or false',
+    );
+  }
+  _loadManifestSigningInputs(
+    environment,
+    fileSystem,
+    developmentExceptions: false,
+    runSigner: _runSigner,
+    now: now,
+  );
+}
+
+(ShorebirdReleaseTrust, ShorebirdBuildManifestSigner) _loadManifestSigningInputs(
+  Map<String, String> environment,
+  FileSystem fileSystem, {
+  required bool developmentExceptions,
+  required String Function(List<String> argv) runSigner,
+  required DateTime now,
+}) {
+  final ShorebirdReleaseTrust trust = loadShorebirdReleaseTrust(environment, fileSystem);
+  if (trust.development && !developmentExceptions) {
+    throw const FormatException(
+      'The release root is the DEVELOPMENT-ONLY root, whose private key is public; only a '
+      'development build ($kShorebirdSecurityDevelopmentExceptionsEnvVar=true) may use it',
+    );
+  }
+  final ShorebirdBuildManifestSigner signer = _manifestSigner(environment, fileSystem, runSigner);
+  try {
+    trust.roleKey(ShorebirdSigningRole.buildManifest, signer.keyId, at: now);
+  } on ShorebirdReleaseTrustException catch (error) {
+    throw FormatException('The build-manifest signer is not authorized: $error');
+  }
+  return (trust, signer);
 }
 
 ShorebirdBuildManifestSigner _manifestSigner(

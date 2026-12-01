@@ -133,12 +133,14 @@ void main() {
     String platform, {
     ShorebirdExpectedPolicy? policy,
     Set<String>? record,
+    DateTime? verificationTime,
   }) => verifyShorebirdReleaseArtifact(
     fileSystem: fs,
     artifactPath: path,
     platform: platform,
     expected: policy ?? expected(),
     recordManifests: record,
+    verificationTime: verificationTime,
   );
 
   Matcher refusedWith(String code) => throwsA(
@@ -194,6 +196,18 @@ void main() {
         () => verify('/bundle', 'linux', record: <String>{'00' * 32}),
         refusedWith('artifact_not_recorded'),
       );
+    });
+
+    test('publication refuses a bundle whose trust expired after signing', () {
+      expect(
+        verify('/bundle', 'linux', verificationTime: DateTime.utc(2027, 3)).manifests,
+        hasLength(1),
+      );
+      expect(
+        () => verify('/bundle', 'linux', verificationTime: DateTime.utc(2037)),
+        refusedWith('trust_expired'),
+      );
+      expect(verify('/bundle', 'linux').manifests, hasLength(1));
     });
 
     test('a tampered YAML is refused', () {

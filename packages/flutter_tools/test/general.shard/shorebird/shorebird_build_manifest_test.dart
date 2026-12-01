@@ -519,6 +519,48 @@ void main() {
       isA<FormatException>().having((FormatException e) => e.message, 'message', contains(text)),
     );
 
+    test('production trust preflight verifies the delegated key without running the signer', () {
+      final Map<String, String> external = env(<String, String>{
+        kShorebirdBuildManifestSignerEnvVar: '/missing/signer',
+        kShorebirdBuildManifestSignerKeyIdEnvVar: fixtures.keyId(_seed),
+      })..remove(kShorebirdBuildManifestSigningKeyEnvVar);
+      void preflight(Map<String, String> environment, DateTime now) =>
+          validateShorebirdReleaseTrustForBuild(environment: environment, fileSystem: fs, now: now);
+
+      preflight(env(), clock());
+      preflight(external, clock());
+      expect(() => preflight(external, DateTime.utc(2037)), refusedWith('trust_expired'));
+      expect(
+        () => preflight(<String, String>{
+          ...external,
+          kShorebirdBuildManifestSignerKeyIdEnvVar: fixtures.keyId(fixtures.catalogSeed),
+        }, clock()),
+        refusedWith('manifest_signer_role'),
+      );
+      expect(
+        () => preflight(<String, String>{
+          ...external,
+          kShorebirdReleaseMinDelegationsVersionEnvVar: '2',
+        }, clock()),
+        refusedWith('trust_rollback'),
+      );
+      expect(
+        () => preflight(<String, String>{
+          ...external,
+          kShorebirdSecurityDevelopmentExceptionsEnvVar: 'true',
+        }, clock()),
+        refusedWith('Production releases require'),
+      );
+      writeTrust(fixtures.kDevelopmentBundle);
+      expect(
+        () => preflight(<String, String>{
+          ...external,
+          kShorebirdReleaseRootEnvVar: fixtures.kDevelopmentRootPin,
+        }, clock()),
+        refusedWith('DEVELOPMENT-ONLY'),
+      );
+    });
+
     test('binds the engine module the build packages', () {
       update(env(), TargetPlatform.linux_x64);
       final String text = fs.file('/shorebird.yaml').readAsStringSync();

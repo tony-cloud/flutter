@@ -9,6 +9,7 @@ import '../base/file_system.dart';
 import '../globals.dart' as globals;
 import '../runner/flutter_command.dart';
 import 'shorebird_release_artifact.dart';
+import 'shorebird_yaml.dart';
 
 /// `flutter shorebird-verify-artifact` (hidden): re-verifies the final
 /// distributable of a hardened release against the toolchain's compiled
@@ -16,11 +17,18 @@ import 'shorebird_release_artifact.dart';
 /// build and before uploading anything, with the same hardened environment
 /// it passed to `flutter build`.
 ///
-/// Prints a JSON report on success; exits non-zero with the gate code
-/// otherwise.
+/// With `--trust-only`, it checks signing trust before the build.
+///
+/// Artifact mode prints a JSON report on success. Failure exits with a
+/// non-zero status and the gate code.
 class ShorebirdVerifyArtifactCommand extends FlutterCommand {
   ShorebirdVerifyArtifactCommand() {
     argParser
+      ..addFlag(
+        'trust-only',
+        negatable: false,
+        help: 'Validate release trust and signer authorization before a build.',
+      )
       ..addOption('artifact', help: 'The distributable: a file (.aab, .apk, .ipa) or a directory.')
       ..addOption('platform', allowed: kShorebirdVerifiablePlatforms)
       ..addMultiOption(
@@ -33,7 +41,8 @@ class ShorebirdVerifyArtifactCommand extends FlutterCommand {
   final String name = 'shorebird-verify-artifact';
 
   @override
-  final String description = 'Re-verify the build manifest of a hardened Shorebird release.';
+  final String description =
+      'Verify signing trust or the build manifest of a hardened Shorebird release.';
 
   @override
   bool get hidden => true;
@@ -51,6 +60,25 @@ class ShorebirdVerifyArtifactCommand extends FlutterCommand {
   Future<FlutterCommandResult> runCommand() async {
     final String? artifact = stringArg('artifact');
     final String? platform = stringArg('platform');
+    if (boolArg('trust-only')) {
+      if (artifact != null || platform != null || argResults!.wasParsed('record-manifest')) {
+        throwToolExit('--trust-only cannot be combined with artifact options', exitCode: 64);
+      }
+      final Map<String, String> environment = globals.platform.environment;
+      try {
+        ShorebirdExpectedPolicy.fromEnvironment(environment);
+        validateShorebirdReleaseTrustForBuild(
+          environment: environment,
+          fileSystem: globals.fs,
+          now: DateTime.now().toUtc(),
+        );
+      } on FormatException catch (error) {
+        throwToolExit('Hardened release trust verification failed: ${error.message}', exitCode: 1);
+      } on FileSystemException catch (error) {
+        throwToolExit('Hardened release trust verification failed: $error', exitCode: 1);
+      }
+      return FlutterCommandResult.success();
+    }
     if (artifact == null || platform == null) {
       throwToolExit('--artifact and --platform are required', exitCode: 64);
     }
@@ -62,6 +90,7 @@ class ShorebirdVerifyArtifactCommand extends FlutterCommand {
         platform: platform,
         expected: ShorebirdExpectedPolicy.fromEnvironment(globals.platform.environment),
         recordManifests: record.isEmpty ? null : record.toSet(),
+        verificationTime: DateTime.now().toUtc(),
       );
       globals.printStatus(jsonEncode(report.toJson()));
     } on ShorebirdArtifactVerificationException catch (error) {

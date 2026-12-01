@@ -9,11 +9,11 @@
 /// `shorebird.yaml`, before Gradle, Xcode or the CLI package the app. This
 /// library opens what is actually distributed (an app bundle, APK, IPA,
 /// xcarchive, `.app`, Windows or Linux bundle, or an xcframework directory)
-/// and checks, with the updater's rules and without a clock, that every
+/// and checks, with the updater's rules, that every
 /// bundled `shorebird.yaml`:
 ///
 /// 1. ends in exactly one manifest line, which chains to the compiled
-///    release root and is signed by a current `build-manifest` delegate;
+///    release root and is signed by a `build-manifest` delegate;
 /// 2. declares the toolchain's profile, contract, toolchain ID, development
 ///    setting and diversification profile, in the YAML and in the manifest;
 /// 3. is the byte sequence the manifest's `config_sha256` covers; and
@@ -146,10 +146,13 @@ const _kManifestPrefix = 'shorebird_build_manifest: ';
 /// Verifies the manifest of one bundled hardened `shorebird.yaml` [text]
 /// with the updater gate's order and rules (§9.4, §10.5, §11.6), except the
 /// module and package identity checks, which need the packaged binaries.
+/// [verificationTime] checks whether trust and the delegated signer are
+/// current for publication. Omit it for offline inspection.
 ShorebirdVerifiedManifest verifyShorebirdBuildManifest(
   String text,
-  ShorebirdExpectedPolicy expected,
-) {
+  ShorebirdExpectedPolicy expected, {
+  DateTime? verificationTime,
+}) {
   if (text.contains('\r')) {
     _fail('manifest_malformed', 'the YAML contains a carriage return');
   }
@@ -190,6 +193,12 @@ ShorebirdVerifiedManifest verifyShorebirdBuildManifest(
   } on ShorebirdReleaseTrustException catch (error) {
     _fail(error.code, error.message);
   }
+  if (trust.development && !expected.developmentExceptions) {
+    _fail(
+      'trust_development',
+      'a production artifact cannot use the DEVELOPMENT-ONLY release root',
+    );
+  }
   final Object? decoded;
   try {
     decoded = jsonDecode(utf8.decode(manifestBytes));
@@ -201,7 +210,11 @@ ShorebirdVerifiedManifest verifyShorebirdBuildManifest(
   }
   final List<int> key;
   try {
-    key = trust.roleKey(ShorebirdSigningRole.buildManifest, decoded['signer_key_id']! as String);
+    key = trust.roleKey(
+      ShorebirdSigningRole.buildManifest,
+      decoded['signer_key_id']! as String,
+      at: verificationTime,
+    );
   } on ShorebirdReleaseTrustException catch (error) {
     _fail(error.code, error.message);
   }
@@ -406,13 +419,15 @@ class ShorebirdArtifactReport {
 /// Re-verifies the distributable at [artifactPath] for [platform] (one of
 /// [kShorebirdVerifiablePlatforms]). [recordManifests], when given, are the
 /// `manifest_sha256` values of the release record the CLI stores; every
-/// bundled manifest must be one of them.
+/// bundled manifest must be one of them. Provide [verificationTime] for
+/// publication to check the current trust and signer validity windows.
 ShorebirdArtifactReport verifyShorebirdReleaseArtifact({
   required FileSystem fileSystem,
   required String artifactPath,
   required String platform,
   required ShorebirdExpectedPolicy expected,
   Set<String>? recordManifests,
+  DateTime? verificationTime,
 }) {
   if (!kShorebirdVerifiablePlatforms.contains(platform)) {
     _fail('artifact_unsupported', 'cannot re-verify $platform distributables');
@@ -439,7 +454,7 @@ ShorebirdArtifactReport verifyShorebirdReleaseArtifact({
     }
     final ShorebirdVerifiedManifest manifest;
     try {
-      manifest = verifyShorebirdBuildManifest(text, expected);
+      manifest = verifyShorebirdBuildManifest(text, expected, verificationTime: verificationTime);
     } on ShorebirdArtifactVerificationException catch (error) {
       _fail(error.code, '${yaml.path}: ${error.message}');
     }
