@@ -49,6 +49,17 @@ IF NOT EXIST "%cache_dir%" (
   EXIT 1
 )
 
+REM Verify hardened SDK members before the caller executes Dart.
+SET bootstrap_args=
+IF DEFINED SHOREBIRD_FLUTTER_DART_ONLY SET bootstrap_args=-DartOnly
+%powershell_executable% -NoProfile -ExecutionPolicy Bypass -File "%FLUTTER_ROOT%\bin\internal\shorebird_flutter_bootstrap.ps1" %bootstrap_args%
+IF "%ERRORLEVEL%" EQU "0" (
+  ENDLOCAL
+  SET SHOREBIRD_FLUTTER_SOURCE=1
+  EXIT /B 0
+)
+IF NOT "%ERRORLEVEL%" EQU "3" EXIT /B %ERRORLEVEL%
+
 :acquire_lock
 2>NUL (
   REM "3" is now stderr because of "2>NUL".

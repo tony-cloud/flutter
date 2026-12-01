@@ -18,6 +18,176 @@ import '../../src/fake_process_manager.dart';
 import '../../src/fakes.dart';
 
 void main() {
+  group('managed Gradle entry', () {
+    late FileSystem fileSystem;
+    late String? previousRoot;
+    late Directory android;
+    late FlutterProject project;
+    late File cachedGradle;
+    late File hostGradle;
+
+    setUp(() {
+      previousRoot = Cache.flutterRoot;
+      Cache.flutterRoot = '/managed/identity/darwin-arm64/flutter';
+      fileSystem = MemoryFileSystem.test();
+      fileSystem.file('${Cache.flutterRoot}/bin/internal/shorebird_install.tsv')
+        ..createSync(recursive: true)
+        ..writeAsStringSync('fixture');
+      cachedGradle = fileSystem.file(
+        '${Cache.flutterRoot}/bin/cache/artifacts/gradle_wrapper/gradlew',
+      )..createSync(recursive: true);
+      hostGradle = fileSystem.file('/host/gradle/bin/gradle')..createSync(recursive: true);
+      android = fileSystem.directory('/project/android')..createSync(recursive: true);
+      project = FlutterProject.fromDirectoryTest(android.parent);
+    });
+
+    tearDown(() {
+      Cache.flutterRoot = previousRoot;
+    });
+
+    GradleUtils gradleUtils(File executable) => GradleUtils(
+      cache: Cache.test(processManager: FakeProcessManager.any(), fileSystem: fileSystem),
+      platform: FakePlatform(operatingSystem: 'macos'),
+      logger: BufferLogger.test(),
+      operatingSystemUtils: _HostGradleOperatingSystemUtils(executable),
+    );
+
+    File createWrapper() {
+      final File launcher = android.childFile('gradlew')..createSync();
+      final Directory wrapper = android.childDirectory('gradle').childDirectory('wrapper');
+      wrapper.childFile('gradle-wrapper.jar').createSync(recursive: true);
+      wrapper
+          .childFile('gradle-wrapper.properties')
+          .writeAsStringSync(
+            'distributionUrl=https\\://services.gradle.org/distributions/gradle-9.1.0-all.zip\n',
+          );
+      return launcher;
+    }
+
+    testWithoutContext('uses host Gradle for an incomplete project wrapper', () {
+      final File launcher = android.childFile('gradlew')..writeAsStringSync('project wrapper');
+      final GradleUtils utils = gradleUtils(hostGradle);
+      expect(utils.getExecutable(project), hostGradle.path);
+      utils.injectGradleWrapperIfNeeded(android);
+      expect(launcher.readAsStringSync(), 'project wrapper');
+      expect(android.childDirectory('gradle').existsSync(), isFalse);
+    });
+
+    testWithoutContext('uses the complete caller-owned wrapper and reads its version', () async {
+      final File launcher = createWrapper();
+      final GradleUtils tools = gradleUtils(hostGradle);
+      expect(tools.getExecutable(project), launcher.path);
+      expect(
+        await getGradleVersion(
+          android,
+          BufferLogger.test(),
+          FakeProcessManager.empty(),
+          gradleUtils: tools,
+        ),
+        '9.1.0',
+      );
+    });
+
+    testWithoutContext('rejects a host executable inside the SDK cache', () async {
+      final GradleUtils tools = gradleUtils(cachedGradle);
+      expect(
+        () => tools.getExecutable(project),
+        throwsToolExit(message: 'Choose Gradle files outside the Shorebird installation.'),
+      );
+      expect(
+        await getGradleVersion(
+          android,
+          BufferLogger.test(),
+          FakeProcessManager.empty(),
+          gradleUtils: tools,
+        ),
+        isNull,
+      );
+    });
+
+    testWithoutContext('rejects a project wrapper linked into the SDK cache', () async {
+      final File launcher = createWrapper()..deleteSync();
+      fileSystem.link(launcher.path).createSync(cachedGradle.path);
+      final GradleUtils tools = gradleUtils(hostGradle);
+      expect(
+        () => tools.getExecutable(project),
+        throwsToolExit(message: 'Choose Gradle files outside the Shorebird installation.'),
+      );
+      expect(
+        await getGradleVersion(
+          android,
+          BufferLogger.test(),
+          FakeProcessManager.empty(),
+          gradleUtils: tools,
+        ),
+        isNull,
+      );
+    });
+
+    testWithoutContext('probes only the selected host Gradle for an incomplete wrapper', () async {
+      android.childFile('gradlew').createSync();
+      final processManager = FakeProcessManager.list(<FakeCommand>[
+        FakeCommand(command: <String>[hostGradle.path, gradleVersionsFlag], stdout: 'Gradle 9.1.0'),
+      ]);
+      expect(
+        await getGradleVersion(
+          android,
+          BufferLogger.test(),
+          processManager,
+          gradleUtils: gradleUtils(hostGradle),
+        ),
+        '9.1.0',
+      );
+      expect(processManager.hasRemainingExpectations, isFalse);
+    });
+
+    testWithoutContext('reads KGP settings without invoking the project wrapper', () async {
+      createWrapper();
+      android.childFile('settings.gradle.kts').writeAsStringSync('''
+plugins {
+    id("org.jetbrains.kotlin.android") version "2.2.20" apply false
+}
+''');
+      expect(
+        await getKgpVersion(android, BufferLogger.test(), FakeProcessManager.empty()),
+        '2.2.20',
+      );
+    });
+
+    void mapPrecacheState(String path, {String? linkTarget}) {
+      final File state = fileSystem
+          .directory(Cache.flutterRoot)
+          .parent
+          .childDirectory('.shorebird-install')
+          .childFile('gradle-state.json');
+      state.createSync(recursive: true);
+      state.writeAsStringSync('{"owner":"fixture","path":"$path"}');
+      final Link link = fileSystem.link(
+        '${Cache.flutterRoot}/packages/flutter_tools/gradle/.gradle',
+      );
+      link.parent.createSync(recursive: true);
+      link.createSync(linkTarget ?? path);
+    }
+
+    testWithoutContext('precache rejects a mapping inside the installed artifact cache', () {
+      mapPrecacheState('${Cache.flutterRoot}/bin/cache');
+      final GradleUtils tools = gradleUtils(hostGradle);
+      expect(
+        () => tools.createManagedPrecacheProject(fileSystem),
+        throwsToolExit(message: 'Choose Gradle files outside the Shorebird installation.'),
+      );
+    });
+
+    testWithoutContext('precache rejects a mismatch between the mapping and its target', () {
+      fileSystem.directory('/caller/gradle-state').createSync(recursive: true);
+      mapPrecacheState('/caller/gradle-state', linkTarget: '${Cache.flutterRoot}/bin/cache');
+      expect(
+        () => gradleUtils(hostGradle).createManagedPrecacheProject(fileSystem),
+        throwsToolExit(message: 'installer-provisioned Gradle state mapping'),
+      );
+    });
+  });
+
   group('injectGradleWrapperIfNeeded', () {
     late FileSystem fileSystem;
     late Directory gradleWrapperDirectory;
@@ -1936,6 +2106,15 @@ class JavaAgpTestData {
   final String? agpVersion;
   final String? javaVersion;
   final bool validPair;
+}
+
+class _HostGradleOperatingSystemUtils extends FakeOperatingSystemUtils {
+  _HostGradleOperatingSystemUtils(this.executable);
+
+  final File executable;
+
+  @override
+  File? which(String execName) => execName == 'gradle' ? executable : null;
 }
 
 final Platform windowsPlatform = FakePlatform(

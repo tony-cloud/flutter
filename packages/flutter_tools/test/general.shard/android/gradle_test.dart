@@ -325,6 +325,25 @@ void main() {
       return result.isEmpty ? null : result.first;
     }
 
+    testUsingAndroidContext('replaces a cached SDK path with the installed Flutter SDK', () {
+      final String? previousRoot = Cache.flutterRoot;
+      final installedSdk = '/managed/shorebird/${'a' * 64}/darwin-arm64/flutter';
+      Cache.flutterRoot = installedSdk;
+      try {
+        final Directory project = fs.directory('/project');
+        final File localProperties = project.childDirectory('android').childFile('local.properties')
+          ..createSync(recursive: true)
+          ..writeAsStringSync('flutter.sdk=/obsolete/shorebird/bin/cache/flutter/sdk\n');
+        gradle_utils.updateLocalProperties(
+          project: FlutterProject.fromDirectoryTest(project),
+          requireAndroidSdk: false,
+        );
+        expect(propertyFor('flutter.sdk', localProperties), installedSdk);
+      } finally {
+        Cache.flutterRoot = previousRoot;
+      }
+    });
+
     Future<void> checkBuildVersion({
       required String manifest,
       BuildInfo? buildInfo,
@@ -640,6 +659,30 @@ flutter:
     setUp(() {
       logger = BufferLogger.test();
       fileSystem = MemoryFileSystem.test();
+    });
+
+    testWithoutContext('hardened AAR instructions select the verified Maven repositories', () {
+      final String toolchainHex = 'a' * 64;
+      printHowToConsumeAar(
+        buildModes: const <String>{'release'},
+        androidPackage: 'com.mycompany',
+        repoDirectory: fileSystem.directory('build/'),
+        logger: logger,
+        fileSystem: fileSystem,
+        shorebirdToolchainId: 'sha256:$toolchainHex',
+        shorebirdFlutterRoot: '/managed/shorebird/$toolchainHex/darwin-arm64/flutter',
+      );
+
+      expect(logger.statusText, contains('shorebird_android_maven.gradle'));
+      expect(logger.statusText, contains('1.0.0-sb.$toolchainHex'));
+      expect(
+        logger.statusText,
+        contains("new File('/managed/shorebird/$toolchainHex/darwin-arm64/flutter')"),
+      );
+      expect(
+        logger.statusText,
+        contains("releaseImplementation 'com.mycompany:flutter_release:1.0'"),
+      );
     });
 
     testWithoutContext('stdout contains release, debug and profile', () async {

@@ -1,0 +1,224 @@
+# Copyright 2026 The Open Shorebird Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# The CLI ships the same helper in its trusted bin/internal directory. Keep
+# both copies identical. These files run from the protected installation.
+shorebird_bootstrap_error() {
+  printf 'Shorebird bootstrap: %s\n' "$*" >&2
+  exit 2
+}
+
+shorebird_bootstrap_assert() {
+  local name="$1" expected="$2"
+  if [[ -n "${!name+x}" && "${!name}" != "$expected" ]]; then
+    shorebird_bootstrap_error "$name disagrees with the installed distribution."
+  fi
+}
+
+shorebird_bootstrap_base() {
+  local base="$1"
+  while [[ "$base" == */ ]]; do base="${base%/}"; done
+  case "$base" in
+    */releases/latest|*/releases/latest/*|*'?'*|*'#'*|*'@'*)
+      return 1
+      ;;
+  esac
+  [[ "$base" =~ ^https://[^/[:space:]]+(/[^[:space:]]*)?$ ]] ||
+    [[ "${2:-}" == loopback && "$base" =~ ^http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?(/[^[:space:]]*)?$ ]] ||
+    return 1
+  printf '%s\n' "$base"
+}
+
+shorebird_bootstrap_host() {
+  local system machine
+  system="$(uname -s)"
+  machine="$(uname -m)"
+  case "$system" in
+    Darwin)
+      system=darwin
+      if [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" == 1 ]]; then machine=arm64; fi
+      ;;
+    Linux) system=linux ;;
+    MINGW*|MSYS*)
+      system=windows
+      machine="${PROCESSOR_ARCHITEW6432:-${PROCESSOR_ARCHITECTURE:-$machine}}"
+      ;;
+    *) return 1 ;;
+  esac
+  case "$machine" in
+    x86_64|AMD64) printf '%s-x64\n' "$system" ;;
+    aarch64|arm64|ARM64) printf '%s-arm64\n' "$system" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Read only the flat scalar JSON emitted by the authenticated distribution.
+# This covers the existing v1 legacy and v2/v3 release descriptors.
+shorebird_bootstrap_descriptor() {
+  LC_ALL=C awk '
+    { source = source $0 "\n" }
+    END {
+      if (!sub(/^[[:space:]]*\{[[:space:]]*/, "", source)) exit 1
+      if (!sub(/[[:space:]]*\}[[:space:]]*$/, "", source)) exit 1
+      while (length(source)) {
+        if (!match(source, /^"[a-z_]+"[[:space:]]*:[[:space:]]*/)) exit 1
+        key = substr(source, 2, index(substr(source, 2), "\"") - 1)
+        source = substr(source, RLENGTH + 1)
+        if (seen[key]++) exit 1
+        if (!match(source, /^("[A-Za-z0-9_:.+\/=-]+"|null|true|false|[1-9][0-9]*)/)) exit 1
+        value = substr(source, 1, RLENGTH)
+        source = substr(source, RLENGTH + 1)
+        if (key == "contract_version" || key == "min_delegations_version") {
+          if (value !~ /^[1-9][0-9]*$/) exit 1
+        } else if (key == "development_exceptions") {
+          if (value != "true" && value != "false") exit 1
+        } else if (value != "null" && value !~ /^"/) exit 1
+        gsub(/"/, "", value)
+        print key, value
+        if (!length(source)) break
+        if (!sub(/^[[:space:]]*,[[:space:]]*/, "", source) || !length(source)) exit 1
+      }
+    }
+  ' "$1"
+}
+
+# Select pins from a trusted bin/internal directory, prior to loading any
+# script from a writable Flutter installation.
+shorebird_bootstrap_describe() {
+  SB_INTERNAL="$1"
+  SB_PROFILE=legacy
+  SB_TOOLCHAIN=
+  SB_LINEAGE=none
+  SB_RELEASE_ROOT=
+  SB_FLOOR=
+  local key value document schema= version= development= lineage_field=
+  if [[ -e "$SB_INTERNAL/toolchain_security.json" || -L "$SB_INTERNAL/toolchain_security.json" ]]; then
+    document="$(shorebird_bootstrap_descriptor "$SB_INTERNAL/toolchain_security.json")" ||
+      shorebird_bootstrap_error 'Invalid installed toolchain descriptor.'
+    while read -r key value; do
+      case "$key" in
+        schema) schema="$value" ;;
+        contract_version) version="$value" ;;
+        security_profile) SB_PROFILE="$value" ;;
+        toolchain_id) SB_TOOLCHAIN="$value" ;;
+        diversification_profile_id) SB_LINEAGE="$value" lineage_field=1 ;;
+        release_root) SB_RELEASE_ROOT="$value" ;;
+        min_delegations_version) SB_FLOOR="$value" ;;
+        development_exceptions) development="$value" ;;
+        *) shorebird_bootstrap_error 'Unknown installed toolchain descriptor field.' ;;
+      esac
+    done <<< "$document"
+    [[ "$schema" == open-shorebird.toolchain-security && "$development" =~ ^(true|false)$ ]] ||
+      shorebird_bootstrap_error 'Invalid installed toolchain descriptor.'
+  fi
+
+  case "$SB_PROFILE" in
+    legacy)
+      if [[ "${SHOREBIRD_SECURITY_PROFILE:-legacy}" != legacy || -e "$SB_INTERNAL/shorebird_install.tsv" ]] || {
+        [[ -f "$SB_INTERNAL/shorebird_dart_sdk.pins" ]] &&
+          LC_ALL=C awk '$1=="contract_version" && $2=="2" {found=1} END{exit !found}' "$SB_INTERNAL/shorebird_dart_sdk.pins"
+      }; then
+        shorebird_bootstrap_error 'A hardened SDK requires an installed hardened toolchain descriptor.'
+      fi
+      return 0
+      ;;
+    hardened) [[ "$version" == 2 && -z "$lineage_field" ]] ||
+      shorebird_bootstrap_error 'Invalid canonical toolchain descriptor.' ;;
+    hardened-diversified) [[ "$version" == 3 && "$SB_LINEAGE" =~ ^sha256:[0-9a-f]{64}$ ]] ||
+      shorebird_bootstrap_error 'Invalid diversified toolchain descriptor.' ;;
+    *) shorebird_bootstrap_error 'Unknown installed security profile.' ;;
+  esac
+
+  [[ "$SB_TOOLCHAIN" =~ ^sha256:[0-9a-f]{64}$ &&
+     "$SB_RELEASE_ROOT" =~ ^[A-Za-z0-9+/]+={0,2}$ &&
+     "$SB_FLOOR" =~ ^[1-9][0-9]*$ ]] ||
+    shorebird_bootstrap_error 'Invalid installed toolchain identity or release root.'
+  shorebird_bootstrap_assert SHOREBIRD_SECURITY_PROFILE "$SB_PROFILE"
+  shorebird_bootstrap_assert SHOREBIRD_TOOLCHAIN_ID "$SB_TOOLCHAIN"
+  shorebird_bootstrap_assert SHOREBIRD_DIVERSIFICATION_PROFILE_ID "${SB_LINEAGE#none}"
+  shorebird_bootstrap_assert SHOREBIRD_RELEASE_ROOT "$SB_RELEASE_ROOT"
+  shorebird_bootstrap_assert SHOREBIRD_RELEASE_MIN_DELEGATIONS_VERSION "$SB_FLOOR"
+
+  local official="${FLUTTER_STORAGE_BASE_URL:-}"
+  while [[ "$official" == */ ]]; do official="${official%/}"; done
+  [[ "${SHOREBIRD_ORIGIN_MODE:-split}" == split &&
+     -z "${SHOREBIRD_DOWNLOAD_URL:-}${SHOREBIRD_FLUTTER_STORAGE_BASE_URL:-}" &&
+     "$official" != http://localhost:8080/download.flutter.io ]] ||
+    shorebird_bootstrap_error 'The installed toolchain requires split artifact origins.'
+  SB_HOST="$(shorebird_bootstrap_host)" || shorebird_bootstrap_error 'Unsupported SDK host.'
+  SB_ZIP="dart-sdk-$SB_HOST.zip"
+  shorebird_bootstrap_read_lock
+}
+
+shorebird_bootstrap_read_lock() {
+  local lock="$SB_INTERNAL/shorebird_dart_sdk.pins" line key value a b c d extra
+  local seen=' ' assets=' ' schema= version= profile= identity= lineage=
+  SB_ENGINE= SB_DART= SB_UPSTREAM= SB_CATALOG= SB_FLAT= SB_ARCHIVE_SHA= SB_ARCHIVE_SIZE=
+  SB_MEMBERS_SHA= SB_MEMBERS_SIZE=
+  [[ -f "$lock" ]] || shorebird_bootstrap_error 'The installed SDK pins are missing.'
+  [[ "$(wc -c < "$lock" | tr -d '[:space:]')" == \
+    "$(LC_ALL=C tr -d '\000' < "$lock" | wc -c | tr -d '[:space:]')" ]] ||
+    shorebird_bootstrap_error 'Invalid characters in the installed SDK lock.'
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    read -r key value a b c d extra <<< "$line"
+    if [[ "$key" == asset ]]; then
+      [[ "$value" =~ ^dart-sdk-(darwin|linux|windows)-(arm64|x64)\.zip$ &&
+         "$a" =~ ^[0-9a-f]{64}$ && "$b" =~ ^[1-9][0-9]{0,17}$ &&
+         "$c" =~ ^[0-9a-f]{64}$ && "$d" =~ ^[1-9][0-9]{0,17}$ &&
+         -z "$extra" && "$assets" != *" $value "* ]] ||
+        shorebird_bootstrap_error 'Malformed or duplicate SDK asset pin.'
+      assets+="$value "
+      if [[ "$value" == "$SB_ZIP" ]]; then
+        SB_ARCHIVE_SHA="$a" SB_ARCHIVE_SIZE="$b" SB_MEMBERS_SHA="$c" SB_MEMBERS_SIZE="$d"
+      fi
+      continue
+    fi
+    [[ -n "$value" && -z "$a" && "$seen" != *" $key "* ]] ||
+      shorebird_bootstrap_error 'Malformed or duplicate SDK lock field.'
+    seen+="$key "
+    case "$key" in
+      schema) schema="$value" ;;
+      contract_version) version="$value" ;;
+      engine_revision) SB_ENGINE="$value" ;;
+      dart_sdk_revision) SB_DART="$value" ;;
+      upstream_engine_revision) SB_UPSTREAM="$value" ;;
+      catalog_sha256) SB_CATALOG="$value" ;;
+      security_profile) profile="$value" ;;
+      toolchain_id) identity="$value" ;;
+      diversification_profile_id) lineage="$value" ;;
+      base_url) SB_FLAT="$(shorebird_bootstrap_base "$value")" ||
+        shorebird_bootstrap_error 'Invalid immutable SDK release base.' ;;
+      *) shorebird_bootstrap_error 'Unknown SDK lock field.' ;;
+    esac
+  done < "$lock"
+  [[ "$schema" == open-shorebird.dart-sdk-lock && "$version" == 2 &&
+     "$profile" == "$SB_PROFILE" && "$identity" == "$SB_TOOLCHAIN" && "$lineage" == "$SB_LINEAGE" &&
+     "$SB_ENGINE" =~ ^[0-9a-f]{40}$ && "$SB_DART" =~ ^[0-9a-f]{40}$ &&
+     "$SB_UPSTREAM" =~ ^[0-9a-f]{40}$ && "$SB_CATALOG" =~ ^[0-9a-f]{64}$ ]] ||
+    shorebird_bootstrap_error 'SDK lock v2 disagrees with the installed toolchain descriptor.'
+  [[ -n "$SB_ARCHIVE_SHA" ]] ||
+    shorebird_bootstrap_error "No installed SDK asset pin for $SB_HOST."
+  shorebird_bootstrap_assert SHOREBIRD_DART_SDK_SHA256 "$SB_ARCHIVE_SHA"
+}
+
+shorebird_bootstrap_verify_installation() {
+  local root="$1" parent="${1%/*}" marker
+  marker="$SB_TOOLCHAIN"$'\t'"$SB_HOST"
+  [[ "${root##*/}" == "$SB_HOST" && "${parent##*/}" == "${SB_TOOLCHAIN#sha256:}" &&
+     ! -L "$SB_INTERNAL/shorebird_install.tsv" &&
+     -f "$SB_INTERNAL/shorebird_install.tsv" &&
+     "$(< "$SB_INTERNAL/shorebird_install.tsv")" == "$marker" ]] ||
+    shorebird_bootstrap_error 'Select the authenticated toolchain installation for this host.'
+  perl "$SB_INTERNAL/shorebird_sdk_members.pl" "$root" ||
+    shorebird_bootstrap_error 'Installed toolchain verification failed. Repair it with the authenticated installer.'
+}
+
+shorebird_bootstrap_forward_offline() {
+  local arg
+  for arg in "$@"; do
+    if [[ "$arg" == --offline ]]; then export SHOREBIRD_ARTIFACT_OFFLINE=1; fi
+  done
+}

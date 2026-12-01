@@ -8,8 +8,10 @@ import '../base/error_handling_io.dart';
 import '../base/file_system.dart';
 import '../base/process.dart';
 import '../base/terminal.dart';
+import '../cache.dart';
 import '../globals.dart' as globals;
 import '../project.dart';
+import '../shorebird/shorebird_artifact_origins.dart' show shorebirdIsManagedInstallation;
 import 'gradle_utils.dart' as utils;
 
 typedef GradleErrorTest = bool Function(String);
@@ -376,8 +378,13 @@ final lockFileDepMissingHandler = GradleHandledError(
   handler: ({required String line, required FlutterProject project, required bool usesAndroidX}) async {
     final File gradleFile = project.android.hostAppGradleFile;
     final generatedGradleCommand = globals.platform.isWindows ? r'.\gradlew.bat' : './gradlew';
+    final String? sdk = Cache.flutterRoot;
+    final bool managed = sdk != null && shorebirdIsManagedInstallation(gradleFile.fileSystem, sdk);
+    final regenerate = managed
+        ? 'From ${gradleFile.dirname}, run `:generateLockfiles --write-locks` using your project wrapper or local Gradle.'
+        : 'To regenerate the lockfiles run: `$generatedGradleCommand :generateLockfiles` in ${gradleFile.path}';
     final String textInBold = globals.logger.terminal.bolden(
-      'To regenerate the lockfiles run: `$generatedGradleCommand :generateLockfiles` in ${gradleFile.path}\n'
+      '$regenerate\n'
       'To remove dependency locking, remove the `dependencyLocking` from ${gradleFile.path}',
     );
     globals.printBox(

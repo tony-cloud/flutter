@@ -106,7 +106,7 @@ class BuildMacOSFrameworkCommand extends BuildFrameworkCommand {
       }
 
       if (boolArg('cocoapods')) {
-        produceFlutterPodspec(buildInfo.mode, modeDirectory, force: boolArg('force'));
+        await produceFlutterPodspec(buildInfo.mode, modeDirectory, force: boolArg('force'));
       } else {
         await _produceFlutterFramework(buildInfo, modeDirectory, codesignIdentity);
       }
@@ -180,7 +180,11 @@ class BuildMacOSFrameworkCommand extends BuildFrameworkCommand {
   /// Create podspec that will download and unzip remote engine assets so host apps can leverage CocoaPods
   /// vendored framework caching.
   @visibleForTesting
-  void produceFlutterPodspec(BuildMode mode, Directory modeDirectory, {bool force = false}) {
+  Future<void> produceFlutterPodspec(
+    BuildMode mode,
+    Directory modeDirectory, {
+    bool force = false,
+  }) async {
     final Status status = globals.logger.startProgress(' ├─Creating FlutterMacOS.podspec...');
     try {
       final GitTagVersion gitTagVersion = flutterVersion.gitTagVersion;
@@ -208,11 +212,32 @@ class BuildMacOSFrameworkCommand extends BuildFrameworkCommand {
       final String artifactsMode = FlutterDarwinPlatform.macos.artifactName(mode);
       final String frameworkName = FlutterDarwinPlatform.macos.frameworkName;
 
+      final bool hardened = cache.shorebirdArtifactResolver.isHardened;
+      final String artifactZip = hardened
+          ? FlutterDarwinPlatform.macos.artifactZip
+          : '$frameworkName.zip';
+      final String vendoredFramework = hardened
+          ? FlutterDarwinPlatform.macos.xcframeworkName
+          : frameworkName;
+      final ({Uri url, String? sha256, String versionSuffix}) source = await cache
+          .shorebirdFrameworkPodSource(
+            Uri.parse(
+              '${cache.storageBaseUrl}/flutter_infra_release/flutter/${cache.engineRevision}/'
+              '$artifactsMode/$artifactZip',
+            ),
+            FlutterDarwinPlatform.macos.binaryName,
+          );
+      final checksum = source.sha256 == null ? '' : ", :sha256 => '${source.sha256}'";
+      final String sourceUrl = source.url.toString().replaceAll("'", '%27');
+      final prepare = hardened
+          ? ''
+          : "  s.prepare_command       = 'unzip $frameworkName -d $frameworkName'\n";
+
       final podspecContents =
           '''
 Pod::Spec.new do |s|
   s.name                  = '${FlutterDarwinPlatform.macos.binaryName}'
-  s.version               = '${gitTagVersion.x}.${gitTagVersion.y}.$minorHotfixVersion' # ${flutterVersion.frameworkVersion}
+  s.version               = '${gitTagVersion.x}.${gitTagVersion.y}.$minorHotfixVersion${source.versionSuffix}' # ${flutterVersion.frameworkVersion}
   s.summary               = 'A UI toolkit for beautiful and fast apps.'
   s.description           = <<-DESC
 Flutter is Google's UI toolkit for building beautiful, fast apps for mobile, web, desktop, and embedded devices from a single codebase.
@@ -225,12 +250,11 @@ $licenseSource
 LICENSE
   }
   s.author                = { 'Flutter Dev Team' => 'flutter-dev@googlegroups.com' }
-  s.source                = { :http => '${cache.storageBaseUrl}/flutter_infra_release/flutter/${cache.engineRevision}/$artifactsMode/$frameworkName.zip' }
+  s.source                = { :http => '$sourceUrl'$checksum }
   s.documentation_url     = 'https://docs.flutter.dev'
   s.osx.deployment_target = '12.0'
-  s.vendored_frameworks   = '$frameworkName'
-  s.prepare_command       = 'unzip $frameworkName -d $frameworkName'
-end
+  s.vendored_frameworks   = '$vendoredFramework'
+${prepare}end
 ''';
 
       final File podspec = modeDirectory.childFile('FlutterMacOS.podspec')

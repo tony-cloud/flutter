@@ -120,7 +120,6 @@ class ValidateCompileSdkVersionTaskTest {
                 """
                 Fix this issue by compiling against the highest Android SDK version (they are backward compatible).
                 Add the following to ${buildGradleFile.path}:
-
                     android {
                         compileSdk = 35
                         ...
@@ -148,7 +147,6 @@ class ValidateCompileSdkVersionTaskTest {
                 """
                 Fix this issue by using the highest Android NDK version (they are backward compatible).
                 Add the following to ${buildGradleFile.path}:
-
                     android {
                         ndkVersion = "26.3.11579264"
                         ...

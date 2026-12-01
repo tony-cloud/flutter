@@ -14,6 +14,18 @@ plugins {
 group = "dev.flutter.plugin"
 version = "1.0.0"
 
+if (projectDir != buildFile.parentFile) {
+    val installedSources = buildFile.parentFile.resolve("src")
+    sourceSets.configureEach {
+        java.setSrcDirs(listOf(installedSources.resolve("$name/java")))
+        groovy.setSrcDirs(listOf(installedSources.resolve("$name/groovy")))
+        resources.setSrcDirs(listOf(installedSources.resolve("$name/resources")))
+    }
+    kotlin.sourceSets.configureEach {
+        kotlin.setSrcDirs(listOf(installedSources.resolve("$name/kotlin")))
+    }
+}
+
 // Optional: enable stricter validation, to ensure Gradle configuration is correct
 tasks.validatePlugins {
     enableStricterValidation.set(true)

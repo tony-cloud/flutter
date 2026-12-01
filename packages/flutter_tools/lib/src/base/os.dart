@@ -388,7 +388,9 @@ class _MacOSUtils extends _PosixUtils {
       if (arm64Check.exitCode == 0 && arm64Check.stdout.trim().endsWith('1')) {
         _hostPlatform = HostPlatform.darwin_arm64;
       } else {
-        _hostPlatform = HostPlatform.darwin_x64;
+        // A restricted host may deny sysctl. The running Dart ABI still
+        // identifies a native Arm64 SDK in that case.
+        _hostPlatform = super.hostPlatform;
       }
     }
     return _hostPlatform!;

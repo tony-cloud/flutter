@@ -15,6 +15,7 @@ import 'package:flutter_tools/src/base/platform.dart';
 import 'package:flutter_tools/src/cache.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_artifact_catalog.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_artifact_origins.dart';
+import 'package:flutter_tools/src/shorebird/shorebird_artifact_routes.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_ed25519.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_release_trust.dart';
 
@@ -177,6 +178,7 @@ void main() {
       securityProfile: profile,
       engineRevision: engine,
       allowUnsigned: allowUnsigned,
+      allowHistoricalFixture: true,
       releaseTrust: releaseTrust ?? (profile != 'legacy' ? _catalogTrust() : null),
       diversificationProfileId:
           profileId ?? (profile == 'hardened-diversified' ? _kProfileId : null),
@@ -451,7 +453,7 @@ void main() {
       parses(_diversifiedCatalog(profileId: 'dev-profile'), rejects: 'diversification');
       parses(
         _diversifiedCatalog(edit: (Map<String, Object?> c) => c['contract_version'] = 2),
-        rejects: 'contract 1 or 3',
+        rejects: 'contract 1, 3 or 4',
       );
       // Contract v1 keeps the null profile ID, whatever the profile.
       final v1 = json.decode(kHardenedCatalog) as Map<String, Object?>;
@@ -778,69 +780,231 @@ void main() {
       );
     });
 
-    test('hardened resolves only with the release trust of the toolchain', () async {
-      final Uri url = engineUrl('https://storage.googleapis.com', 'sky_engine.zip');
-      final hardened = <String, String>{'SHOREBIRD_SECURITY_PROFILE': 'hardened'};
-      await expectLater(
-        resolver(hardened).resolve(url, serving(kHardenedCatalog, kHardenedProdSignature)),
-        throwsA(
-          isA<ShorebirdOriginException>().having(
-            (e) => e.message,
-            'message',
-            contains(kShorebirdReleaseTrustEnvVar),
-          ),
+    const customStore = 'https://store.example';
+    const hardenedId = 'sha256:0000000000000000000000000000000000000000000000000000000000000001';
+    const diversifiedId = 'sha256:0000000000000000000000000000000000000000000000000000000000000002';
+    const memberDigest = '6666666666666666666666666666666666666666666666666666666666666666';
+    const artifactDigest = '7777777777777777777777777777777777777777777777777777777777777777';
+
+    Map<String, Object?> artifact(String route, String host, String platform) => <String, Object?>{
+      'path': route,
+      'class': 'custom-toolchain',
+      'origin': 'project-artifacts',
+      'revision': kFixtureEngine,
+      'sha256': artifactDigest,
+      'size': 12,
+      'required': true,
+      'host': host,
+      'platform': platform,
+      'members': <String, Object?>{'sha256': memberDigest, 'size': 23},
+    };
+
+    String v4Catalog({String? lineage}) => shorebirdCanonicalJson(<String, Object?>{
+      'schema': 'open-shorebird.artifact-catalog',
+      'contract_version': 4,
+      'engine_revision': kFixtureEngine,
+      'upstream_engine_revision': kFixtureUpstream,
+      'security_profile': lineage == null ? 'hardened' : 'hardened-diversified',
+      'toolchain_id': lineage == null ? hardenedId : diversifiedId,
+      'diversification_profile_id': lineage,
+      'origins': <String, Object?>{
+        'flutter-official': <String, Object?>{
+          'class': 'official',
+          'base_url': kShorebirdOfficialStorageUrl,
+        },
+        'project-artifacts': <String, Object?>{'class': 'custom-project', 'base_url': customStore},
+      },
+      'artifacts': <Object?>[
+        for (final String host in shorebirdArtifactHosts)
+          artifact('${shorebirdEngineRoute}dart-sdk-$host.zip', host, host),
+        artifact(
+          '${shorebirdEngineRoute}darwin-arm64/artifacts.zip',
+          'darwin-arm64',
+          'darwin-arm64',
         ),
-      );
-      fileSystem.file('/release-trust.json').writeAsStringSync(_catalogBundle());
-      final ShorebirdResolvedDownload resolved = (await resolver(<String, String>{
-        ...hardened,
-        kShorebirdReleaseTrustEnvVar: '/release-trust.json',
-        kShorebirdReleaseRootEnvVar: base64.encode(utf8.encode(release_trust.operatorRoot)),
-      }).resolve(url, serving(kHardenedCatalog, kHardenedProdSignature)))!;
-      expect(resolved.sha256, isNotNull);
+      ],
     });
 
-    test('hardened-diversified resolves with its release trust and profile ID', () async {
-      final Uri url = engineUrl('https://storage.googleapis.com', 'sky_engine.zip');
-      final String catalog = _diversifiedCatalog();
-      final String signature = _productionSignature(catalog);
-      fileSystem.file('/release-trust.json').writeAsStringSync(_catalogBundle());
-      final diversified = <String, String>{
-        'SHOREBIRD_SECURITY_PROFILE': 'hardened-diversified',
-        'SHOREBIRD_DIVERSIFICATION_PROFILE_ID': _kProfileId,
-        kShorebirdReleaseTrustEnvVar: '/release-trust.json',
-        kShorebirdReleaseRootEnvVar: base64.encode(utf8.encode(release_trust.operatorRoot)),
-      };
-      final ShorebirdResolvedDownload resolved = (await resolver(
-        diversified,
-      ).resolve(url, serving(catalog, signature)))!;
-      expect(resolved.sha256, isNotNull);
-      // Another profile ID, or none, refuses the catalog.
-      for (final env in <Map<String, String>>[
-        <String, String>{
-          ...diversified,
-          'SHOREBIRD_DIVERSIFICATION_PROFILE_ID': 'sha256:${'0' * 64}',
-        },
-        <String, String>{...diversified}..remove('SHOREBIRD_DIVERSIFICATION_PROFILE_ID'),
-      ]) {
-        await expectLater(
-          resolver(env).resolve(url, serving(catalog, signature)),
-          throwsA(isA<ShorebirdOriginException>()),
+    final pinnedEnvironment = <String, String>{'SHOREBIRD_ARTIFACT_BASE_URL': customStore};
+
+    void installPins(String catalog, {String? lineage}) {
+      final profile = lineage == null ? 'hardened' : 'hardened-diversified';
+      final id = lineage == null ? hardenedId : diversifiedId;
+      final Directory internal = fileSystem.directory('$_flutterRoot/bin/internal');
+      internal
+          .childFile('toolchain_security.json')
+          .writeAsStringSync(
+            shorebirdCanonicalJson(<String, Object?>{
+              'schema': 'open-shorebird.toolchain-security',
+              'contract_version': lineage == null ? 2 : 3,
+              'security_profile': profile,
+              'toolchain_id': id,
+              'development_exceptions': false,
+              'release_root': base64.encode(utf8.encode(release_trust.operatorRoot)),
+              'min_delegations_version': 1,
+              if (lineage != null) 'diversification_profile_id': lineage,
+            }),
+          );
+      internal
+          .childFile('shorebird_dart_sdk.pins')
+          .writeAsStringSync(
+            <String>[
+              'schema open-shorebird.dart-sdk-lock',
+              'contract_version 2',
+              'engine_revision $kFixtureEngine',
+              'dart_sdk_revision $kFixtureEngine',
+              'toolchain_id $id',
+              'security_profile $profile',
+              'diversification_profile_id ${lineage ?? 'none'}',
+              'upstream_engine_revision $kFixtureUpstream',
+              'catalog_sha256 ${sha256.convert(_bytes(catalog))}',
+              for (final String host in shorebirdArtifactHosts)
+                'asset dart-sdk-$host.zip $artifactDigest 12 $memberDigest 23',
+              '',
+            ].join('\n'),
+          );
+      internal.childFile('shorebird_release_trust.json').writeAsStringSync(_catalogBundle());
+    }
+
+    final Matcher refusal = throwsA(
+      anyOf(isA<ShorebirdOriginException>(), isA<ShorebirdCatalogException>()),
+    );
+
+    test('Windows release engines require custom routes while debug uses official', () {
+      const release = '${shorebirdEngineRoute}windows-arm64-release/windows-arm64-flutter.zip';
+      const debug = '${shorebirdEngineRoute}windows-arm64-debug/windows-arm64-flutter.zip';
+      expect(shorebirdRequiresV4CustomArtifact(release), isTrue);
+      expect(shorebirdKnownOfficialArtifact(release), isFalse);
+      expect(shorebirdRequiresV4CustomArtifact(debug), isFalse);
+      expect(shorebirdKnownOfficialArtifact(debug), isTrue);
+    });
+
+    test('managed source and package archives are required custom host-independent routes', () {
+      final doc = jsonDecode(v4Catalog()) as Map<String, Object?>;
+      final entries = doc['artifacts']! as List<Object?>;
+      for (final String path in shorebirdBootstrapRoutes) {
+        final Map<String, Object?> entry = artifact(path, 'any', 'any');
+        entries.add(entry);
+        expect(
+          ShorebirdArtifactCatalog.parse(
+            _bytes(shorebirdCanonicalJson(doc)),
+          ).artifacts[path]!.custom,
+          isTrue,
         );
+        entry['required'] = false;
+        expect(() => ShorebirdArtifactCatalog.parse(_bytes(shorebirdCanonicalJson(doc))), refusal);
+        entry['required'] = true;
+        entry['host'] = 'darwin-arm64';
+        expect(() => ShorebirdArtifactCatalog.parse(_bytes(shorebirdCanonicalJson(doc))), refusal);
+        entry['host'] = 'any';
       }
     });
 
-    test('development-signed catalogs warn loudly; hardened refuses them', () async {
-      final Uri url = engineUrl('https://storage.googleapis.com', 'sky_engine.zip');
-      await resolver(<String, String>{}).resolve(url, serving(kLegacyCatalog, kLegacyDevSignature));
-      expect(warnings.single, contains('development-signed'));
-      await expectLater(
-        resolver(<String, String>{
-          'SHOREBIRD_SECURITY_PROFILE': 'hardened',
-        }).resolve(url, serving(kHardenedCatalog, kHardenedDevSignature)),
-        throwsA(isA<ShorebirdOriginException>()),
+    test('hardened binds custom and official resolution to installed pins and caches a pair', () async {
+      final String catalog = v4Catalog();
+      installPins(catalog);
+      final String signature = _productionSignature(catalog);
+      final Uri url = engineUrl(kShorebirdOfficialStorageUrl, 'darwin-arm64/artifacts.zip');
+      final ShorebirdResolvedDownload custom = (await resolver(
+        pinnedEnvironment,
+      ).resolve(url, serving(catalog, signature), host: 'darwin-arm64', target: 'darwin-arm64'))!;
+      final String identity = hardenedId.substring('sha256:'.length);
+      expect(
+        custom.url.toString(),
+        '$customStore/shorebird/toolchains/$identity/flutter_infra_release/flutter/$kFixtureEngine/darwin-arm64/artifacts.zip',
       );
+      expect(custom.members, (sha256: memberDigest, size: 23));
+      expect(fetched.map((Uri url) => url.path), <String>[
+        '/shorebird/toolchains/$identity/$kShorebirdPinnedCatalogFileName',
+        '/shorebird/toolchains/$identity/$kShorebirdPinnedCatalogFileName.sig',
+      ]);
+
+      fetched.clear();
+      final ShorebirdArtifactResolver offline = resolver(pinnedEnvironment);
+      final ShorebirdFetch noNetwork = serving(null, null, error: 'offline');
+      final ShorebirdResolvedDownload official = (await offline.resolve(
+        engineUrl(kShorebirdOfficialStorageUrl, 'sky_engine.zip'),
+        noNetwork,
+        offline: true,
+      ))!;
+      expect(
+        official.url,
+        Uri.parse(
+          '$kShorebirdOfficialStorageUrl/flutter_infra_release/flutter/$kFixtureUpstream/sky_engine.zip',
+        ),
+      );
+      await expectLater(
+        offline.resolve(url, noNetwork, host: 'darwin-x64', offline: true),
+        refusal,
+      );
+      await expectLater(
+        offline.resolve(
+          engineUrl(kShorebirdOfficialStorageUrl, 'unclassified.zip'),
+          noNetwork,
+          offline: true,
+        ),
+        refusal,
+      );
+      expect(fetched, isEmpty);
+
+      final Directory pair = fileSystem.directory(
+        '$_flutterRoot/bin/cache/shorebird/catalog/$identity/${sha256.convert(_bytes(catalog))}',
+      );
+      pair.childFile('$kShorebirdPinnedCatalogFileName.sig').writeAsStringSync('tampered');
+      await expectLater(
+        resolver(pinnedEnvironment).resolve(url, noNetwork, offline: true),
+        refusal,
+      );
+      expect(fetched, isEmpty);
     });
+
+    test(
+      'same-engine diversified pins refuse a canonical catalog or conflicting assertion',
+      () async {
+        final String canonical = v4Catalog();
+        final String diversified = v4Catalog(lineage: _kProfileId);
+        installPins(diversified, lineage: _kProfileId);
+        final Uri url = engineUrl(kShorebirdOfficialStorageUrl, 'sky_engine.zip');
+        await expectLater(
+          resolver(
+            pinnedEnvironment,
+          ).resolve(url, serving(canonical, _productionSignature(canonical))),
+          refusal,
+        );
+        final ShorebirdResolvedDownload chosen = (await resolver(
+          pinnedEnvironment,
+        ).resolve(url, serving(diversified, _productionSignature(diversified))))!;
+        expect(chosen.custom, isFalse);
+        final int requestCount = fetched.length;
+        await expectLater(
+          resolver(<String, String>{
+            ...pinnedEnvironment,
+            'SHOREBIRD_DIVERSIFICATION_PROFILE_ID': hardenedId,
+          }).resolve(url, serving(diversified, _productionSignature(diversified))),
+          refusal,
+        );
+        expect(fetched, hasLength(requestCount));
+      },
+    );
+
+    test(
+      'hardened does not take authority from legacy catalog or environment-only identity',
+      () async {
+        final Uri url = engineUrl(kShorebirdOfficialStorageUrl, 'sky_engine.zip');
+        await expectLater(
+          resolver(<String, String>{
+            ...pinnedEnvironment,
+            'SHOREBIRD_SECURITY_PROFILE': 'hardened',
+          }).resolve(url, serving(kHardenedCatalog, kHardenedDevSignature)),
+          refusal,
+        );
+        expect(fetched, isEmpty);
+        await resolver(
+          <String, String>{},
+        ).resolve(url, serving(kLegacyCatalog, kLegacyDevSignature));
+        expect(warnings.single, contains('development-signed'));
+      },
+    );
 
     test('an explicit SHOREBIRD_ARTIFACT_CATALOG needs no network', () async {
       fileSystem.file('/catalog.json').writeAsStringSync(kLegacyCatalog);

@@ -20,6 +20,14 @@ $cachePath = "$flutterRoot\bin\cache"
 $dartSdkPath = "$cachePath\dart-sdk"
 $dartSdkLicense = "$cachePath\LICENSE.dart_sdk_archive.md"
 $engineStamp = "$cachePath\engine-dart-sdk.stamp"
+# Direct SDK updates also use the installed hardened pins.
+. "$flutterRoot\bin\internal\shorebird_bootstrap.ps1"
+$pins = Get-ShorebirdBootstrapDescription $PSScriptRoot
+if ($pins.Profile -cne 'legacy') {
+    Assert-ShorebirdInstallation ([IO.Path]::GetDirectoryName($flutterRoot)) $pins
+    return
+}
+
 $engineVersion = (Get-Content "$flutterRoot\bin\cache\engine.stamp")
 $engineRealm = (Get-Content "$flutterRoot\bin\cache\engine.realm")
 

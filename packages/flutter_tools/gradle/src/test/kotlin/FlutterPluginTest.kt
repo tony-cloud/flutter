@@ -23,6 +23,7 @@ import org.gradle.api.Action
 import org.gradle.api.Project
 import org.gradle.api.Task
 import org.gradle.api.file.Directory
+import org.gradle.api.internal.GradleInternal
 import org.gradle.api.tasks.Copy
 import org.gradle.api.tasks.TaskContainer
 import org.gradle.api.tasks.TaskProvider
@@ -52,6 +53,7 @@ class FlutterPluginTest {
         val fakeEngineRealmFile = fakeCacheDir.resolve("engine.realm")
         fakeEngineRealmFile.writeText(FAKE_ENGINE_REALM)
         val project = mockk<Project>(relaxed = true)
+        every { project.gradle } returns mockk<GradleInternal>(relaxed = true)
         val mockAbstractAppExtension =
             mockk<AbstractAppExtension>(
                 moreInterfaces = arrayOf(ApplicationExtension::class),
@@ -151,6 +153,7 @@ class FlutterPluginTest {
         val fakeEngineRealmFile = fakeCacheDir.resolve("engine.realm")
         fakeEngineRealmFile.writeText(FAKE_ENGINE_REALM)
         val project = mockk<Project>(relaxed = true)
+        every { project.gradle } returns mockk<GradleInternal>(relaxed = true)
         val mockAbstractAppExtension =
             mockk<AbstractAppExtension>(
                 moreInterfaces = arrayOf(ApplicationExtension::class),

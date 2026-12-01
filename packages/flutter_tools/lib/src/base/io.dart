@@ -103,6 +103,7 @@ export 'dart:io'
         WebSocket,
         WebSocketException,
         WebSocketTransformer,
+        ZLibDecoder,
         ZLibEncoder,
         exitCode,
         gzip,

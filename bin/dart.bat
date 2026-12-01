@@ -30,7 +30,10 @@ WHERE /Q pwsh && (
 
 REM Include shared scripts in shared.bat
 SET shared_bin=%FLUTTER_ROOT%/bin/internal/shared.bat
+SET SHOREBIRD_FLUTTER_SOURCE=
+SET SHOREBIRD_FLUTTER_DART_ONLY=1
 CALL "%shared_bin%"
+IF ERRORLEVEL 1 EXIT /B %ERRORLEVEL%
 
 SET cache_dir=%FLUTTER_ROOT%\bin\cache
 SET dart_sdk_path=%cache_dir%\dart-sdk

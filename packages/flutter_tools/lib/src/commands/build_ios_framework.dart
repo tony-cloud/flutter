@@ -611,7 +611,7 @@ class BuildIOSFrameworkCommand extends BuildFrameworkCommand {
       }
 
       if (boolArg('cocoapods')) {
-        produceFlutterPodspec(buildInfo.mode, modeDirectory, force: boolArg('force'));
+        await produceFlutterPodspec(buildInfo.mode, modeDirectory, force: boolArg('force'));
       } else {
         // Copy Flutter.xcframework.
         await _traced(
@@ -749,7 +749,11 @@ class BuildIOSFrameworkCommand extends BuildFrameworkCommand {
   /// Create podspec that will download and unzip remote engine assets so host apps can leverage CocoaPods
   /// vendored framework caching.
   @visibleForTesting
-  void produceFlutterPodspec(BuildMode mode, Directory modeDirectory, {bool force = false}) {
+  Future<void> produceFlutterPodspec(
+    BuildMode mode,
+    Directory modeDirectory, {
+    bool force = false,
+  }) async {
     final Status status = globals.logger.startProgress(' ├─Creating Flutter.podspec...');
     try {
       final GitTagVersion gitTagVersion = flutterVersion.gitTagVersion;
@@ -776,11 +780,22 @@ class BuildIOSFrameworkCommand extends BuildFrameworkCommand {
       final String licenseSource = license.readAsStringSync();
       final String artifactsMode = FlutterDarwinPlatform.ios.artifactName(mode);
 
+      final ({Uri url, String? sha256, String versionSuffix}) source = await cache
+          .shorebirdFrameworkPodSource(
+            Uri.parse(
+              '${cache.storageBaseUrl}/flutter_infra_release/flutter/${cache.engineRevision}/'
+              '$artifactsMode/${FlutterDarwinPlatform.ios.artifactZip}',
+            ),
+            FlutterDarwinPlatform.ios.binaryName,
+          );
+      final checksum = source.sha256 == null ? '' : ", :sha256 => '${source.sha256}'";
+      final String sourceUrl = source.url.toString().replaceAll("'", '%27');
+
       final podspecContents =
           '''
 Pod::Spec.new do |s|
   s.name                  = '${FlutterDarwinPlatform.ios.binaryName}'
-  s.version               = '${gitTagVersion.x}.${gitTagVersion.y}.$minorHotfixVersion' # ${flutterVersion.frameworkVersion}
+  s.version               = '${gitTagVersion.x}.${gitTagVersion.y}.$minorHotfixVersion${source.versionSuffix}' # ${flutterVersion.frameworkVersion}
   s.summary               = 'A UI toolkit for beautiful and fast apps.'
   s.description           = <<-DESC
 Flutter is Google's UI toolkit for building beautiful, fast apps for mobile, web, desktop, and embedded devices from a single codebase.
@@ -793,7 +808,7 @@ $licenseSource
 LICENSE
   }
   s.author                = { 'Flutter Dev Team' => 'flutter-dev@googlegroups.com' }
-  s.source                = { :http => '${cache.storageBaseUrl}/flutter_infra_release/flutter/${cache.engineRevision}/$artifactsMode/${FlutterDarwinPlatform.ios.artifactZip}' }
+  s.source                = { :http => '$sourceUrl'$checksum }
   s.documentation_url     = 'https://docs.flutter.dev'
   s.platform              = :ios, '${FlutterDarwinPlatform.ios.deploymentTarget()}'
   s.vendored_frameworks   = '${FlutterDarwinPlatform.ios.xcframeworkName}'

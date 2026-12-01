@@ -39,7 +39,10 @@ import 'base/user_messages.dart';
 import 'base/utils.dart' show getElapsedAsSeconds, getSizeAsPlatformMB;
 import 'convert.dart';
 import 'features.dart';
+import 'shorebird/shorebird_artifact_catalog.dart';
 import 'shorebird/shorebird_artifact_origins.dart';
+import 'shorebird/shorebird_artifact_routes.dart';
+import 'shorebird/shorebird_artifact_store.dart';
 
 const kOpenFlutterStorageUrl = 'http://localhost:8080/download.flutter.io';
 const kFlutterRootEnvironmentVariableName =
@@ -245,6 +248,7 @@ class Cache {
       allowedBaseUrls: <String>[storageBaseUrl, realmlessStorageBaseUrl, cipdBaseUrl],
       stdio: _stdio,
       shorebirdResolver: shorebirdArtifactResolver,
+      shorebirdMetadataFetch: (Uri uri) => shorebirdArtifactStore.fetchMetadata(uri),
     );
   }
 
@@ -257,6 +261,191 @@ class Cache {
     engineRevision: () => engineRevision,
     warn: (String message) => _logger.printWarning(message),
   );
+
+  late final shorebirdArtifactStore = ShorebirdArtifactStore(
+    resolver: shorebirdArtifactResolver,
+    flutterRoot: _rootOverride ?? _fileSystem.directory(flutterRoot),
+    os: _osUtils,
+    client: HttpClient(),
+    host: _osUtils.hostPlatform.cliName,
+  );
+
+  bool _shorebirdOffline = false;
+  bool get shorebirdOffline => _shorebirdOffline || shorebirdArtifactResolver.offlineByDefault;
+
+  Future<Map<String, Object>> resolveShorebirdAndroidMaven({required bool offline}) async {
+    try {
+      return await shorebirdArtifactStore.resolveAndroidMaven(offline: offline);
+    } on Exception catch (error) {
+      throwToolExit('Could not verify Flutter Maven artifacts: $error');
+    }
+  }
+
+  Future<ShorebirdResolvedDownload?> resolveShorebirdArtifact(
+    Uri uri, {
+    bool offline = false,
+    String? target,
+  }) async {
+    try {
+      final bool hardened = shorebirdArtifactResolver.isHardened;
+      return await shorebirdArtifactResolver.resolve(
+        uri,
+        hardened ? shorebirdArtifactStore.fetchMetadata : _artifactUpdater._fetchShorebirdMetadata,
+        host: hardened ? shorebirdArtifactStore.host : null,
+        target: target,
+        offline: offline || shorebirdOffline,
+      );
+    } on Exception catch (error) {
+      throwToolExit('Could not resolve Flutter artifact: $error');
+    }
+  }
+
+  /// Resolves a published Apple pod source using the same catalog as precache.
+  Future<({Uri url, String? sha256, String versionSuffix})> shorebirdFrameworkPodSource(
+    Uri uri,
+    String framework,
+  ) async {
+    final bool hardened = shorebirdArtifactResolver.isHardened;
+    if (!hardened) {
+      return (url: uri, sha256: null, versionSuffix: '');
+    }
+    final ShorebirdResolvedDownload? source = await resolveShorebirdArtifact(
+      uri,
+      target: framework == 'Flutter' ? 'ios-arm64' : 'darwin-x64',
+    );
+    if (source != null && source.custom) {
+      try {
+        await shorebirdArtifactStore.verifyFrameworkArchive(
+          source,
+          framework,
+          offline: shorebirdOffline,
+        );
+      } on Exception catch (error) {
+        throwToolExit('Could not verify the framework pod source: $error');
+      }
+      return (
+        url: source.url,
+        sha256: source.sha256,
+        versionSuffix: '-sb.${shorebirdArtifactResolver.pins.toolchainHex}',
+      );
+    }
+    return (url: source?.url ?? uri, sha256: source?.sha256, versionSuffix: '');
+  }
+
+  Future<Set<ArtifactSet>> _installHardenedEngineArtifacts(
+    Set<DevelopmentArtifact> requiredArtifacts, {
+    required bool offline,
+  }) async {
+    final Iterable<EngineCachedArtifact> engineArtifacts = _artifacts
+        .whereType<EngineCachedArtifact>();
+    final Set<EngineCachedArtifact> required = engineArtifacts
+        .where(
+          (EngineCachedArtifact artifact) =>
+              requiredArtifacts.contains(artifact.developmentArtifact),
+        )
+        .toSet();
+    if (required.isEmpty) {
+      return <ArtifactSet>{};
+    }
+    if (context.get<Artifacts>()?.localEngineInfo != null) {
+      throwToolExit('A hardened Flutter distribution requires its signed engine artifacts.');
+    }
+    final available = <ShorebirdArchivePlan>[];
+    final needed = <ShorebirdArchivePlan>[];
+    final officialReady = <ShorebirdArchivePlan, bool>{};
+    for (final artifact in engineArtifacts) {
+      final List<ShorebirdArchivePlan> plans = artifact.shorebirdArchivePlans(
+        shorebirdArtifactStore.host,
+      );
+      available.addAll(plans);
+      if (required.contains(artifact)) {
+        needed.addAll(plans);
+        final bool warm = await artifact.isUpToDate(_fileSystem);
+        for (final plan in plans) {
+          officialReady[plan] = warm;
+        }
+      }
+    }
+    if (needed.isEmpty) {
+      return required;
+    }
+    try {
+      await shorebirdArtifactStore.installEngineArchives(
+        needed,
+        available,
+        offline: offline,
+        installOfficial:
+            (
+              ShorebirdArchivePlan plan,
+              ShorebirdResolvedDownload download,
+              Directory destination,
+            ) async {
+              if (officialReady[plan] ?? false) {
+                return;
+              }
+              if (offline) {
+                throw ShorebirdOriginException(
+                  'Official route ${plan.route} is not installed for offline use.',
+                );
+              }
+              final Directory location = plan.prefix.isEmpty
+                  ? destination
+                  : _fileSystem.directory(
+                      _fileSystem.path.joinAll(<String>[
+                        destination.path,
+                        ...plan.prefix.split('/'),
+                      ]),
+                    );
+              await _artifactUpdater.downloadResolvedOfficialZip(download, location);
+              final String? license = plan.license;
+              if (license != null) {
+                getLicenseFile().copySync(
+                  _fileSystem.path.joinAll(<String>[destination.path, ...license.split('/')]),
+                );
+              }
+            },
+      );
+    } on Exception catch (error) {
+      throwToolExit('Could not verify the installed Flutter engine artifacts: $error');
+    }
+    _artifactUpdater.removeDownloadedFiles();
+    for (final artifact in required) {
+      setStampFor(artifact.stampName, engineRevision);
+    }
+    return required;
+  }
+
+  Future<void> verifyShorebirdHostEngine() async {
+    if (shorebirdArtifactResolver.isHardened) {
+      await _installHardenedEngineArtifacts(<DevelopmentArtifact>{
+        DevelopmentArtifact.universal,
+      }, offline: shorebirdArtifactResolver.offlineByDefault);
+    }
+  }
+
+  Future<Iterable<Uri>?> shorebirdDoctorArtifacts() async {
+    if (!shorebirdArtifactResolver.isHardened) {
+      return null;
+    }
+    if (shorebirdArtifactResolver.offlineByDefault) {
+      return const <Uri>[];
+    }
+    final ShorebirdArtifactCatalog catalog = await shorebirdArtifactStore.catalog();
+    final String host = shorebirdArtifactStore.host;
+    return <Uri>[
+      shorebirdArtifactResolver
+          .resolvePinnedRoute(catalog, '${shorebirdEngineRoute}engine_stamp.json', host: host)
+          .url,
+      shorebirdArtifactResolver
+          .resolvePinnedRoute(
+            catalog,
+            '$shorebirdEngineRoute$host/artifacts.zip',
+            host: host,
+            target: host,
+          )
+          .url,
+    ];
+  }
 
   static const _hostsBlockedInChina = <String>[
     'storage.googleapis.com',
@@ -372,6 +561,32 @@ class Cache {
     return _lock != null;
   }
 
+  Directory _shorebirdWritableDirectory(String name) {
+    final Directory shorebird = getRoot().childDirectory('shorebird');
+    final Directory directory = shorebird.childDirectory(name);
+    if (_fileSystem.typeSync(shorebird.path, followLinks: false) !=
+            FileSystemEntityType.directory ||
+        _fileSystem.typeSync(directory.path, followLinks: false) !=
+            FileSystemEntityType.directory) {
+      throwToolExit('Managed Flutter cache $name is unavailable. Repair the installed SDK.');
+    }
+    return directory;
+  }
+
+  /// Allocated writable parent for temporary build projects used by precache.
+  Directory get workingDirectory => shorebirdArtifactResolver.isManagedInstallation
+      ? _shorebirdWritableDirectory('working')
+      : getRoot();
+
+  File _managedStateFile(String name) {
+    final File file = _shorebirdWritableDirectory('state').childFile(name);
+    final FileSystemEntityType type = _fileSystem.typeSync(file.path, followLinks: false);
+    if (type != FileSystemEntityType.notFound && type != FileSystemEntityType.file) {
+      throwToolExit('Invalid managed Flutter cache state file ${file.path}.');
+    }
+    return file;
+  }
+
   /// Lock the cache directory.
   ///
   /// This happens while required artifacts are updated
@@ -383,9 +598,9 @@ class Cache {
       return;
     }
     assert(_lock == null);
-    final File lockFile = _fileSystem.file(
-      _fileSystem.path.join(flutterRoot!, 'bin', 'cache', 'lockfile'),
-    );
+    final File lockFile = shorebirdArtifactResolver.isManagedInstallation
+        ? _managedStateFile('lockfile')
+        : _fileSystem.file(_fileSystem.path.join(flutterRoot!, 'bin', 'cache', 'lockfile'));
     try {
       _lock = lockFile.openSync(mode: FileMode.write);
     } on FileSystemException catch (e) {
@@ -562,6 +777,9 @@ class Cache {
     } on ShorebirdOriginException catch (error) {
       throwToolExit(error.message);
     }
+    if (shorebirdArtifactResolver.isHardened) {
+      return shorebirdOrigins.officialBaseUrl;
+    }
     String? overrideUrl = shorebirdOrigins.officialBaseUrl == kShorebirdOfficialStorageUrl
         ? null
         : shorebirdOrigins.officialBaseUrl;
@@ -737,7 +955,12 @@ class Cache {
   /// Delete all stamp files maintained by the cache.
   void clearStampFiles() {
     try {
-      getStampFileFor('flutter_tools').deleteSync();
+      final File toolStamp = getStampFileFor('flutter_tools');
+      if (shorebirdArtifactResolver.isManagedInstallation) {
+        ErrorHandlingFileSystem.deleteIfExists(toolStamp);
+      } else {
+        toolStamp.deleteSync();
+      }
       for (final ArtifactSet artifact in _artifacts) {
         final File file = getStampFileFor(artifact.stampName);
         ErrorHandlingFileSystem.deleteIfExists(file);
@@ -763,10 +986,16 @@ class Cache {
   }
 
   void setStampFor(String artifactName, String version) {
+    if (artifactName == 'engine' && shorebirdArtifactResolver.isManagedInstallation) {
+      throwToolExit('The engine identity belongs to the managed Flutter installation.');
+    }
     getStampFileFor(artifactName).writeAsStringSync(version);
   }
 
   File getStampFileFor(String artifactName) {
+    if (artifactName != 'engine' && shorebirdArtifactResolver.isManagedInstallation) {
+      return _managedStateFile('$artifactName.stamp');
+    }
     return _fileSystem.file(_fileSystem.path.join(getRoot().path, '$artifactName.stamp'));
   }
 
@@ -778,6 +1007,10 @@ class Cache {
   }
 
   Future<bool> isUpToDate() async {
+    if (shorebirdArtifactResolver.isHardened) {
+      // Let the selected groups perform content verification in updateAll.
+      return false;
+    }
     for (final ArtifactSet artifact in _artifacts) {
       if (!await artifact.isUpToDate(_fileSystem)) {
         return false;
@@ -788,12 +1021,16 @@ class Cache {
 
   /// Returns the list of artifacts that need updating from [requiredArtifacts].
   Future<List<ArtifactSet>> _collectArtifactsToUpdate(
-    Set<DevelopmentArtifact> requiredArtifacts,
-  ) async {
+    Set<DevelopmentArtifact> requiredArtifacts, {
+    Set<ArtifactSet> verified = const <ArtifactSet>{},
+  }) async {
     final artifactsToUpdate = <ArtifactSet>[];
     final isLocalEngine = context.get<Artifacts>()?.localEngineInfo != null;
 
     for (final ArtifactSet artifact in _artifacts) {
+      if (verified.contains(artifact)) {
+        continue;
+      }
       if (!requiredArtifacts.contains(artifact.developmentArtifact)) {
         _logger.printTrace('Artifact $artifact is not required, skipping update.');
         continue;
@@ -818,7 +1055,18 @@ class Cache {
       return;
     }
 
-    final List<ArtifactSet> artifactsToUpdate = await _collectArtifactsToUpdate(requiredArtifacts);
+    final bool hardened = shorebirdArtifactResolver.isHardened;
+    if (hardened) {
+      _shorebirdOffline = offline || shorebirdOffline;
+      offline = shorebirdOffline;
+    }
+    final Set<ArtifactSet> verified = hardened
+        ? await _installHardenedEngineArtifacts(requiredArtifacts, offline: offline)
+        : const <ArtifactSet>{};
+    final List<ArtifactSet> artifactsToUpdate = await _collectArtifactsToUpdate(
+      requiredArtifacts,
+      verified: verified,
+    );
 
     if (artifactsToUpdate.isEmpty) {
       return;
@@ -866,20 +1114,45 @@ class Cache {
     final bool includeAllPlatformsState = this.includeAllPlatforms;
     var allAvailable = true;
     this.includeAllPlatforms = includeAllPlatforms;
-    for (final ArtifactSet cachedArtifact in _artifacts) {
-      if (cachedArtifact is EngineCachedArtifact) {
-        allAvailable &= await cachedArtifact.checkForArtifacts(engineVersion);
+    try {
+      for (final ArtifactSet cachedArtifact in _artifacts) {
+        if (cachedArtifact is EngineCachedArtifact) {
+          allAvailable &= await cachedArtifact.checkForArtifacts(engineVersion);
+        }
       }
+    } finally {
+      this.includeAllPlatforms = includeAllPlatformsState;
     }
-    this.includeAllPlatforms = includeAllPlatformsState;
     return allAvailable;
   }
 
-  Future<bool> doesRemoteExist(String message, Uri url) async {
+  Future<bool> doesRemoteExist(String message, Uri url, {String? host, String? target}) async {
     final Status status = _logger.startProgress(message);
     bool exists;
     try {
-      exists = await _net.doesRemoteFileExist(url);
+      if (shorebirdArtifactResolver.isHardened && shorebirdOffline) {
+        throwToolExit('Remote artifact availability cannot be checked in offline mode.');
+      }
+      final ShorebirdResolvedDownload? download;
+      if (host != null && shorebirdArtifactResolver.isHardened) {
+        try {
+          download = await shorebirdArtifactResolver.resolve(
+            url,
+            shorebirdArtifactStore.fetchMetadata,
+            host: host,
+            target: target,
+          );
+        } on Exception catch (error) {
+          throwToolExit('Could not resolve remote artifact availability: $error');
+        }
+      } else {
+        download = shorebirdArtifactResolver.isHardened
+            ? await resolveShorebirdArtifact(url, target: target)
+            : null;
+      }
+      exists = shorebirdArtifactResolver.isHardened && download != null
+          ? await shorebirdArtifactStore.doesRemoteExist(download.url)
+          : await _net.doesRemoteFileExist(download?.url ?? url);
     } finally {
       status.stop();
     }
@@ -973,7 +1246,7 @@ abstract class CachedArtifact extends ArtifactSet {
     OperatingSystemUtils operatingSystemUtils, {
     bool offline = false,
   }) async {
-    if (!location.existsSync()) {
+    if (shouldCreateLocation && !location.existsSync()) {
       try {
         location.createSync(recursive: true);
       } on FileSystemException catch (err) {
@@ -1005,6 +1278,10 @@ abstract class CachedArtifact extends ArtifactSet {
     }
     artifactUpdater.removeDownloadedFiles();
   }
+
+  /// Creates the destination before [updateInner] for legacy in-place
+  /// extractors. Signed installs manage their own staging directories.
+  bool get shouldCreateLocation => true;
 
   /// Hook method for extra checks for being up-to-date.
   bool isUpToDateInner(FileSystem fileSystem) => true;
@@ -1099,10 +1376,79 @@ abstract class EngineCachedArtifact extends CachedArtifact {
     }
   }
 
+  /// Determines where Flutter installs each signed ZIP. A nested engine
+  /// directory such as android-arm64-release/darwin-x64 is owned together
+  /// with other archives that install beneath android-arm64-release.
+  List<ShorebirdArchivePlan> shorebirdArchivePlans(String host) {
+    final result = <ShorebirdArchivePlan>[];
+    for (final String package in getPackageDirs()) {
+      result.add((
+        route: '$shorebirdEngineRoute$package.zip',
+        destination: cache.getCacheDir('pkg', shouldCreate: false),
+        prefix: '',
+        host: host,
+        target: 'any',
+        license: null,
+      ));
+    }
+    for (final List<String> tool in getBinaryDirs()) {
+      final String path = tool[1];
+      final List<String> dirs = tool[0].split('/');
+      final String? sdkHost = RegExp(r'^dart-sdk-([^/]+)\.zip$').firstMatch(path)?[1];
+      final String? target =
+          sdkHost ??
+          (path.startsWith('ios')
+              ? 'ios-arm64'
+              : RegExp(
+                  r'^((?:windows|darwin|linux|android)-(?:arm64|x64|arm))(?:-|/)',
+                ).firstMatch(path)?[1]);
+      final String? routeHost =
+          sdkHost ??
+          RegExp(r'/((?:windows|darwin|linux)-(?:x64|arm64))\.zip$').firstMatch(path)?[1] ??
+          (RegExp(r'/(?:font-subset|artifacts)\.zip$').hasMatch(path) &&
+                  shorebirdArtifactHosts.contains(target)
+              ? target
+              : null);
+      final String requestedHost = cache.includeAllPlatforms ? routeHost ?? host : host;
+      final String prefix = dirs.skip(1).join('/');
+      result.add((
+        route: '$shorebirdEngineRoute$path',
+        destination: cache
+            .getRoot()
+            .childDirectory('artifacts')
+            .childDirectory('engine')
+            .childDirectory(dirs.first),
+        prefix: prefix,
+        host: requestedHost,
+        target: target,
+        license: getLicenseDirs().contains(tool[0])
+            ? (prefix.isEmpty ? 'LICENSE' : '$prefix/LICENSE')
+            : null,
+      ));
+    }
+    return result;
+  }
+
   Future<bool> checkForArtifacts(String? engineVersion) async {
     engineVersion ??= version;
     final url = '${cache.storageBaseUrl}/flutter_infra_release/flutter/$engineVersion/';
 
+    if (cache.shorebirdArtifactResolver.isHardened) {
+      for (final ShorebirdArchivePlan plan in shorebirdArchivePlans(
+        cache.shorebirdArtifactStore.host,
+      )) {
+        final String suffix = plan.route.substring(shorebirdEngineRoute.length);
+        if (!await cache.doesRemoteExist(
+          'Checking $suffix is available...',
+          Uri.parse('$url$suffix'),
+          host: plan.host,
+          target: plan.target,
+        )) {
+          return false;
+        }
+      }
+      return true;
+    }
     var exists = false;
     for (final String pkgName in getPackageDirs()) {
       exists = await cache.doesRemoteExist(
@@ -1154,7 +1500,9 @@ class ArtifactUpdater {
     required List<String> allowedBaseUrls,
     Stdio? stdio,
     ShorebirdArtifactResolver? shorebirdResolver,
+    ShorebirdFetch? shorebirdMetadataFetch,
   }) : _shorebirdResolver = shorebirdResolver,
+       _shorebirdMetadataFetch = shorebirdMetadataFetch,
        _operatingSystemUtils = operatingSystemUtils,
        _httpClient = httpClient,
        _logger = logger,
@@ -1185,6 +1533,7 @@ class ArtifactUpdater {
 
   /// Open Shorebird: maps engine routes to verified origins (null in tests).
   final ShorebirdArtifactResolver? _shorebirdResolver;
+  final ShorebirdFetch? _shorebirdMetadataFetch;
 
   /// Keep track of the files we've downloaded for this execution so we
   /// can delete them after completion. We don't delete them right after
@@ -1253,6 +1602,16 @@ class ArtifactUpdater {
     return _downloadArchive(artifactName, url, location, _operatingSystemUtils.unzip);
   }
 
+  Future<void> downloadResolvedOfficialZip(ShorebirdResolvedDownload download, Directory location) {
+    return _downloadArchive(
+      download.route,
+      download.url,
+      location,
+      _operatingSystemUtils.unzip,
+      resolvedOfficial: download,
+    );
+  }
+
   /// Download a gzipped tarball from the given [url] and unpack it to [location].
   Future<void> downloadZippedTarball(String artifactName, Uri url, Directory location) {
     return _downloadArchive(artifactName, url, location, _operatingSystemUtils.unpack);
@@ -1282,9 +1641,13 @@ class ArtifactUpdater {
     String artifactName,
     Uri url,
     Directory location,
-    void Function(File, Directory) extractor,
-  ) async {
-    final ShorebirdResolvedDownload? shorebird = await _resolveShorebird(url);
+    void Function(File, Directory) extractor, {
+    ShorebirdResolvedDownload? resolvedOfficial,
+  }) async {
+    final ShorebirdResolvedDownload? shorebird = resolvedOfficial ?? await _resolveShorebird(url);
+    if (shorebird != null && shorebird.custom && (_shorebirdResolver?.isHardened ?? false)) {
+      throwToolExit('Signed custom route ${shorebird.route} requires a verified install plan.');
+    }
     if (shorebird != null) {
       url = shorebird.url;
     }
@@ -1423,6 +1786,9 @@ class ArtifactUpdater {
     }
 
     final HttpClientRequest request = await _httpClient.getUrl(url);
+    if (resolved && (_shorebirdResolver?.isHardened ?? false)) {
+      request.followRedirects = false;
+    }
     final HttpClientResponse response = await request.close();
     if (response.statusCode != HttpStatus.ok) {
       throw Exception(response.statusCode);
@@ -1466,9 +1832,14 @@ class ArtifactUpdater {
       return null;
     }
     try {
-      return await resolver.resolve(url, _fetchShorebirdMetadata);
-    } on ShorebirdOriginException catch (error) {
-      throwToolExit(error.message);
+      return await resolver.resolve(
+        url,
+        resolver.isHardened
+            ? _shorebirdMetadataFetch ?? _fetchShorebirdMetadata
+            : _fetchShorebirdMetadata,
+      );
+    } on Exception catch (error) {
+      throwToolExit(error.toString());
     }
   }
 

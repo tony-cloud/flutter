@@ -37,8 +37,10 @@ class ShorebirdVerifyArtifactCommand extends FlutterCommand {
       );
   }
 
+  static const commandName = 'shorebird-verify-artifact';
+
   @override
-  final String name = 'shorebird-verify-artifact';
+  String get name => commandName;
 
   @override
   final String description =

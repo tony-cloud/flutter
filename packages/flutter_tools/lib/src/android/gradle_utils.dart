@@ -17,8 +17,10 @@ import '../base/version.dart';
 import '../base/version_range.dart';
 import '../build_info.dart';
 import '../cache.dart';
+import '../convert.dart';
 import '../globals.dart' as globals;
 import '../project.dart';
+import '../shorebird/shorebird_artifact_origins.dart' show shorebirdIsManagedInstallation;
 import 'android_sdk.dart';
 
 // These are the versions used in the project templates.
@@ -214,6 +216,11 @@ const gradleDirectoryName = 'gradle';
 const gradleWrapperDirectoryName = 'wrapper';
 const gradleWrapperPropertiesFilename = 'gradle-wrapper.properties';
 
+bool _usesManagedGradle(FileSystem fileSystem) {
+  final String? root = Cache.flutterRoot;
+  return root != null && shorebirdIsManagedInstallation(fileSystem, root);
+}
+
 /// Provides utilities to run a Gradle task, such as finding the Gradle executable
 /// or constructing a Gradle project.
 class GradleUtils {
@@ -232,13 +239,17 @@ class GradleUtils {
   final Logger _logger;
   final OperatingSystemUtils _operatingSystemUtils;
 
-  /// Gets the Gradle executable path and prepares the Gradle project.
-  /// This is the `gradlew` or `gradlew.bat` script in the `android/` directory.
+  /// Gets the project wrapper or the host Gradle executable for this build.
   String getExecutable(FlutterProject project) {
     final Directory androidDir = project.android.hostAppGradleRoot;
-    injectGradleWrapperIfNeeded(androidDir);
-
     final File gradle = androidDir.childFile(getGradlewFileName(_platform));
+    if (_usesManagedGradle(androidDir.fileSystem)) {
+      if (_managedProjectWrapper(androidDir) == null) {
+        return getHostExecutable();
+      }
+    } else {
+      injectGradleWrapperIfNeeded(androidDir);
+    }
 
     if (gradle.existsSync()) {
       _logger.printTrace('Using gradle from ${gradle.absolute.path}.');
@@ -253,8 +264,104 @@ class GradleUtils {
     );
   }
 
+  File? _managedProjectWrapper(Directory directory) {
+    final Directory wrapper = directory
+        .childDirectory(gradleDirectoryName)
+        .childDirectory(gradleWrapperDirectoryName);
+    final File launcher = directory.childFile(getGradlewFileName(_platform));
+    final files = <File>[
+      launcher,
+      wrapper.childFile('gradle-wrapper.jar'),
+      wrapper.childFile(gradleWrapperPropertiesFilename),
+    ];
+    if (!files.every((file) => file.existsSync())) {
+      return null;
+    }
+    files.forEach(_assertOutsideInstallation);
+    return launcher;
+  }
+
+  /// Finds the caller's Gradle for an installed SDK.
+  String getHostExecutable() {
+    final name = _platform.isWindows ? 'gradle.bat' : 'gradle';
+    final File? gradle = _operatingSystemUtils.which(name);
+    if (gradle == null) {
+      throwToolExit('Install a compatible Gradle distribution and add $name to PATH.');
+    }
+    _assertOutsideInstallation(gradle);
+    return gradle.absolute.path;
+  }
+
+  /// Creates a temporary project inside the installer's caller-owned Gradle state.
+  Directory createManagedPrecacheProject(FileSystem fileSystem) {
+    final Directory sdk = fileSystem.directory(Cache.flutterRoot);
+    final File mapping = sdk.parent
+        .childDirectory('.shorebird-install')
+        .childFile('gradle-state.json');
+    final Directory includedState = sdk
+        .childDirectory('packages')
+        .childDirectory('flutter_tools')
+        .childDirectory('gradle')
+        .childDirectory('.gradle');
+    Never invalidMapping() => throwToolExit(
+      'Gradle precache requires the installer-provisioned Gradle state mapping. '
+      'Check the managed installation at ${sdk.parent.path}.',
+    );
+    final Object? data;
+    try {
+      data = json.decode(mapping.readAsStringSync());
+    } on FormatException {
+      invalidMapping();
+    } on FileSystemException {
+      invalidMapping();
+    }
+    if (data is! Map<String, Object?> || data['owner'] is! String) {
+      invalidMapping();
+    }
+    final Object? path = data['path'];
+    if (path is! String) {
+      invalidMapping();
+    }
+    final Directory state = fileSystem.directory(path);
+    if (!fileSystem.path.isAbsolute(path) ||
+        !state.existsSync() ||
+        fileSystem.typeSync(includedState.path, followLinks: false) != FileSystemEntityType.link ||
+        !fileSystem.path.equals(
+          state.resolveSymbolicLinksSync(),
+          includedState.resolveSymbolicLinksSync(),
+        )) {
+      invalidMapping();
+    }
+    _assertOutsideInstallation(state);
+    // The installer checks the target and its ancestors for the caller and
+    // cache-writer accounts, including the Windows DACL. Use that bound target.
+    final Directory project = state.createTempSync('precache-');
+    if (!_platform.isWindows && (project.statSync().mode & 0x3f) != 0) {
+      project.deleteSync();
+      throwToolExit('Could not create a private Gradle precache project in $path.');
+    }
+    return project;
+  }
+
+  void _assertOutsideInstallation(FileSystemEntity entity) {
+    final FileSystem fs = entity.fileSystem;
+    final Directory installation = fs.directory(Cache.flutterRoot).parent;
+    final String path = entity.resolveSymbolicLinksSync();
+    final String installed = installation.resolveSymbolicLinksSync();
+    if (fs.path.equals(installed, path) ||
+        fs.path.isWithin(installation.absolute.path, entity.absolute.path) ||
+        fs.path.isWithin(installed, path)) {
+      throwToolExit(
+        'Choose Gradle files outside the Shorebird installation. ${entity.path} resolves to $path.',
+      );
+    }
+  }
+
   /// Injects the Gradle wrapper files if any of these files don't exist in [directory].
   void injectGradleWrapperIfNeeded(Directory directory) {
+    if (_usesManagedGradle(directory.fileSystem)) {
+      return;
+    }
     copyDirectory(
       _cache.getArtifactDirectory('gradle_wrapper'),
       directory,
@@ -369,18 +476,32 @@ Future<String?> getGradleVersionFromFile(Directory directory, Logger logger) asy
 Future<String?> getGradleVersion(
   Directory directory,
   Logger logger,
-  ProcessManager processManager,
-) async {
-  final String? gradleVersion = await getGradleVersionFromFile(directory, logger);
-  if (gradleVersion != null) {
-    return gradleVersion;
+  ProcessManager processManager, {
+  GradleUtils? gradleUtils,
+}) async {
+  String? executable = 'gradle';
+  if (_usesManagedGradle(directory.fileSystem)) {
+    try {
+      if (gradleUtils?._managedProjectWrapper(directory) != null) {
+        return await getGradleVersionFromFile(directory, logger);
+      }
+      executable = gradleUtils?.getHostExecutable();
+    } on ToolExit catch (error) {
+      logger.printTrace(error.message ?? error.toString());
+      return null;
+    }
+  } else {
+    final String? gradleVersion = await getGradleVersionFromFile(directory, logger);
+    if (gradleVersion != null) {
+      return gradleVersion;
+    }
   }
   logger.printTrace('Falling back to system gradle');
   // System installed Gradle version.
   // TODO(reidbaker): Modify this gradle execution to use gradlew.
-  if (processManager.canRun('gradle')) {
+  if (executable != null && processManager.canRun(executable)) {
     final gradleVersionsVerbose =
-        (await processManager.run(<String>['gradle', gradleVersionsFlag])).stdout as String;
+        (await processManager.run(<String>[executable, gradleVersionsFlag])).stdout as String;
     // Expected format:
     /*
 
@@ -436,7 +557,8 @@ Future<String?> getKgpVersion(
   // Instead the kgpVersion task is a custom flutter task dynamically added that can
   // print the kgp version if gradle can run successfully.
 
-  if (processManager.canRun('./gradlew', workingDirectory: androidDirectory.path)) {
+  if (!_usesManagedGradle(androidDirectory.fileSystem) &&
+      processManager.canRun('./gradlew', workingDirectory: androidDirectory.path)) {
     final ProcessResult command = await processManager.run(<String>[
       './gradlew',
       'kgpVersion',

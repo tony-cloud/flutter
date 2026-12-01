@@ -24,6 +24,7 @@ import 'package:flutter_tools/src/globals.dart' as globals;
 import 'package:flutter_tools/src/ios/plist_parser.dart';
 import 'package:flutter_tools/src/ios/xcodeproj.dart';
 import 'package:flutter_tools/src/project.dart';
+import 'package:flutter_tools/src/project_validator_result.dart';
 import 'package:meta/meta.dart';
 import 'package:test/fake.dart';
 
@@ -549,6 +550,73 @@ dependencies {
         addGradleWrapperFile(project.directory, gradleV);
         return project;
       }
+
+      Future<ProjectValidatorResult> validateManagedKgpFromCatalog(String gradleVersion) async {
+        final FlutterProject project = (await configureGradleAgpForTest(
+          gradleV: gradleVersion,
+          agpV: '8.7.2',
+        ))!;
+        final Directory android = project.android.hostAppGradleRoot;
+        android.childFile(gradle_utils.getGradlewFileName(globals.platform)).createSync();
+        project.android.gradleWrapperPropertiesFile.parent
+            .childFile('gradle-wrapper.jar')
+            .createSync();
+        android.childFile('settings.gradle.kts').writeAsStringSync('''
+plugins {
+    alias(libs.plugins.kotlin.android) apply false
+}
+''');
+        android.childDirectory('gradle').childFile('libs.versions.toml').writeAsStringSync('''
+[versions]
+kotlin = "2.2.20"
+[plugins]
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+''');
+        final Directory sdk = globals.fs.systemTempDirectory.childDirectory('managed-sdk');
+        sdk
+            .childDirectory('bin')
+            .childDirectory('internal')
+            .childFile('shorebird_install.tsv')
+            .createSync(recursive: true);
+        final String? previousRoot = Cache.flutterRoot;
+        Cache.flutterRoot = sdk.path;
+        try {
+          return await project.android.validateJavaAndGradleAgpVersions();
+        } finally {
+          Cache.flutterRoot = previousRoot;
+        }
+      }
+
+      _testInMemory(
+        'managed KGP version catalog reports an undetermined result without running Gradle',
+        () async {
+          final ProjectValidatorResult result = await validateManagedKgpFromCatalog('8.11.1');
+          expect(result.status, StatusProjectValidator.warning);
+          expect(
+            result.value,
+            contains('Could not determine the Kotlin Gradle Plugin (KGP) version'),
+          );
+          expect(result.value, isNot(contains('Incompatible')));
+        },
+        java: FakeJava(version: Version(17, 0, 2)),
+        processManager: FakeProcessManager.empty(),
+      );
+
+      _testInMemory(
+        'managed undetermined KGP preserves a known Gradle and AGP incompatibility',
+        () async {
+          final ProjectValidatorResult result = await validateManagedKgpFromCatalog('8.0');
+          expect(result.status, StatusProjectValidator.error);
+          expect(result.value, contains('Incompatible Gradle/AGP versions'));
+          expect(
+            result.value,
+            contains('Could not determine the Kotlin Gradle Plugin (KGP) version'),
+          );
+          expect(result.value, isNot(contains('Incompatible AGP/KGP')));
+        },
+        java: FakeJava(version: Version(17, 0, 2)),
+        processManager: FakeProcessManager.empty(),
+      );
 
       // Tests in this group that use overrides and _testInMemory should
       // be placed in their own group to avoid test pollution. This is

@@ -21,6 +21,7 @@ import 'base/utils.dart';
 import 'base/version.dart';
 import 'base/yaml.dart';
 import 'bundle.dart' as bundle;
+import 'cache.dart';
 import 'cmake_project.dart';
 import 'convert.dart';
 import 'dart/package_map.dart';
@@ -32,6 +33,7 @@ import 'migrations/analysis_options_migration.dart';
 import 'package_graph.dart';
 import 'platform_plugins.dart';
 import 'project_validator_result.dart';
+import 'shorebird/shorebird_artifact_origins.dart' show shorebirdIsManagedInstallation;
 import 'template.dart';
 import 'xcode_project.dart';
 
@@ -796,6 +798,8 @@ class AndroidProject extends FlutterProjectPlatform {
       value: validJavaGradleAgpVersions.description,
       status: validJavaGradleAgpVersions.success
           ? StatusProjectValidator.success
+          : validJavaGradleAgpVersions.undetermined
+          ? StatusProjectValidator.warning
           : StatusProjectValidator.error,
     );
   }
@@ -808,6 +812,7 @@ class AndroidProject extends FlutterProjectPlatform {
       hostAppGradleRoot,
       globals.logger,
       globals.processManager,
+      gradleUtils: globals.gradleUtils,
     );
     final String? agpVersion = gradle.getAgpVersion(hostAppGradleRoot, globals.logger);
     final String? javaVersion = versionToParsableString(globals.java?.version);
@@ -816,6 +821,11 @@ class AndroidProject extends FlutterProjectPlatform {
       globals.logger,
       globals.processManager,
     );
+    final String? sdk = Cache.flutterRoot;
+    final bool undeterminedKgp =
+        kgpVersion == null &&
+        sdk != null &&
+        shorebirdIsManagedInstallation(parent.directory.fileSystem, sdk);
 
     // Assume valid configuration.
     String description = validJavaGradleAgpKgpString;
@@ -832,17 +842,13 @@ class AndroidProject extends FlutterProjectPlatform {
       gradleVersion: gradleVersion,
     );
 
-    final bool compatibleKgpGradle = gradle.validateGradleAndKGP(
-      globals.logger,
-      gradleV: gradleVersion,
-      kgpV: kgpVersion,
-    );
+    final bool compatibleKgpGradle =
+        undeterminedKgp ||
+        gradle.validateGradleAndKGP(globals.logger, gradleV: gradleVersion, kgpV: kgpVersion);
 
-    final bool compatibleAgpKgp = gradle.validateAgpAndKgp(
-      globals.logger,
-      agpV: agpVersion,
-      kgpV: kgpVersion,
-    );
+    final bool compatibleAgpKgp =
+        undeterminedKgp ||
+        gradle.validateAgpAndKgp(globals.logger, agpV: agpVersion, kgpV: kgpVersion);
 
     // Begin description formatting.
     if (!compatibleGradleAgp) {
@@ -889,9 +895,18 @@ See the link below for more information:
   $kgpCompatUrl
 ''';
     }
+    final bool compatible =
+        compatibleJavaGradle && compatibleGradleAgp && compatibleKgpGradle && compatibleAgpKgp;
+    if (undeterminedKgp) {
+      description =
+          '${compatible ? '' : '${description.trim()}\n\n'}'
+          'Could not determine the Kotlin Gradle Plugin (KGP) version from the project settings. '
+          'Check its compatibility with your Gradle and Android Gradle Plugin versions.\n$kgpCompatUrl';
+    }
     return CompatibilityResult(
-      compatibleJavaGradle && compatibleGradleAgp && compatibleKgpGradle && compatibleAgpKgp,
+      compatible && !undeterminedKgp,
       description,
+      undetermined: compatible && undeterminedKgp,
     );
   }
 
@@ -1227,9 +1242,10 @@ class FuchsiaProject {
 // together.
 @visibleForTesting
 class CompatibilityResult {
-  CompatibilityResult(this.success, this.description);
+  CompatibilityResult(this.success, this.description, {this.undetermined = false});
   final bool success;
   final String description;
+  final bool undetermined;
 }
 
 /// Converts a [Version] to a string that can be parsed by [Version.parse].

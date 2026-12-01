@@ -1,0 +1,46 @@
+// Copyright 2014 The Flutter Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+import groovy.json.JsonSlurper
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+
+def sdk = settingsDir.parentFile.parentFile.parentFile.canonicalFile
+def descriptor = new File(sdk, 'bin/internal/toolchain_security.json')
+if (!descriptor.isFile() || new JsonSlurper().parse(descriptor).security_profile == 'legacy') {
+    return
+}
+
+// The plugin's sources live in the installer-owned SDK. The Gradle home and
+// project belong to the caller, with their own permissions and cache policy.
+def caller = gradle.parent ?: gradle
+def callerProject = caller.startParameter.projectDir ?: caller.startParameter.currentDir
+def key = MessageDigest.getInstance('SHA-256').digest(
+    [sdk.path, callerProject.canonicalPath, gradle.gradleVersion].join('\u0000').getBytes(StandardCharsets.UTF_8)
+).encodeHex().toString()
+def home = gradle.gradleUserHomeDir.canonicalFile
+def output = new File(home, "caches/shorebird-flutter-plugin/$key")
+def installation = sdk.parentFile.toPath()
+def outputDirectory = { name ->
+    def directory = new File(output, name)
+    if (directory.canonicalFile != directory || directory.toPath().startsWith(installation)) {
+        throw new GradleException('Use a Gradle user home outside the Shorebird installation for Gradle build outputs.')
+    }
+    return directory
+}
+
+// Gradle opens .gradle before loading settings and requires a writable project
+// directory afterward. The installer maps .gradle to the caller's private state.
+rootProject.projectDir = new File(settingsDir, '.gradle')
+rootProject.buildFileName = '../build.gradle.kts'
+if (rootProject.buildFile.canonicalFile != new File(settingsDir, 'build.gradle.kts').canonicalFile) {
+    throw new GradleException('The Flutter Gradle build file must resolve to the installed SDK.')
+}
+def buildOutput = outputDirectory('build')
+def kotlinOutput = outputDirectory('kotlin')
+gradle.beforeProject { project ->
+    project.layout.buildDirectory.set(buildOutput)
+    project.extensions.extraProperties.set('kotlin.project.persistent.dir', kotlinOutput.absolutePath)
+    project.extensions.extraProperties.set('kotlin.project.persistent.dir.gradle.disableWrite', 'true')
+}

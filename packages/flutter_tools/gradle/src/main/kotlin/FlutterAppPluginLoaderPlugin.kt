@@ -37,6 +37,8 @@ class FlutterAppPluginLoaderPlugin : Plugin<Settings> {
             ) { "flutter.sdk not set in local.properties" }
         }
 
+        ShorebirdAndroidMaven.configure(settings, File(settings.extraProperties.get(FLUTTER_SDK_PATH) as String))
+
         settings.apply {
             from(
                 Paths.get(

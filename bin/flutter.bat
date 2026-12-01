@@ -22,13 +22,6 @@ REM If available, add location of bundled mingit to PATH
 SET mingit_path=%FLUTTER_ROOT%\bin\mingit\cmd
 IF EXIST "%mingit_path%" SET PATH=%PATH%;%mingit_path%
 
-REM Test if Git is available on the host
-WHERE /Q git
-IF "%ERRORLEVEL%" NEQ "0" (
-  ECHO Error: Unable to find git in your PATH.
-  EXIT /B 1
-)
-
 REM Detect which PowerShell executable is available on the host
 REM PowerShell version <= 5: PowerShell.exe
 REM PowerShell version >= 6: pwsh.exe
@@ -42,6 +35,13 @@ WHERE /Q pwsh && (
     EXIT /B 1
 )
 
+IF EXIST "%FLUTTER_ROOT%\bin\internal\shorebird_install.tsv" GOTO bootstrap_dispatch
+IF EXIST "%FLUTTER_ROOT%\bin\internal\toolchain_security.json" GOTO bootstrap_dispatch
+WHERE /Q git
+IF ERRORLEVEL 1 (
+  ECHO Error: Unable to find git in your PATH.
+  EXIT /B 1
+)
 REM  Test if the flutter directory is a git clone, otherwise git rev-parse HEAD would fail
 IF NOT EXIST "%flutter_root%\.git" (
   ECHO Error: The Flutter directory is not a clone of the GitHub project.
@@ -51,13 +51,18 @@ IF NOT EXIST "%flutter_root%\.git" (
   EXIT 1
 )
 
+:bootstrap_dispatch
 REM Include shared scripts in shared.bat
 SET shared_bin=%FLUTTER_ROOT%\bin\internal\shared.bat
+SET SHOREBIRD_FLUTTER_SOURCE=
+SET SHOREBIRD_FLUTTER_DART_ONLY=
 CALL "%shared_bin%"
+IF ERRORLEVEL 1 EXIT /B %ERRORLEVEL%
 
 SET flutter_tools_dir=%FLUTTER_ROOT%\packages\flutter_tools
 SET cache_dir=%FLUTTER_ROOT%\bin\cache
 SET snapshot_path=%cache_dir%\flutter_tools.snapshot
+IF DEFINED SHOREBIRD_FLUTTER_SOURCE SET snapshot_path=%flutter_tools_dir%\bin\flutter_tools.dart
 SET dart_sdk_path=%cache_dir%\dart-sdk
 SET dart=%dart_sdk_path%\bin\dart.exe
 

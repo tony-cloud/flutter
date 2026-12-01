@@ -41,7 +41,7 @@ class DoctorCommand extends FlutterCommand {
       final String engineRevision = stringArg('check-for-remote-artifacts')!;
       if (engineRevision.startsWith(RegExp(r'[a-f0-9]{1,40}'))) {
         final bool success = await globals.doctor?.checkRemoteArtifacts(engineRevision) ?? false;
-        if (success) {
+        if (!success) {
           throwToolExit(
             'Artifacts for engine $engineRevision are missing or are '
             'not yet available.',

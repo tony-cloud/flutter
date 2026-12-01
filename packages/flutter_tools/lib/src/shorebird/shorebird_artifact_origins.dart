@@ -12,9 +12,9 @@
 ///  * `PUB_HOSTED_URL` applies to Pub only and is never read here.
 ///  * `FLUTTER_STORAGE_BASE_URL` names an origin of *official-compatible*
 ///    artifacts. It never serves a custom (patched) route.
-///  * `SHOREBIRD_ARTIFACT_BASE_URL` names the custom artifact store. Custom
-///    routes resolve to `<store>/shorebird/<route>`, and the signed catalog for
-///    an engine is `<store>/shorebird/<engine>/artifact-catalog.v1.json`.
+///  * `SHOREBIRD_ARTIFACT_BASE_URL` names the custom artifact store. A
+///    hardened distribution resolves its signed v4 catalog and custom routes
+///    beneath `<store>/shorebird/toolchains/<toolchain-hex>/`.
 ///  * `SHOREBIRD_ORIGIN_MODE=legacy-mirror`, or the compatibility aliases
 ///    `SHOREBIRD_DOWNLOAD_URL` / `SHOREBIRD_FLUTTER_STORAGE_BASE_URL` (or
 ///    `FLUTTER_STORAGE_BASE_URL` naming the open artifact proxy), select one
@@ -22,10 +22,14 @@
 ///  * Conflicting settings are errors, never a silent choice.
 library;
 
-import 'package:crypto/crypto.dart' show sha256;
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart' show Digest, sha256;
 
 import '../base/file_system.dart';
 import 'shorebird_artifact_catalog.dart';
+import 'shorebird_artifact_pins.dart';
+import 'shorebird_artifact_routes.dart';
 import 'shorebird_release_trust.dart';
 
 /// The open artifact proxy; as `FLUTTER_STORAGE_BASE_URL` it is the legacy
@@ -38,7 +42,12 @@ const kShorebirdOfficialStorageUrl = 'https://storage.googleapis.com';
 /// The default custom artifact store: the operator's self-hosted server.
 const kShorebirdDefaultArtifactStoreUrl = 'http://localhost:8080/artifacts';
 
+const kShorebirdPinnedCatalogFileName = 'artifact-catalog.v4.json';
 const kShorebirdCatalogFileName = 'artifact-catalog.v1.json';
+
+/// The public SDK layout is provisioned by the managed Shorebird installer.
+bool shorebirdIsManagedInstallation(FileSystem fileSystem, String root) =>
+    fileSystem.isFileSync(fileSystem.path.join(root, 'bin', 'internal', 'shorebird_install.tsv'));
 
 /// Thrown for an unusable origin configuration; the message is user-facing.
 class ShorebirdOriginException implements Exception {
@@ -157,6 +166,7 @@ class ShorebirdResolvedDownload {
     required this.custom,
     this.sha256,
     this.size,
+    this.members,
   });
 
   final Uri url;
@@ -164,13 +174,14 @@ class ShorebirdResolvedDownload {
   final bool custom;
   final String? sha256;
   final int? size;
+  final ShorebirdMemberPin? members;
 }
 
 /// Fetches [url]; returns null for HTTP 404 and throws on any other failure.
 typedef ShorebirdFetch = Future<List<int>?> Function(Uri url);
 
-/// Maps Flutter tool engine-artifact URLs to verified origins using the signed
-/// artifact catalog for the toolchain's engine revision (split mode only).
+/// Maps Flutter artifact routes to the origins authorized by the selected
+/// toolchain catalog.
 class ShorebirdArtifactResolver {
   ShorebirdArtifactResolver({
     required Map<String, String> environment,
@@ -195,13 +206,275 @@ class ShorebirdArtifactResolver {
 
   String get _securityProfile => _environment['SHOREBIRD_SECURITY_PROFILE'] ?? 'legacy';
 
+  Directory get _internal =>
+      _fileSystem.directory(_fileSystem.path.join(_flutterRoot, 'bin', 'internal'));
+
+  bool get isManagedInstallation => shorebirdIsManagedInstallation(_fileSystem, _flutterRoot);
+
+  bool get isHardened =>
+      isManagedInstallation ||
+      _securityProfile == 'hardened' ||
+      _securityProfile == 'hardened-diversified' ||
+      _hasV2Lock() ||
+      _hasHardenedDescriptor();
+
+  bool _hasV2Lock() {
+    final File lock = _internal.childFile('shorebird_dart_sdk.pins');
+    return lock.existsSync() && lock.readAsLinesSync().contains('contract_version 2');
+  }
+
+  bool _hasHardenedDescriptor() {
+    final File file = _internal.childFile('toolchain_security.json');
+    if (!file.existsSync()) {
+      return false;
+    }
+    final Object? descriptor = jsonDecode(file.readAsStringSync());
+    return descriptor is! Map<String, Object?> ||
+        descriptor['schema'] != 'open-shorebird.toolchain-security' ||
+        descriptor['security_profile'] != 'legacy';
+  }
+
+  bool get offlineByDefault =>
+      const <String>{'1', 'true'}.contains(_environment['SHOREBIRD_ARTIFACT_OFFLINE']);
+
+  late final ShorebirdArtifactPins pins = ShorebirdArtifactPins.load(
+    _internal,
+    _environment,
+    _engineRevision(),
+  );
+
+  Future<ShorebirdArtifactCatalog>? _pinnedCatalog;
+
+  Future<ShorebirdArtifactCatalog> pinnedCatalog(
+    ShorebirdFetch fetch, {
+    bool offline = false,
+  }) async {
+    final Future<ShorebirdArtifactCatalog> pending = _pinnedCatalog ??= _loadPinnedCatalog(
+      fetch,
+      offline: offline || offlineByDefault,
+    );
+    try {
+      return await pending;
+    } on Object {
+      if (identical(pending, _pinnedCatalog)) {
+        _pinnedCatalog = null;
+      }
+      rethrow;
+    }
+  }
+
+  Uri _networkUrl(String value, {required bool explicit}) {
+    final Uri? url = Uri.tryParse(value);
+    if (url == null || !shorebirdPermittedOrigin(url, allowLoopback: explicit)) {
+      throw ShorebirdOriginException(
+        'Hardened artifact origins require HTTPS or an explicit loopback URL.',
+      );
+    }
+    return url;
+  }
+
+  String _storeBase(ShorebirdArtifactCatalog? catalog) {
+    final String? override = _value(_environment, 'SHOREBIRD_ARTIFACT_BASE_URL');
+    final String? base = override ?? catalog?.origins['project-artifacts']?.baseUrl;
+    if (base == null) {
+      throw ShorebirdOriginException(
+        'Set SHOREBIRD_ARTIFACT_BASE_URL to the store for this toolchain, or install its catalog pair.',
+      );
+    }
+    return _networkUrl(base, explicit: override != null).toString();
+  }
+
+  String toolchainBase(ShorebirdArtifactCatalog catalog) =>
+      '${_storeBase(catalog)}/shorebird/toolchains/${pins.toolchainHex}';
+
+  String officialBase(ShorebirdArtifactCatalog catalog) {
+    final String? override = _value(_environment, 'FLUTTER_STORAGE_BASE_URL');
+    return _networkUrl(
+      override ?? catalog.origins['flutter-official']!.baseUrl,
+      explicit: override != null,
+    ).toString();
+  }
+
+  Future<ShorebirdArtifactCatalog> _loadPinnedCatalog(
+    ShorebirdFetch fetch, {
+    required bool offline,
+  }) async {
+    if (origins.mode != ShorebirdOriginMode.split) {
+      throw ShorebirdOriginException('Hardened Flutter requires split artifact origins.');
+    }
+    final File trust = _internal.childFile('shorebird_artifact_trust.json');
+    final ShorebirdReleaseTrust releaseTrust = pins.releaseTrust();
+    ShorebirdArtifactCatalog verify(List<int> bytes, List<int>? signature) {
+      final ShorebirdArtifactCatalog result = verifyShorebirdArtifactCatalog(
+        catalogBytes: bytes,
+        signatureBytes: signature,
+        trustBytes: trust.readAsBytesSync(),
+        securityProfile: pins.profile,
+        engineRevision: pins.engineRevision,
+        releaseTrust: releaseTrust,
+        diversificationProfileId: pins.lineage,
+        expectedToolchainId: pins.toolchainId,
+        expectedCatalogSha256: pins.catalogSha256,
+        expectedUpstreamEngineRevision: pins.upstreamEngineRevision,
+      ).$1;
+      pins.checkSdk(result);
+      if (isManagedInstallation &&
+          !result.artifacts.keys.toSet().containsAll(shorebirdBootstrapRoutes)) {
+        throw ShorebirdOriginException(
+          'The managed toolchain catalog lacks its signed source or package archive.',
+        );
+      }
+      return result;
+    }
+
+    ShorebirdArtifactCatalog readPair(File catalog) {
+      final File signature = _fileSystem.file('${catalog.path}.sig');
+      if (!catalog.existsSync() ||
+          !signature.existsSync() ||
+          catalog.lengthSync() > 8 * 1024 * 1024 ||
+          signature.lengthSync() > 16 * 1024) {
+        throw ShorebirdOriginException(
+          'Missing or oversized signed catalog pair at ${catalog.path}.',
+        );
+      }
+      return verify(catalog.readAsBytesSync(), signature.readAsBytesSync());
+    }
+
+    final String? explicit = _environment['SHOREBIRD_ARTIFACT_CATALOG'];
+    if (explicit != null) {
+      return readPair(_fileSystem.file(explicit));
+    }
+    final File installed = _internal.childFile(kShorebirdPinnedCatalogFileName);
+    if (installed.existsSync() ||
+        _internal.childFile('$kShorebirdPinnedCatalogFileName.sig').existsSync()) {
+      return readPair(installed);
+    }
+
+    final Directory cache = _fileSystem.directory(
+      _fileSystem.path.join(
+        _flutterRoot,
+        'bin',
+        'cache',
+        'shorebird',
+        'catalog',
+        pins.toolchainHex,
+        pins.catalogSha256,
+      ),
+    );
+    _ensureCatalogDirectory(cache.parent);
+    final FileSystemEntityType cacheType = _fileSystem.typeSync(cache.path, followLinks: false);
+    if (cacheType == FileSystemEntityType.directory) {
+      return readPair(cache.childFile(kShorebirdPinnedCatalogFileName));
+    }
+    if (cacheType != FileSystemEntityType.notFound) {
+      throw ShorebirdOriginException('Invalid catalog cache directory ${cache.path}.');
+    }
+    if (offline) {
+      throw ShorebirdOriginException('The pinned toolchain catalog is unavailable offline.');
+    }
+    final Uri url = Uri.parse(
+      '${_storeBase(null)}/shorebird/toolchains/${pins.toolchainHex}/$kShorebirdPinnedCatalogFileName',
+    );
+    final List<int>? bytes = await fetch(url);
+    if (bytes == null) {
+      throw ShorebirdOriginException('The pinned toolchain catalog is missing at $url.');
+    }
+    final List<int>? signature = await fetch(Uri.parse('$url.sig'));
+    final ShorebirdArtifactCatalog result = verify(bytes, signature);
+    final Directory stage = cache.parent.createTempSync('.catalog-');
+    try {
+      stage.childFile(kShorebirdPinnedCatalogFileName).writeAsBytesSync(bytes, flush: true);
+      stage
+          .childFile('$kShorebirdPinnedCatalogFileName.sig')
+          .writeAsBytesSync(signature!, flush: true);
+      try {
+        stage.renameSync(cache.path);
+      } on FileSystemException {
+        if (!cache.existsSync()) {
+          rethrow;
+        }
+        return readPair(cache.childFile(kShorebirdPinnedCatalogFileName));
+      }
+    } finally {
+      if (stage.existsSync()) {
+        stage.deleteSync(recursive: true);
+      }
+    }
+    return result;
+  }
+
+  void _ensureCatalogDirectory(Directory directory) {
+    if (directory.absolute.path == _fileSystem.path.absolute(_flutterRoot)) {
+      return;
+    }
+    _ensureCatalogDirectory(directory.parent);
+    final FileSystemEntityType type = _fileSystem.typeSync(directory.path, followLinks: false);
+    if (type == FileSystemEntityType.notFound) {
+      directory.createSync();
+    } else if (type != FileSystemEntityType.directory) {
+      throw ShorebirdOriginException('Invalid catalog cache parent ${directory.path}.');
+    }
+  }
+
+  ShorebirdResolvedDownload resolvePinnedRoute(
+    ShorebirdArtifactCatalog catalog,
+    String route, {
+    String? host,
+    String? target,
+  }) {
+    final ShorebirdCatalogArtifact? artifact = catalog.artifacts[route];
+    if (artifact != null) {
+      if ((host != null && artifact.host != 'any' && artifact.host != host) ||
+          (target != null && artifact.platform != 'any' && artifact.platform != target)) {
+        throw ShorebirdOriginException(
+          'Signed artifact $route is unavailable for host $host and target $target.',
+        );
+      }
+      final String? maven = route.startsWith(shorebirdMavenRoute)
+          ? _value(_environment, 'SHOREBIRD_MAVEN_BASE_URL')
+          : null;
+      final Uri url = artifact.custom && maven != null
+          ? Uri.parse(
+              '${_networkUrl(maven, explicit: true)}/${route.substring('download.flutter.io/'.length).replaceAll(r'$toolchain', pins.toolchainHex)}',
+            )
+          : artifact.urlFrom(
+              artifact.custom ? toolchainBase(catalog) : officialBase(catalog),
+              toolchainHex: pins.toolchainHex,
+            );
+      return ShorebirdResolvedDownload(
+        url: url,
+        route: route,
+        custom: artifact.custom,
+        sha256: artifact.sha256,
+        size: artifact.size,
+        members: artifact.members,
+      );
+    }
+    if (shorebirdKnownOfficialArtifact(route)) {
+      return ShorebirdResolvedDownload(
+        url: Uri.parse(
+          '${officialBase(catalog)}/${route.replaceAll(r'$engine', catalog.upstreamEngineRevision)}',
+        ),
+        route: route,
+        custom: false,
+      );
+    }
+    throw ShorebirdOriginException('No signed artifact route $route for ${catalog.toolchainId}.');
+  }
+
   /// Returns where [url] must really be downloaded from, or null when the URL
   /// is not an engine-revision route this resolver owns (or the mode is
   /// legacy-mirror). Throws [ShorebirdOriginException] when a custom artifact
   /// cannot be resolved, so a stock artifact is never substituted.
-  Future<ShorebirdResolvedDownload?> resolve(Uri url, ShorebirdFetch fetch) async {
+  Future<ShorebirdResolvedDownload?> resolve(
+    Uri url,
+    ShorebirdFetch fetch, {
+    String? host,
+    String? target,
+    bool offline = false,
+  }) async {
     final ShorebirdArtifactOrigins origins = this.origins;
-    if (origins.mode != ShorebirdOriginMode.split) {
+    if (!isHardened && origins.mode != ShorebirdOriginMode.split) {
       return null;
     }
     final String engine = _engineRevision();
@@ -209,6 +482,25 @@ class ShorebirdArtifactResolver {
     final String? relative = _relativeTo(text, origins.officialBaseUrl);
     if (relative == null) {
       return null;
+    }
+    if (isHardened) {
+      if (!relative.startsWith('flutter_infra_release/flutter/') &&
+          !relative.startsWith(shorebirdMavenRoute)) {
+        return null;
+      }
+      final ShorebirdArtifactCatalog catalog = await pinnedCatalog(fetch, offline: offline);
+      final String route;
+      if (relative.startsWith('flutter_infra_release/flutter/$engine/')) {
+        route = relative.replaceFirst('/$engine/', r'/$engine/');
+      } else if (relative.startsWith(shorebirdMavenRoute)) {
+        final version = '1.0.0-sb.${pins.toolchainHex}';
+        route = relative
+            .replaceAll(version, r'1.0.0-sb.$toolchain')
+            .replaceAll('1.0.0-${catalog.upstreamEngineRevision}', r'1.0.0-$engine');
+      } else {
+        throw ShorebirdOriginException('Engine route must match the pinned engine $engine.');
+      }
+      return resolvePinnedRoute(catalog, route, host: host, target: target);
     }
     final String route;
     if (relative.startsWith('flutter_infra_release/flutter/$engine/')) {
@@ -386,7 +678,26 @@ class ShorebirdArtifactResolver {
 }
 
 /// SHA-256 of [file] as lowercase hex.
-String shorebirdFileSha256(File file) => sha256.convert(file.readAsBytesSync()).toString();
+String shorebirdFileSha256(File file) {
+  late Digest digest;
+  final ByteConversionSink sink = sha256.startChunkedConversion(
+    ChunkedConversionSink<Digest>.withCallback((List<Digest> digests) => digest = digests.single),
+  );
+  final RandomAccessFile handle = file.openSync();
+  try {
+    for (
+      List<int> chunk = handle.readSync(1024 * 1024);
+      chunk.isNotEmpty;
+      chunk = handle.readSync(1024 * 1024)
+    ) {
+      sink.add(chunk);
+    }
+    sink.close();
+    return digest.toString();
+  } finally {
+    handle.closeSync();
+  }
+}
 
 /// Open Shorebird: the environment for a Gradle build.
 ///

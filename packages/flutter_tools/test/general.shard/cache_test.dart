@@ -1224,7 +1224,7 @@ void main() {
     testWithoutContext('AndroidMavenArtifacts has a specified development artifact', () async {
       final mavenArtifacts = AndroidMavenArtifacts(
         cache!,
-        java: FakeJava(),
+        java: () => FakeJava(),
         platform: FakePlatform(),
       );
       expect(mavenArtifacts.developmentArtifact, DevelopmentArtifact.androidMaven);
@@ -1238,7 +1238,7 @@ void main() {
         try {
           final mavenArtifacts = AndroidMavenArtifacts(
             cache!,
-            java: FakeJava(),
+            java: () => FakeJava(),
             platform: FakePlatform(),
           );
           expect(await mavenArtifacts.isUpToDate(memoryFileSystem!), isFalse);
@@ -1269,10 +1269,9 @@ void main() {
           const FakeCommand(
             command: <String>[
               '/bin/cache/flutter_gradle_wrapper.rand0/gradlew',
-              '-b',
-              'packages/flutter_tools/gradle/resolve_dependencies.gradle.kts',
-              '--project-cache-dir',
+              '--project-dir',
               '/bin/cache/flutter_gradle_wrapper.rand0',
+              '-Pflutter-root=/',
               'resolveDependencies',
             ],
           ),
@@ -1286,7 +1285,7 @@ void main() {
       () async {
         final mavenArtifacts = AndroidMavenArtifacts(
           cache!,
-          java: FakeJava(),
+          java: () => FakeJava(),
           platform: FakePlatform(),
         );
         expect(await mavenArtifacts.isUpToDate(memoryFileSystem!), isFalse);

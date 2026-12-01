@@ -5,6 +5,7 @@
 import 'package:args/command_runner.dart';
 import 'package:flutter_tools/src/android/java.dart';
 import 'package:flutter_tools/src/base/file_system.dart';
+import 'package:flutter_tools/src/base/logger.dart';
 import 'package:flutter_tools/src/cache.dart';
 import 'package:flutter_tools/src/commands/create.dart';
 import 'package:flutter_tools/src/convert.dart';
@@ -272,6 +273,26 @@ void main() {
         expect(
           (await command.unifiedAnalyticsUsageValues('create')).eventData['createAndroidLanguage'],
           'java',
+        );
+      }),
+      overrides: <Type, Generator>{Java: () => FakeJava()},
+    );
+
+    testUsingContext(
+      'managed Android create uses a local Gradle installation',
+      () => testbed.run(() async {
+        globals.fs.file('flutter/bin/internal/shorebird_install.tsv').createSync(recursive: true);
+        globals.fs
+            .file('flutter/bin/cache/artifacts/gradle_wrapper/gradlew')
+            .writeAsStringSync('cached executable');
+        final command = CreateCommand();
+        final CommandRunner<void> runner = createTestCommandRunner(command);
+        await runner.run(<String>['create', '--no-pub', '--platforms=android', 'testy']);
+
+        expect(globals.fs.file('testy/android/gradlew').existsSync(), isFalse);
+        expect(
+          (globals.logger as BufferLogger).statusText,
+          contains('In Android Studio, select that local Gradle installation'),
         );
       }),
       overrides: <Type, Generator>{Java: () => FakeJava()},

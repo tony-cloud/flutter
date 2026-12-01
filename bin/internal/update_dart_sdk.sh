@@ -21,6 +21,13 @@ DART_SDK_PATH_OLD="$DART_SDK_PATH.old"
 ENGINE_STAMP="$FLUTTER_ROOT/bin/cache/engine-dart-sdk.stamp"
 OS="$(uname -s)"
 
+source "$FLUTTER_ROOT/bin/internal/shorebird_bootstrap.sh"
+shorebird_bootstrap_describe "$FLUTTER_ROOT/bin/internal"
+if [[ "$SB_PROFILE" != legacy ]]; then
+  shorebird_bootstrap_verify_installation "${FLUTTER_ROOT%/flutter}"
+  exit
+fi
+
 ENGINE_VERSION=$(< "$FLUTTER_ROOT/bin/cache/engine.stamp")
 ENGINE_REALM=$(< "$FLUTTER_ROOT/bin/cache/engine.realm")
 ENGINE_REALM="${ENGINE_REALM//[[:space:]]/}"

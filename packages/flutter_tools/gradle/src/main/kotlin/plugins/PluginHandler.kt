@@ -56,13 +56,14 @@ class PluginHandler(
         return pluginList!!
     }
 
-    internal fun configurePlugins(engineVersionValue: String) {
+    internal fun configurePlugins(engineVersionValue: String, releaseEngineVersion: String? = null) {
         val pluginList: List<Map<String?, Any?>> = getPluginList()
         pluginList.forEach { plugin: Map<String?, Any?> ->
             configurePluginProject(
                 project,
                 plugin,
-                engineVersionValue
+                engineVersionValue,
+                releaseEngineVersion
             )
         }
         pluginList.forEach { plugin: Map<String?, Any?> ->
@@ -98,7 +99,8 @@ class PluginHandler(
         private fun configurePluginProject(
             project: Project,
             pluginObject: Map<String?, Any?>,
-            engineVersion: String
+            engineVersion: String,
+            releaseEngineVersion: String?
         ) {
             val pluginName =
                 requireNotNull(pluginObject["name"] as? String) { "Plugin name must be a string for plugin object: $pluginObject" }
@@ -136,7 +138,13 @@ class PluginHandler(
                 }
 
                 getLegacyAndroidExtension(project).buildTypes.forEach { buildType ->
-                    addEmbeddingDependencyToPlugin(project, pluginProject, buildType, engineVersion)
+                    val version =
+                        if (buildModeFor(buildType) == "release") {
+                            releaseEngineVersion ?: engineVersion
+                        } else {
+                            engineVersion
+                        }
+                    addEmbeddingDependencyToPlugin(project, pluginProject, buildType, version)
                 }
             }
         }

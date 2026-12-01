@@ -222,7 +222,7 @@ void main() {
                 verboseHelp: false,
                 codesign: FakeDarwinAddToAppCodesigning(),
               );
-              command.produceFlutterPodspec(BuildMode.debug, outputDirectory, force: true);
+              await command.produceFlutterPodspec(BuildMode.debug, outputDirectory, force: true);
 
               final File expectedPodspec = outputDirectory.childFile('Flutter.podspec');
               expect(expectedPodspec.existsSync(), isTrue);
@@ -265,7 +265,7 @@ void main() {
                 verboseHelp: false,
                 codesign: FakeDarwinAddToAppCodesigning(),
               );
-              command.produceFlutterPodspec(BuildMode.debug, outputDirectory);
+              await command.produceFlutterPodspec(BuildMode.debug, outputDirectory);
 
               final File expectedPodspec = outputDirectory.childFile('Flutter.podspec');
               final String podspecContents = expectedPodspec.readAsStringSync();
@@ -291,7 +291,7 @@ void main() {
                 verboseHelp: false,
                 codesign: FakeDarwinAddToAppCodesigning(),
               );
-              command.produceFlutterPodspec(BuildMode.debug, outputDirectory);
+              await command.produceFlutterPodspec(BuildMode.debug, outputDirectory);
 
               final File expectedPodspec = outputDirectory.childFile('Flutter.podspec');
               final String podspecContents = expectedPodspec.readAsStringSync();
@@ -320,7 +320,7 @@ void main() {
                 verboseHelp: false,
                 codesign: FakeDarwinAddToAppCodesigning(),
               );
-              command.produceFlutterPodspec(BuildMode.profile, outputDirectory);
+              await command.produceFlutterPodspec(BuildMode.profile, outputDirectory);
 
               final File expectedPodspec = outputDirectory.childFile('Flutter.podspec');
               final String podspecContents = expectedPodspec.readAsStringSync();
@@ -349,7 +349,7 @@ void main() {
                 verboseHelp: false,
                 codesign: FakeDarwinAddToAppCodesigning(),
               );
-              command.produceFlutterPodspec(BuildMode.release, outputDirectory);
+              await command.produceFlutterPodspec(BuildMode.release, outputDirectory);
 
               final File expectedPodspec = outputDirectory.childFile('Flutter.podspec');
               final String podspecContents = expectedPodspec.readAsStringSync();
@@ -598,20 +598,21 @@ void main() {
         final File toolsStamp = cache.getStampFileFor('flutter_tools')
           ..createSync(recursive: true)
           ..setLastModifiedSync(DateTime(2026));
-        final File generatedXcconfig = projectDir
-            .childDirectory('ios')
-            .childDirectory('Flutter')
-            .childFile('Generated.xcconfig')
-          ..writeAsStringSync('FLUTTER_ROOT=/other/flutter\n')
-          ..setLastModifiedSync(toolsStamp.lastModifiedSync().add(const Duration(minutes: 1)));
+        final File generatedXcconfig =
+            projectDir
+                .childDirectory('ios')
+                .childDirectory('Flutter')
+                .childFile('Generated.xcconfig')
+              ..writeAsStringSync('FLUTTER_ROOT=/other/flutter\n')
+              ..setLastModifiedSync(toolsStamp.lastModifiedSync().add(const Duration(minutes: 1)));
         memoryFileSystem
             .directory('Artifact.flutterXcframework.TargetPlatform.ios.debug')
             .createSync(recursive: true);
         projectDir.childDirectory('.dart_tool').childDirectory('flutter_build')
           ..createSync(recursive: true)
-          ..childFile('link_hooks_result.json').writeAsStringSync(
-            '{"codeAssets": [], "dataAssets": [], "dependencies": []}',
-          );
+          ..childFile(
+            'link_hooks_result.json',
+          ).writeAsStringSync('{"codeAssets": [], "dataAssets": [], "dependencies": []}');
 
         final command = BuildIOSFrameworkCommand(
           logger: BufferLogger.test(),
@@ -635,12 +636,9 @@ void main() {
           codesign: FakeDarwinAddToAppCodesigning(),
         );
 
-        await createTestCommandRunner(command).run(<String>[
-          'ios-framework',
-          '--no-plugins',
-          '--no-profile',
-          '--no-release',
-        ]);
+        await createTestCommandRunner(
+          command,
+        ).run(<String>['ios-framework', '--no-plugins', '--no-profile', '--no-release']);
 
         expect(
           generatedXcconfig.readAsStringSync(),
@@ -778,9 +776,9 @@ void main() {
             .createSync(recursive: true);
         projectDir.childDirectory('.dart_tool').childDirectory('flutter_build')
           ..createSync(recursive: true)
-          ..childFile('link_hooks_result.json').writeAsStringSync(
-            '{"codeAssets": [], "dataAssets": [], "dependencies": []}',
-          );
+          ..childFile(
+            'link_hooks_result.json',
+          ).writeAsStringSync('{"codeAssets": [], "dataAssets": [], "dependencies": []}');
       }
 
       BuildIOSFrameworkCommand createCommand({required bool consistentAssets}) {
@@ -1062,7 +1060,7 @@ void main() {
                 verboseHelp: false,
                 codesign: FakeDarwinAddToAppCodesigning(),
               );
-              command.produceFlutterPodspec(BuildMode.debug, outputDirectory, force: true);
+              await command.produceFlutterPodspec(BuildMode.debug, outputDirectory, force: true);
 
               final File expectedPodspec = outputDirectory.childFile('FlutterMacOS.podspec');
               expect(expectedPodspec.existsSync(), isTrue);
@@ -1104,7 +1102,7 @@ void main() {
                 verboseHelp: false,
                 codesign: FakeDarwinAddToAppCodesigning(),
               );
-              command.produceFlutterPodspec(BuildMode.debug, outputDirectory);
+              await command.produceFlutterPodspec(BuildMode.debug, outputDirectory);
 
               final File expectedPodspec = outputDirectory.childFile('FlutterMacOS.podspec');
               final String podspecContents = expectedPodspec.readAsStringSync();
@@ -1130,7 +1128,7 @@ void main() {
                 verboseHelp: false,
                 codesign: FakeDarwinAddToAppCodesigning(),
               );
-              command.produceFlutterPodspec(BuildMode.debug, outputDirectory);
+              await command.produceFlutterPodspec(BuildMode.debug, outputDirectory);
 
               final File expectedPodspec = outputDirectory.childFile('FlutterMacOS.podspec');
               final String podspecContents = expectedPodspec.readAsStringSync();
@@ -1159,7 +1157,7 @@ void main() {
                 verboseHelp: false,
                 codesign: FakeDarwinAddToAppCodesigning(),
               );
-              command.produceFlutterPodspec(BuildMode.profile, outputDirectory);
+              await command.produceFlutterPodspec(BuildMode.profile, outputDirectory);
 
               final File expectedPodspec = outputDirectory.childFile('FlutterMacOS.podspec');
               final String podspecContents = expectedPodspec.readAsStringSync();
@@ -1188,7 +1186,7 @@ void main() {
                 verboseHelp: false,
                 codesign: FakeDarwinAddToAppCodesigning(),
               );
-              command.produceFlutterPodspec(BuildMode.release, outputDirectory);
+              await command.produceFlutterPodspec(BuildMode.release, outputDirectory);
 
               final File expectedPodspec = outputDirectory.childFile('FlutterMacOS.podspec');
               final String podspecContents = expectedPodspec.readAsStringSync();

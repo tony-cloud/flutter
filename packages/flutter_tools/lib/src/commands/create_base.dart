@@ -16,6 +16,7 @@ import '../flutter_project_metadata.dart';
 import '../globals.dart' as globals;
 import '../project.dart';
 import '../runner/flutter_command.dart';
+import '../shorebird/shorebird_artifact_origins.dart' show shorebirdIsManagedInstallation;
 import '../template.dart';
 
 const _kAvailablePlatforms = <String>['ios', 'android', 'windows', 'linux', 'macos', 'web'];
@@ -641,6 +642,13 @@ mixin CreateBase on FlutterCommand {
   }
 
   int _injectGradleWrapper(FlutterProject project) {
+    if (shorebirdIsManagedInstallation(globals.fs, flutterRoot)) {
+      globals.printStatus(
+        'For Android builds, add Gradle ${gradle.templateDefaultGradleVersion} to PATH. '
+        'In Android Studio, select that local Gradle installation or use a complete project wrapper.',
+      );
+      return 0;
+    }
     var filesCreated = 0;
     copyDirectory(
       globals.cache.getArtifactDirectory('gradle_wrapper'),

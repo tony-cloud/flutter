@@ -314,7 +314,7 @@ class ShorebirdReleaseTrust {
   final DateTime issuedAt;
   final DateTime expiresAt;
 
-  /// Whether the compiled or final root contains a DEVELOPMENT-ONLY key.
+  /// Whether a root in the supplied chain contains a development key.
   final bool development;
   final List<String> _rootKeyIds;
   final Map<ShorebirdSigningRole, List<_Key>> _roles;
@@ -375,7 +375,7 @@ ShorebirdReleaseTrust verifyShorebirdReleaseTrust(
   } on ShorebirdReleaseTrustException {
     _malformed('compiled release root');
   }
-  final pinned = root;
+  final rootHistory = <_Root>[root];
   if (bundle.length > kShorebirdReleaseTrustMaxBytes) {
     _malformed('release trust size');
   }
@@ -401,6 +401,7 @@ ShorebirdReleaseTrust verifyShorebirdReleaseTrust(
   for (final Object? envelope in chain) {
     final (List<int> payload, Map<String, List<int>> signatures) = _open(envelope, 'root chain');
     final _Root next = _parseRoot(payload);
+    rootHistory.add(next);
     if (next.version <= root.version) {
       continue;
     }
@@ -484,10 +485,9 @@ ShorebirdReleaseTrust verifyShorebirdReleaseTrust(
     rootKeyIds: rootIds,
     roles: roles,
     revoked: revokedIds,
-    development: <_Key>[
-      ...pinned.keys,
-      ...root.keys,
-    ].any((_Key key) => developmentIds.contains(key.id)),
+    development: rootHistory
+        .expand((_Root root) => root.keys)
+        .any((_Key key) => developmentIds.contains(key.id)),
   );
 }
 

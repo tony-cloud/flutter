@@ -175,6 +175,15 @@ void main() {
       expect(utils.hostPlatform, HostPlatform.darwin_arm64);
     });
 
+    testWithoutContext('macOS falls back to the native Dart ABI when sysctl fails', () async {
+      fakeProcessManager.addCommands(<FakeCommand>[kWhichSysctlCommand, kx64CheckCommand]);
+      final OperatingSystemUtils utils = createOSUtils(
+        FakePlatform(operatingSystem: 'macos'),
+        currentAbi: Abi.macosArm64,
+      );
+      expect(utils.hostPlatform, HostPlatform.darwin_arm64);
+    });
+
     testWithoutContext('unsupported throws', () async {
       final OperatingSystemUtils utils = createOSUtils(FakePlatform(), currentAbi: Abi.androidArm);
       expect(() => utils.hostPlatform, throwsUnsupportedError);

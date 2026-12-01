@@ -16,6 +16,7 @@ import 'convert.dart';
 import 'features.dart';
 import 'git.dart';
 import 'globals.dart' as globals;
+import 'shorebird/shorebird_artifact_origins.dart' show shorebirdIsManagedInstallation;
 
 /// The default version when a version could not be determined.
 const kUnknownFrameworkVersion = '0.0.0-unknown';
@@ -78,6 +79,22 @@ abstract class FlutterVersion {
     @protected bool fetchTags = false,
   }) {
     final File versionFile = getVersionFile(fs, flutterRoot);
+
+    if (shorebirdIsManagedInstallation(fs, flutterRoot)) {
+      if (fetchTags) {
+        throwToolExit('Select a new managed Flutter installation to change SDK versions.');
+      }
+      final _FlutterVersionFromFile? version = _FlutterVersionFromFile.tryParseFromFile(
+        versionFile,
+        git: git,
+        flutterRoot: flutterRoot,
+        repairInvalidFile: false,
+      );
+      if (version == null) {
+        throwToolExit('Installed Flutter version metadata is invalid. Repair the SDK.');
+      }
+      return version;
+    }
 
     if (!fetchTags && versionFile.existsSync()) {
       final _FlutterVersionFromFile? version = _FlutterVersionFromFile.tryParseFromFile(
@@ -178,7 +195,8 @@ abstract class FlutterVersion {
     // We don't need to fetch tags on beta and stable to calculate the version,
     // we should already exactly be on a tag that was pushed when this release
     // was published.
-    if (channel != 'master' && channel != 'main') {
+    if (shorebirdIsManagedInstallation(fs, flutterRoot) ||
+        (channel != 'master' && channel != 'main')) {
       return this;
     }
     return FlutterVersion(
@@ -329,6 +347,9 @@ abstract class FlutterVersion {
   /// This function must run while [Cache.lock] is acquired because it reads and
   /// writes shared cache files.
   Future<void> checkFlutterVersionFreshness() async {
+    if (shorebirdIsManagedInstallation(fs, flutterRoot)) {
+      return;
+    }
     // Don't perform update checks if we're not on an official channel.
     if (!kOfficialChannels.contains(channel)) {
       return;
@@ -544,6 +565,7 @@ class _FlutterVersionFromFile extends FlutterVersion {
     required String flutterRoot,
     required Git git,
     SystemClock clock = const SystemClock(),
+    bool repairInvalidFile = true,
   }) {
     try {
       final String jsonContents = jsonFile.readAsStringSync();
@@ -570,6 +592,9 @@ class _FlutterVersionFromFile extends FlutterVersion {
       // ignore: avoid_catches_without_on_clauses
     } catch (err) {
       globals.printTrace('Failed to parse ${jsonFile.path} with $err');
+      if (!repairInvalidFile) {
+        return null;
+      }
       try {
         jsonFile.deleteSync();
       } on FileSystemException {
@@ -621,6 +646,9 @@ class _FlutterVersionFromFile extends FlutterVersion {
 
   @override
   void ensureVersionFile() {
+    if (shorebirdIsManagedInstallation(fs, flutterRoot)) {
+      return;
+    }
     _ensureLegacyVersionFile(fs: fs, flutterRoot: flutterRoot, frameworkVersion: frameworkVersion);
   }
 }

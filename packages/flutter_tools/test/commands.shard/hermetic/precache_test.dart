@@ -16,6 +16,11 @@ import '../../src/test_flutter_command_runner.dart';
 void main() {
   late FakeCache cache;
 
+  // The command's fake cache still records its calls. The surrounding
+  // runner does not need to populate the real SDK's informative artifacts.
+  setUpAll(Cache.disableLocking);
+  tearDownAll(Cache.enableLocking);
+
   setUp(() {
     cache = FakeCache();
     cache.isUpToDateValue = false;
@@ -306,6 +311,24 @@ void main() {
         DevelopmentArtifact.windows,
         DevelopmentArtifact.fuchsia,
         DevelopmentArtifact.flutterRunner,
+      }),
+    );
+  });
+
+  testUsingContext('precache honors an explicit Android Maven-only request', () async {
+    final command = PrecacheCommand(
+      cache: cache,
+      logger: BufferLogger.test(),
+      featureFlags: TestFeatureFlags(),
+      platform: FakePlatform(environment: <String, String>{}),
+    );
+    await createTestCommandRunner(command).run(const <String>['precache', '--android_maven']);
+    expect(
+      cache.artifacts,
+      unorderedEquals(<DevelopmentArtifact>{
+        DevelopmentArtifact.informative,
+        DevelopmentArtifact.universal,
+        DevelopmentArtifact.androidMaven,
       }),
     );
   });

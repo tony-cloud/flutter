@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+import 'package:unified_analytics/unified_analytics.dart';
+
 import 'runner.dart' as runner;
 import 'src/base/context.dart';
 import 'src/base/io.dart';
@@ -58,6 +60,9 @@ import 'src/pre_run_validator.dart';
 import 'src/project_validator.dart';
 import 'src/resident_runner.dart';
 import 'src/runner/flutter_command.dart';
+import 'src/runner/flutter_command_runner.dart';
+import 'src/shorebird/shorebird_artifact_origins.dart' show shorebirdIsManagedInstallation;
+import 'src/shorebird/shorebird_resolve_artifacts_command.dart';
 import 'src/shorebird/shorebird_verify_artifact_command.dart';
 import 'src/web/web_runner.dart';
 
@@ -86,7 +91,11 @@ Future<void> main(List<String> args) async {
       args.contains('--help') ||
       (args.isNotEmpty && args.first == 'help') ||
       (args.length == 1 && verbose);
-  final bool muteCommandLogging = (help || doctor) && !veryVerbose;
+  final String? shorebirdCommand = FlutterCommandRunner.shorebirdControlCommand(args);
+  final shorebirdResolution = shorebirdCommand == ShorebirdResolveArtifactsCommand.commandName;
+  final shorebirdVerification = shorebirdCommand == ShorebirdVerifyArtifactCommand.commandName;
+  final bool shorebirdControl = shorebirdResolution || shorebirdVerification;
+  final bool muteCommandLogging = shorebirdControl || ((help || doctor) && !veryVerbose);
   final bool verboseHelp = help && verbose;
   final bool daemon = args.contains('daemon');
   final bool widgetPreviews = args.contains(WidgetPreviewCommand.kWidgetPreview);
@@ -95,19 +104,32 @@ Future<void> main(List<String> args) async {
   // Cache.flutterRoot must be set early because other features use it (e.g.
   // enginePath's initializer uses it). This can only work with the real
   // instances of the platform or filesystem, so just use those.
-  Cache.flutterRoot = Cache.defaultFlutterRoot(
-    platform: const LocalPlatform(),
+  const platform = LocalPlatform();
+  final String flutterRoot = Cache.defaultFlutterRoot(
+    platform: platform,
     fileSystem: globals.localFileSystem,
     userMessages: UserMessages(),
   );
 
+  Cache.flutterRoot = flutterRoot;
+  final bool offlineManaged =
+      shorebirdIsManagedInstallation(globals.localFileSystem, flutterRoot) &&
+      const <String>{'1', 'true'}.contains(platform.environment['SHOREBIRD_ARTIFACT_OFFLINE']);
+  final bool suppressTelemetry = shorebirdControl || offlineManaged;
+
   await runner.run(
     args,
-    () => generateCommands(verboseHelp: verboseHelp, verbose: verbose),
+    () => shorebirdResolution
+        ? <FlutterCommand>[ShorebirdResolveArtifactsCommand()]
+        : shorebirdVerification
+        ? <FlutterCommand>[ShorebirdVerifyArtifactCommand()]
+        : generateCommands(verboseHelp: verboseHelp, verbose: verbose),
+    reportCrashes: suppressTelemetry ? false : null,
     verbose: verbose,
     muteCommandLogging: muteCommandLogging,
     verboseHelp: verboseHelp,
     overrides: <Type, Generator>{
+      if (suppressTelemetry) Analytics: () => const NoOpAnalytics(),
       FlutterHookRunner: () => FlutterHookRunnerNative(),
       // The web runner is not supported in google3 because it depends
       // on dwds.
@@ -284,6 +306,7 @@ List<FlutterCommand> generateCommands({required bool verboseHelp, required bool 
       UpdatePackagesCommand(verboseHelp: verboseHelp),
       // Shorebird (hidden): re-verifies a hardened release's distributable.
       ShorebirdVerifyArtifactCommand(),
+      ShorebirdResolveArtifactsCommand(),
     ];
 
 /// An abstraction for instantiation of the correct logger type.

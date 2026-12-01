@@ -17,7 +17,7 @@ vars = {
   'llvm_git': 'https://llvm.googlesource.com',
   'dart_ai_rev': '9c96bfe5f091c9451eff5b59c9bffeb2e806b875',
   'skia_revision': '8df24be66531469e576a806749a0202ae26b8d08',
-  "dart_sdk_revision": "172acb58bd9a4bbb1203730f11b9db6c05d92bf9",
+  "dart_sdk_revision": "839054e060cdeb1b5ece11d10be9a1f1dfa2c105",
   "dart_sdk_git": "https://github.com/tony-cloud/dart-sdk.git",
   "updater_git": "https://github.com/tony-cloud/shorebird-updater.git",
   "updater_rev": "93f7fba590657b207084fce524a7c76c9dc89e3b",

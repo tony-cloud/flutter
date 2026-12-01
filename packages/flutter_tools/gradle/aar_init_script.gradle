@@ -42,26 +42,31 @@ void configureProject(Project project, String outputDir) {
         return
     }
 
-    String storageUrl = System.getenv('FLUTTER_STORAGE_BASE_URL') ?: "http://localhost:8080/download.flutter.io"
-
-    String engineRealm = Paths.get(getFlutterRoot(project), "bin", "cache", "engine.realm")
-        .toFile().text.trim()
-    if (engineRealm) {
-        engineRealm += "/"
-    }
-
-    // This is a Flutter plugin project. Plugin projects don't apply the Flutter Gradle plugin,
-    // as a result, add the dependency on the embedding.
-    project.repositories {
-        maven {
-            url "$storageUrl/${engineRealm}download.flutter.io"
+    def extras = project.gradle.extensions.extraProperties
+    String engineVersion
+    if (extras.has('shorebirdAndroidMaven')) {
+        engineVersion = extras.get('shorebirdAndroidMaven').releaseVersion
+    } else {
+        String storageUrl = System.getenv('FLUTTER_STORAGE_BASE_URL') ?: "http://localhost:8080/download.flutter.io"
+        String engineRealm = Paths.get(getFlutterRoot(project), "bin", "cache", "engine.realm")
+            .toFile().text.trim()
+        if (engineRealm) {
+            engineRealm += "/"
         }
+        project.repositories {
+            maven {
+                url "$storageUrl/${engineRealm}download.flutter.io"
+            }
+        }
+        String engineRevision = Paths.get(getFlutterRoot(project), "bin", "cache", "engine.stamp")
+            .toFile().text.trim()
+        engineVersion = "1.0.0-$engineRevision"
     }
-    String engineVersion = Paths.get(getFlutterRoot(project), "bin", "cache", "engine.stamp")
-        .toFile().text.trim()
+
+    // Plugin projects don't apply the Flutter project plugin.
     project.dependencies {
         // Add the embedding dependency.
-        compileOnly ("io.flutter:flutter_embedding_release:1.0.0-$engineVersion") {
+        compileOnly ("io.flutter:flutter_embedding_release:$engineVersion") {
             // We only need to expose io.flutter.plugin.*
             // No need for the embedding transitive dependencies.
             transitive = false
@@ -109,6 +114,16 @@ void addAarTask(Project project, component) {
 // maven-publish has to be applied _before_ the project gets evaluated, but some of the code in
 // `configureProject` requires the project to be evaluated. Apply the maven plugin to all projects, but
 // only configure it if it matches the conditions in `projectsEvaluated`
+
+settingsEvaluated { settings ->
+    if (settings.gradle.parent == null) {
+        def flutterRoot = settings.gradle.startParameter.projectProperties['flutter-root']
+        if (flutterRoot == null) {
+            throw new GradleException('The `-Pflutter-root` flag must be specified.')
+        }
+        settings.apply from: new File(flutterRoot, 'packages/flutter_tools/gradle/shorebird_android_maven.gradle')
+    }
+}
 
 allprojects {
    apply plugin: "maven-publish"

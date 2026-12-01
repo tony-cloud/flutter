@@ -197,6 +197,21 @@ class AndroidGradleBuilder implements AndroidBuilder {
   final AndroidStudio? _androidStudio;
   final AndroidSdk? _androidSdk;
 
+  String? get _verifiedMavenToolchainId {
+    if (Cache.flutterRoot == null) {
+      return null;
+    }
+    final ShorebirdArtifactResolver resolver = globals.cache.shorebirdArtifactResolver;
+    return resolver.isHardened ? resolver.pins.toolchainId : null;
+  }
+
+  Map<String, String>? get _gradleEnvironment => _verifiedMavenToolchainId != null
+      ? _java?.environment
+      : shorebirdGradleEnvironment(_java?.environment, globals.platform.environment);
+
+  bool get _gradleOffline =>
+      _verifiedMavenToolchainId != null && globals.cache.shorebirdArtifactResolver.offlineByDefault;
+
   /// Builds the AAR and POM files for the current Flutter module or plugin.
   @override
   Future<void> buildAar({
@@ -234,6 +249,8 @@ class AndroidGradleBuilder implements AndroidBuilder {
       buildNumber: buildNumber,
       logger: _logger,
       fileSystem: _fileSystem,
+      shorebirdToolchainId: _verifiedMavenToolchainId,
+      shorebirdFlutterRoot: Cache.flutterRoot,
     );
   }
 
@@ -345,6 +362,7 @@ class AndroidGradleBuilder implements AndroidBuilder {
     final Status status = _logger.startProgress("Running Gradle task '$taskName'...");
     final command = <String>[
       gradleExecutablePath,
+      if (_gradleOffline) '--offline',
       ...options, // suppresses gradle output.
       taskName,
     ];
@@ -356,7 +374,7 @@ class AndroidGradleBuilder implements AndroidBuilder {
         command,
         workingDirectory: project.android.hostAppGradleRoot.path,
         allowReentrantFlutter: true,
-        environment: shorebirdGradleEnvironment(_java?.environment, globals.platform.environment),
+        environment: _gradleEnvironment,
         mapFunction: consumeLog,
         onStart: onStart,
       );
@@ -776,7 +794,7 @@ To fix this, you can either:
     final RunResult result = await _processUtils.run(
       <String>[apkAnalyzerPath, 'files', 'list', aabPath],
       workingDirectory: project.android.hostAppGradleRoot.path,
-      environment: shorebirdGradleEnvironment(_java?.environment, globals.platform.environment),
+      environment: _gradleEnvironment,
     );
 
     if (result.exitCode != 0) {
@@ -906,6 +924,7 @@ To fix this, you can either:
     );
     final command = <String>[
       _gradleUtils.getExecutable(project),
+      if (_gradleOffline) '--offline',
       '-I=$initScript',
       '-Pflutter-root=$flutterRoot',
       '-Poutput-dir=${outputDirectory.path}',
@@ -981,7 +1000,7 @@ To fix this, you can either:
         command,
         workingDirectory: project.android.hostAppGradleRoot.path,
         allowReentrantFlutter: true,
-        environment: shorebirdGradleEnvironment(_java?.environment, globals.platform.environment),
+        environment: _gradleEnvironment,
       );
     } finally {
       status.stop();
@@ -1140,12 +1159,41 @@ void printHowToConsumeAar({
   required Logger logger,
   required FileSystem fileSystem,
   String? buildNumber,
+  String? shorebirdToolchainId,
+  String? shorebirdFlutterRoot,
 }) {
   assert(buildModes.isNotEmpty);
   buildNumber ??= '1.0';
 
   logger.printStatus('\nConsuming the Module', emphasis: true);
-  logger.printStatus('''
+  if (shorebirdToolchainId != null) {
+    final releaseVersion = '1.0.0-sb.${shorebirdToolchainId.substring('sha256:'.length)}';
+    final String sdkPath = shorebirdFlutterRoot!.replaceAll(r'\', r'\\').replaceAll("'", r"\'");
+    final String repoPath = repoDirectory.path.replaceAll(r'\', r'\\').replaceAll("'", r"\'");
+    logger.printStatus('''
+  1. Add this to the host app's settings.gradle. If you build on another host,
+     set shorebirdFlutterSdk to its installation of the same Shorebird toolchain.
+
+      def shorebirdFlutterSdk = new File('$sdkPath')
+      apply from: new File(shorebirdFlutterSdk, 'packages/flutter_tools/gradle/shorebird_android_maven.gradle')
+      if (!gradle.ext.has('shorebirdAndroidMaven') ||
+          gradle.ext.shorebirdAndroidMaven.releaseVersion != '$releaseVersion') {
+          throw new GradleException('Use the Shorebird Flutter SDK that built this AAR.')
+      }
+      dependencyResolutionManagement {
+          repositories {
+              maven { url = uri('$repoPath') }
+          }
+      }
+
+     If your host app uses PREFER_PROJECT and declares project repositories,
+     place the AAR Maven repository in the host app's project repositories.
+
+  2. Add the Flutter module to ${fileSystem.path.join('<host>', 'app', 'build.gradle')}.
+
+    dependencies {''');
+  } else {
+    logger.printStatus('''
   1. Open ${fileSystem.path.join('<host>', 'app', 'build.gradle')}
   2. Ensure you have the repositories configured, otherwise add them:
 
@@ -1162,6 +1210,7 @@ void printHowToConsumeAar({
   3. Make the host app depend on the Flutter module:
 
     dependencies {''');
+  }
 
   for (final buildMode in buildModes) {
     logger.printStatus("""
@@ -1175,7 +1224,7 @@ void printHowToConsumeAar({
   if (buildModes.contains('profile')) {
     logger.printStatus('''
 
-  4. Add the `profile` build type:
+  ${shorebirdToolchainId == null ? 4 : 3}. Add the `profile` build type:
 
     android {
       buildTypes {

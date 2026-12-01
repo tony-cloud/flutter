@@ -184,8 +184,11 @@ class PrecacheCommand extends FlutterCommand {
         continue;
       }
 
-      final String argumentName = umbrellaForArtifact[artifact.name] ?? artifact.name;
-      if (includeAllPlatforms || boolArg(argumentName) || downloadDefaultArtifacts) {
+      final String? umbrella = umbrellaForArtifact[artifact.name];
+      if (includeAllPlatforms ||
+          boolArg(artifact.name) ||
+          (umbrella != null && boolArg(umbrella)) ||
+          downloadDefaultArtifacts) {
         requiredArtifacts.add(artifact);
       }
     }

@@ -1,0 +1,148 @@
+// Copyright 2014 The Flutter Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+import groovy.json.JsonSlurper
+import org.gradle.api.initialization.resolve.RepositoriesMode
+
+// Apply this script to Settings from the selected Flutter SDK. Gradle extras
+// keep the result scoped to this invocation, including builds using the AAR
+// init script and the Flutter settings plugin together.
+def flutterRoot = buildscript.sourceFile.parentFile.parentFile.parentFile.parentFile.canonicalFile
+def extras = gradle.extensions.extraProperties
+if (extras.has('shorebirdAndroidMaven')) {
+    if (extras.get('shorebirdAndroidMaven').flutterRoot != flutterRoot) {
+        throw new GradleException('This Gradle build selected two different Shorebird Flutter SDKs.')
+    }
+    return
+}
+
+def descriptorFile = new File(flutterRoot, 'bin/internal/toolchain_security.json')
+def descriptor = descriptorFile.isFile() ? new JsonSlurper().parse(descriptorFile) : [:]
+def profile = descriptorFile.isFile() ? descriptor.security_profile : 'legacy'
+if (!(profile in ['legacy', 'hardened', 'hardened-diversified'])) {
+    throw new GradleException("Invalid security profile in $descriptorFile.")
+}
+def assertedProfile = System.getenv('SHOREBIRD_SECURITY_PROFILE')
+if (assertedProfile && assertedProfile != profile) {
+    throw new GradleException("SHOREBIRD_SECURITY_PROFILE disagrees with the selected Flutter SDK at $flutterRoot.")
+}
+if (profile == 'legacy') {
+    def sdkLock = new File(flutterRoot, 'bin/internal/shorebird_dart_sdk.pins')
+    if (sdkLock.isFile() && sdkLock.readLines().contains('contract_version 2')) {
+        throw new GradleException("The Shorebird SDK at $flutterRoot requires a pinned toolchain descriptor.")
+    }
+    return
+}
+
+def arguments = ['shorebird-resolve-artifacts', '--android-maven']
+if (gradle.startParameter.offline) {
+    arguments.add('--offline')
+}
+
+// Gradle rechecks this configuration input before using a configuration cache
+// entry, so a warm Gradle cache still runs the pinned byte verifier.
+def output = providers.exec {
+    if (System.getProperty('os.name').startsWith('Windows')) {
+        def launcher = new File(flutterRoot, 'bin/flutter.bat')
+        commandLine(['cmd.exe', '/d', '/c', 'call', launcher.absolutePath] + arguments)
+    } else {
+        commandLine([new File(flutterRoot, 'bin/flutter').absolutePath] + arguments)
+    }
+    ignoreExitValue = true
+}
+def stdout = output.standardOutput.asText.get()
+if (output.result.get().exitValue != 0) {
+    throw new GradleException("Shorebird could not verify the Android Maven artifacts.\n${output.standardError.asText.get().trim()}")
+}
+
+def resolution = new JsonSlurper().parseText(stdout)
+def fields = ['toolchain_id', 'catalog_sha256', 'repository_path', 'custom_version',
+              'upstream_engine_revision', 'official_maven_url'] as Set
+if (!(resolution instanceof Map) || resolution.keySet() != fields ||
+        !resolution.values().every { it instanceof String } ||
+        !(resolution.toolchain_id ==~ /sha256:[0-9a-f]{64}/) ||
+        resolution.toolchain_id != descriptor.toolchain_id ||
+        !(resolution.catalog_sha256 ==~ /[0-9a-f]{64}/) ||
+        resolution.custom_version != "1.0.0-sb.${resolution.toolchain_id.substring(7)}" ||
+        !(resolution.upstream_engine_revision ==~ /[0-9a-f]{40}/)) {
+    throw new GradleException('The Shorebird Flutter SDK returned an invalid Android Maven resolution.')
+}
+
+def verifiedPath = new File(resolution.repository_path)
+def officialUri = URI.create(resolution.official_maven_url)
+def loopback = officialUri.host in ['localhost', '127.0.0.1', '[::1]']
+if (!verifiedPath.absolute || !verifiedPath.isDirectory() || !officialUri.host ||
+        !(officialUri.scheme == 'https' || (officialUri.scheme == 'http' && loopback))) {
+    throw new GradleException('The Shorebird Flutter SDK returned invalid Android Maven repository locations.')
+}
+
+String releaseVersion = resolution.custom_version
+String officialVersion = "1.0.0-${resolution.upstream_engine_revision}"
+extras.set('shorebirdAndroidMaven', [
+    flutterRoot: flutterRoot,
+    releaseVersion: releaseVersion,
+    officialVersion: officialVersion,
+])
+
+def modules = ['flutter_embedding', 'armeabi_v7a', 'arm64_v8a', 'x86_64']
+def releaseModules = modules.collect { "${it}_release".toString() }
+def officialModules = modules.collectMany { ["${it}_debug".toString(), "${it}_profile".toString()] } + 'x86_debug'
+def versions = releaseModules.collectEntries { [(it): releaseVersion] } +
+        officialModules.collectEntries { [(it): officialVersion] }
+def installRepositories = { repositories ->
+    def addRepository = { location, artifacts, version ->
+        repositories.maven { repository ->
+            repository.url = location
+            repository.allowInsecureProtocol = location.scheme == 'http'
+            repository.metadataSources {
+                mavenPom()
+                ignoreGradleMetadataRedirection()
+            }
+            repository.content { filter ->
+                artifacts.each { filter.includeVersion('io.flutter', it, version) }
+            }
+        }
+    }
+    def verified = addRepository(verifiedPath.toURI(), releaseModules, releaseVersion)
+    def official = addRepository(officialUri, officialModules, officialVersion)
+
+    // Close the entire group to every other repository. The two approved repos
+    // above allow only their known modules and one exact version each.
+    repositories.all { repository ->
+        if (repository != verified && repository != official) {
+            repository.content { filter -> filter.excludeGroup('io.flutter') }
+        }
+    }
+}
+
+def resolutionManagement = dependencyResolutionManagement
+installRepositories(resolutionManagement.repositories)
+gradle.allprojects { project ->
+    project.configurations.configureEach { configuration ->
+        configuration.resolutionStrategy.eachDependency { details ->
+            def requested = details.requested
+            if (requested.group == 'io.flutter' &&
+                    (versions[requested.name] == null || requested.version != versions[requested.name])) {
+                throw new GradleException("Unapproved Flutter Maven coordinate $requested.")
+            }
+        }
+    }
+    if (resolutionManagement.repositoriesMode.get() != RepositoriesMode.PREFER_PROJECT) {
+        return
+    }
+    // Projects with no repositories inherit the settings repositories. Adding
+    // project repositories to them would hide settings-level third-party repos.
+    def repositories = project.repositories
+    if (repositories.empty) {
+        def initialized = false
+        repositories.whenObjectAdded {
+            if (!initialized) {
+                initialized = true
+                installRepositories(repositories)
+            }
+        }
+    } else {
+        installRepositories(repositories)
+    }
+}

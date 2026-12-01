@@ -2,32 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-/// Strict reader and verifier for Open Shorebird artifact catalogs, contract
-/// v1 (shorebird-workspace `docs/HARDENING_CONTRACTS.md` sections 4 and 8 and
-/// `docs/schemas/artifact-catalog*.v1.schema.json`).
-///
-/// A catalog is accepted only when:
-///  * its bytes are exactly its canonical JSON (sorted keys, no whitespace),
-///    so the digest the signature covers is the file digest and duplicate keys
-///    cannot hide;
-///  * it satisfies every v1 schema and cross-field rule, including that an
-///    official artifact never satisfies a custom runtime/SDK route;
-///  * an Ed25519 key pinned in `bin/internal/shorebird_artifact_trust.json`
-///    signed `open-shorebird.artifact-catalog-signature.v1:<sha256 hex>`;
-///  * a hardened toolchain sees a hardened catalog and a production key. A
-///    development key or (with an explicit override) no signature is allowed
-///    only for legacy toolchains, and the caller warns loudly;
-///  * contract v3 (P5, section 11): a `hardened-diversified` toolchain sees a
-///    contract version 3 `hardened-diversified` catalog naming its own
-///    `diversification_profile_id`, under the hardened signer rule. Contract
-///    v3 catalogs are accepted for no other profile, and v1 catalogs keep
-///    `diversification_profile_id: null`.
+/// Strict reader for the signed Open Shorebird artifact catalogs.
 library;
 
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart' show sha256;
 
+import 'shorebird_artifact_routes.dart';
 import 'shorebird_ed25519.dart';
 import 'shorebird_release_trust.dart';
 
@@ -171,6 +153,9 @@ class ShorebirdCatalogOrigin {
   final String baseUrl;
 }
 
+/// Signed identity of an archive member index.
+typedef ShorebirdMemberPin = ({String sha256, int size});
+
 /// One artifact route of a catalog.
 class ShorebirdCatalogArtifact {
   ShorebirdCatalogArtifact({
@@ -182,6 +167,8 @@ class ShorebirdCatalogArtifact {
     required this.sha256,
     required this.size,
     required this.required,
+    this.host = 'any',
+    this.members,
   });
 
   /// The route with `$engine`, for example
@@ -196,14 +183,20 @@ class ShorebirdCatalogArtifact {
   final String sha256;
   final int size;
   final bool required;
+  final String host;
+  final ShorebirdMemberPin? members;
 
   /// The download URL: origin base URL plus the route at [revision].
-  Uri urlFrom(String baseUrl) => Uri.parse('$baseUrl/${path.replaceAll(r'$engine', revision)}');
+  Uri urlFrom(String baseUrl, {String? toolchainHex}) => Uri.parse(
+    '$baseUrl/${path.replaceAll(r'$engine', revision).replaceAll(r'$toolchain', toolchainHex ?? '')}',
+  );
 }
 
-/// A parsed and validated contract v1 catalog.
+/// A parsed and validated catalog.
 class ShorebirdArtifactCatalog {
   ShorebirdArtifactCatalog._({
+    required this.contractVersion,
+    required this.origins,
     required this.toolchainId,
     required this.securityProfile,
     required this.diversificationProfileId,
@@ -213,11 +206,12 @@ class ShorebirdArtifactCatalog {
     required this.sha256Hex,
   });
 
+  final int contractVersion;
+  final Map<String, ShorebirdCatalogOrigin> origins;
   final String toolchainId;
   final String securityProfile;
 
-  /// `sha256:` ID for a contract v3 `hardened-diversified` catalog; null for
-  /// contract v1.
+  /// Signed lineage identity for a diversified toolchain.
   final String? diversificationProfileId;
   final String engineRevision;
   final String upstreamEngineRevision;
@@ -228,7 +222,7 @@ class ShorebirdArtifactCatalog {
   /// SHA-256 of the catalog bytes, which the signature covers.
   final String sha256Hex;
 
-  /// Parses [bytes], enforcing canonical form, the v1 schema and the
+  /// Parses [bytes], enforcing canonical form, the selected schema and the
   /// cross-field rules. Does not check any signature.
   static ShorebirdArtifactCatalog parse(List<int> bytes) {
     final Map<String, Object?> doc =
@@ -245,9 +239,10 @@ class ShorebirdArtifactCatalog {
         });
     final Object? contractVersion = doc['contract_version'];
     if (doc['schema'] != 'open-shorebird.artifact-catalog' ||
-        (contractVersion != 1 && contractVersion != 3)) {
+        contractVersion is! int ||
+        !<int>{1, 3, 4}.contains(contractVersion)) {
       throw ShorebirdCatalogException(
-        'not an open-shorebird.artifact-catalog contract 1 or 3 document',
+        'not an open-shorebird.artifact-catalog contract 1, 3 or 4 document',
       );
     }
     final String profile = _string(doc, 'security_profile', r'$');
@@ -265,17 +260,22 @@ class ShorebirdArtifactCatalog {
         );
       }
       diversificationProfileId = null;
+    } else if (contractVersion == 4 && profile == 'hardened') {
+      if (doc['diversification_profile_id'] != null) {
+        throw ShorebirdCatalogException(r'$.diversification_profile_id must be null for hardened');
+      }
+      diversificationProfileId = null;
     } else {
-      // Contract v3 exists only for hardened-diversified toolchains.
       if (profile != 'hardened-diversified') {
         throw ShorebirdCatalogException(
           r'$.security_profile '
-          '$profile is not admissible under contract v3',
+          '$profile is not admissible under contract v$contractVersion',
         );
       }
       if (doc['diversification_profile_id'] == null) {
         throw ShorebirdCatalogException(
-          r'$.diversification_profile_id is required under contract v3',
+          r'$.diversification_profile_id '
+          'is required under contract v$contractVersion',
         );
       }
       diversificationProfileId = _string(doc, 'diversification_profile_id', r'$', _sha256Id);
@@ -306,6 +306,18 @@ class ShorebirdArtifactCatalog {
         _string(origin, 'base_url', where, _baseUrl),
       );
     }
+    if (contractVersion == 4) {
+      _object(rawOrigins, 'origins', const <String>{'flutter-official', 'project-artifacts'});
+      if (!origins['flutter-official']!.officialClass ||
+          origins['project-artifacts']!.officialClass) {
+        throw ShorebirdCatalogException('Catalog v4 origin classes do not match their names.');
+      }
+      for (final ShorebirdCatalogOrigin origin in origins.values) {
+        if (!shorebirdPermittedOrigin(Uri.parse(origin.baseUrl))) {
+          throw ShorebirdCatalogException('Invalid catalog origin ${origin.name}.');
+        }
+      }
+    }
     final Object? rawArtifacts = doc['artifacts'];
     if (rawArtifacts is! List<Object?> || rawArtifacts.isEmpty) {
       throw ShorebirdCatalogException(r'$.artifacts must be a non-empty array');
@@ -313,7 +325,7 @@ class ShorebirdArtifactCatalog {
     final artifacts = <String, ShorebirdCatalogArtifact>{};
     for (var i = 0; i < rawArtifacts.length; i++) {
       final where = '\$.artifacts[$i]';
-      final Map<String, Object?> a = _object(rawArtifacts[i], where, const <String>{
+      final Map<String, Object?> a = _object(rawArtifacts[i], where, <String>{
         'path',
         'origin',
         'class',
@@ -322,8 +334,9 @@ class ShorebirdArtifactCatalog {
         'sha256',
         'size',
         'required',
+        if (contractVersion == 4) ...<String>{'host', 'members'},
       });
-      final String path = _string(a, 'path', where, _artifactPath);
+      final String path = _string(a, 'path', where, contractVersion == 4 ? null : _artifactPath);
       final ShorebirdCatalogOrigin? origin = origins[_string(a, 'origin', where)];
       if (origin == null) {
         throw ShorebirdCatalogException('$where.origin is not a declared origin');
@@ -369,7 +382,9 @@ class ShorebirdArtifactCatalog {
             '$where.revision: official-unchanged artifacts use upstream_engine_revision',
           );
         }
-        if (shorebirdRequiresCustomArtifact(path)) {
+        if (contractVersion == 4
+            ? shorebirdRequiresV4CustomArtifact(path)
+            : shorebirdRequiresCustomArtifact(path)) {
           throw ShorebirdCatalogException(
             '$where: $path is a custom runtime/SDK route; an official artifact must never satisfy it',
           );
@@ -377,6 +392,32 @@ class ShorebirdArtifactCatalog {
       }
       if (artifacts.containsKey(path)) {
         throw ShorebirdCatalogException('$where.path: duplicate route $path');
+      }
+      final String host = contractVersion == 4 ? _string(a, 'host', where) : 'any';
+      ShorebirdMemberPin? members;
+      if (a['members'] != null) {
+        final Map<String, Object?> index = _object(a['members'], '$where.members', const <String>{
+          'sha256',
+          'size',
+        });
+        final Object? indexSize = index['size'];
+        if (indexSize is! int || indexSize <= 0) {
+          throw ShorebirdCatalogException('$where.members.size is invalid');
+        }
+        members = (sha256: _string(index, 'sha256', '$where.members', _sha256Hex), size: indexSize);
+      }
+      if (contractVersion == 4 &&
+          !shorebirdValidV4Route(
+            path,
+            host: host,
+            platform: platform,
+            custom: custom,
+            indexed: members != null,
+            requiredArtifact: required,
+          )) {
+        throw ShorebirdCatalogException(
+          '$where: invalid route, host, platform or member index for $path',
+        );
       }
       artifacts[path] = ShorebirdCatalogArtifact(
         path: path,
@@ -387,15 +428,19 @@ class ShorebirdArtifactCatalog {
         sha256: _string(a, 'sha256', where, _sha256Hex),
         size: size,
         required: required,
+        host: host,
+        members: members,
       );
     }
     return ShorebirdArtifactCatalog._(
+      contractVersion: contractVersion,
+      origins: Map<String, ShorebirdCatalogOrigin>.unmodifiable(origins),
       toolchainId: _string(doc, 'toolchain_id', r'$', _sha256Id),
       securityProfile: profile,
       diversificationProfileId: diversificationProfileId,
       engineRevision: engine,
       upstreamEngineRevision: upstream,
-      artifacts: artifacts,
+      artifacts: Map<String, ShorebirdCatalogArtifact>.unmodifiable(artifacts),
       sha256Hex: sha256.convert(bytes).toString(),
     );
   }
@@ -477,6 +522,11 @@ Map<String, _TrustedKey> _parseTrust(List<int> bytes) {
   bool allowUnsigned = false,
   ShorebirdReleaseTrust? releaseTrust,
   String? diversificationProfileId,
+  String? expectedToolchainId,
+  String? expectedCatalogSha256,
+  String? expectedUpstreamEngineRevision,
+  DateTime? now,
+  bool allowHistoricalFixture = false,
 }) {
   if (securityProfile != 'legacy' &&
       securityProfile != 'hardened' &&
@@ -502,6 +552,19 @@ Map<String, _TrustedKey> _parseTrust(List<int> bytes) {
   }
   final Map<String, _TrustedKey> trust = _parseTrust(trustBytes);
   final ShorebirdArtifactCatalog catalog = ShorebirdArtifactCatalog.parse(catalogBytes);
+  if (catalog.contractVersion == 4) {
+    if (!hardened ||
+        catalog.toolchainId != expectedToolchainId ||
+        catalog.sha256Hex != expectedCatalogSha256 ||
+        catalog.upstreamEngineRevision != expectedUpstreamEngineRevision ||
+        releaseTrust!.development) {
+      throw ShorebirdCatalogException(
+        'Catalog v4 does not match the installed pins and production trust.',
+      );
+    }
+  } else if (hardened && !allowHistoricalFixture) {
+    throw ShorebirdCatalogException('The installed hardened toolchain requires catalog v4.');
+  }
   if (catalog.engineRevision != engineRevision) {
     throw ShorebirdCatalogException(
       'the catalog is for engine ${catalog.engineRevision}, not this toolchain engine $engineRevision',
@@ -584,7 +647,11 @@ Map<String, _TrustedKey> _parseTrust(List<int> bytes) {
     // artifact-catalog delegate, so a revoked, rotated-out or other-role key
     // (a build-manifest or root key) never authenticates a catalog.
     try {
-      releaseTrust!.roleKey(ShorebirdSigningRole.artifactCatalog, keyId);
+      releaseTrust!.roleKey(
+        ShorebirdSigningRole.artifactCatalog,
+        keyId,
+        at: catalog.contractVersion == 4 ? now ?? DateTime.now().toUtc() : null,
+      );
     } on ShorebirdReleaseTrustException catch (error) {
       throw ShorebirdCatalogException(
         'the catalog signer is not an artifact-catalog key under the release root: $error',

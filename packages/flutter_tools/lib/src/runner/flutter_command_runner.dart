@@ -19,6 +19,8 @@ import '../cache.dart';
 import '../convert.dart';
 import '../globals.dart' as globals;
 import '../resident_runner.dart';
+import '../shorebird/shorebird_resolve_artifacts_command.dart';
+import '../shorebird/shorebird_verify_artifact_command.dart';
 import '../tester/flutter_tester.dart';
 import '../version.dart';
 import '../web/web_device.dart';
@@ -231,6 +233,24 @@ class FlutterCommandRunner extends CommandRunner<void> {
     );
   }
 
+  /// Locates the control command before constructing the normal Flutter tools
+  /// and their analytics context.
+  static String? shorebirdControlCommand(List<String> arguments) {
+    if (!arguments.contains(ShorebirdResolveArtifactsCommand.commandName) &&
+        !arguments.contains(ShorebirdVerifyArtifactCommand.commandName)) {
+      return null;
+    }
+    final runner = FlutterCommandRunner()
+      ..addCommand(ShorebirdResolveArtifactsCommand())
+      ..addCommand(ShorebirdVerifyArtifactCommand());
+    try {
+      final ArgResults parsed = runner.argParser.parse(arguments);
+      return parsed.flag(FlutterGlobalOptions.kVersionFlag) ? null : parsed.command?.name;
+    } on ArgParserException catch (error) {
+      return error.commands.firstOrNull;
+    }
+  }
+
   @override
   ArgParser get argParser => _argParser;
   final _argParser = ArgParser(
@@ -435,22 +455,36 @@ class FlutterCommandRunner extends CommandRunner<void> {
       body: () async {
         globals.logger.quiet = (topLevelResults[FlutterGlobalOptions.kQuietFlag] as bool?) ?? false;
 
-        if (globals.platform.environment['FLUTTER_ALREADY_LOCKED'] != 'true') {
+        final bool shorebirdResolution =
+            topLevelResults.command?.name == ShorebirdResolveArtifactsCommand.commandName &&
+            !topLevelResults.flag(FlutterGlobalOptions.kVersionFlag);
+        if (shorebirdResolution) {
+          globals.logger.quiet = true;
+        }
+        if (!shorebirdResolution &&
+            globals.platform.environment['FLUTTER_ALREADY_LOCKED'] != 'true') {
           await globals.cache.lock();
         }
 
         final bool printVersion = topLevelResults.flag(FlutterGlobalOptions.kVersionFlag);
         final bool shorebirdVerification =
-            topLevelResults.command?.name == 'shorebird-verify-artifact' && !printVersion;
+            topLevelResults.command?.name == ShorebirdVerifyArtifactCommand.commandName &&
+            !printVersion;
         if (shorebirdVerification ||
+            shorebirdResolution ||
             topLevelResults.flag(FlutterGlobalOptions.kSuppressAnalyticsFlag)) {
           globals.analytics.suppressTelemetry();
         }
 
         // Shorebird verification runs before the build may fetch any artifacts.
-        if (!shorebirdVerification) {
+        if (!shorebirdVerification && !shorebirdResolution) {
           // Required to support `flutter --version` before artifacts are cached.
-          await globals.cache.updateAll(<DevelopmentArtifact>{DevelopmentArtifact.informative});
+          final ArgResults? command = topLevelResults.command;
+          final bool offline =
+              command != null && command.options.contains('offline') && command.flag('offline');
+          await globals.cache.updateAll(<DevelopmentArtifact>{
+            DevelopmentArtifact.informative,
+          }, offline: offline);
           globals.flutterVersion.ensureVersionFile();
           if (await _shouldCheckForUpdates(topLevelResults)) {
             await globals.flutterVersion.checkFlutterVersionFreshness();

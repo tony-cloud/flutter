@@ -42,17 +42,13 @@ class FlutterPlugin : Plugin<Project> {
     private var localEngineSrcPath: String? = null
     private var localProperties: Properties? = null
     private var engineVersion: String? = null
-    private var engineRealm: String? = null
+    private var releaseEngineVersion: String? = null
     private var pluginHandler: PluginHandler? = null
 
     override fun apply(project: Project) {
         this.project = project
 
         val rootProject = project.rootProject
-        if (FlutterPluginUtils.isFlutterAppProject(project)) {
-            addTaskForLockfileGeneration(rootProject)
-        }
-
         val flutterRootSystemVal: String? = System.getenv("FLUTTER_ROOT")
         val flutterRootPath: String =
             resolveFlutterSdkProperty(flutterRootSystemVal)
@@ -66,39 +62,39 @@ class FlutterPlugin : Plugin<Project> {
             throw GradleException("flutter.sdk must point to the Flutter SDK directory")
         }
 
-        engineVersion =
-            if (FlutterPluginUtils.shouldProjectUseLocalEngine(project)) {
-                "+" // Match any version since there's only one.
-            } else {
-                val engineStampPath =
-                    Paths.get(flutterRoot!!.absolutePath, "bin", "cache", "engine.stamp")
-                val engineStampContent = engineStampPath.toFile().readText().trim()
-                "1.0.0-$engineStampContent"
-            }
-
-        engineRealm =
-            Paths
-                .get(flutterRoot!!.absolutePath, "bin", "cache", "engine.realm")
-                .toFile()
-                .readText()
-                .trim()
-        if (engineRealm!!.isNotEmpty()) {
-            engineRealm += "/"
+        val verifiedMaven = ShorebirdAndroidMaven.configure(project, flutterRoot!!)
+        if (FlutterPluginUtils.isFlutterAppProject(project)) {
+            val managed = flutterRoot!!.resolve("bin/internal/shorebird_install.tsv").isFile
+            addTaskForLockfileGeneration(rootProject, managed)
         }
-
-        // Configure the Maven repository.
-        val hostedRepository: String =
-            System.getenv(FlutterPluginConstants.FLUTTER_STORAGE_BASE_URL)
-                ?: FlutterPluginConstants.DEFAULT_MAVEN_HOST
-        val repository: String? =
-            if (FlutterPluginUtils.shouldProjectUseLocalEngine(project)) {
-                project.property(PROP_LOCAL_ENGINE_REPO) as String?
-            } else {
-                "$hostedRepository/${engineRealm}download.flutter.io"
-            }
-        rootProject.allprojects {
-            repositories.maven {
-                url = uri(repository!!)
+        if (verifiedMaven != null && FlutterPluginUtils.shouldProjectUseLocalEngine(project)) {
+            throw GradleException("A hardened Shorebird Flutter SDK requires its signed Android engine artifacts.")
+        }
+        releaseEngineVersion = verifiedMaven?.get("releaseVersion") as String?
+        engineVersion =
+            (verifiedMaven?.get("officialVersion") as String?)
+                ?: if (FlutterPluginUtils.shouldProjectUseLocalEngine(project)) {
+                    "+" // Match any version since there's only one.
+                } else {
+                    val engineStamp = flutterRoot!!.resolve("bin/cache/engine.stamp").readText().trim()
+                    "1.0.0-$engineStamp"
+                }
+        if (verifiedMaven == null) {
+            val engineRealm = flutterRoot!!.resolve("bin/cache/engine.realm").readText().trim()
+            val realmPrefix = if (engineRealm.isEmpty()) "" else "$engineRealm/"
+            val hostedRepository =
+                System.getenv(FlutterPluginConstants.FLUTTER_STORAGE_BASE_URL)
+                    ?: FlutterPluginConstants.DEFAULT_MAVEN_HOST
+            val repository =
+                if (FlutterPluginUtils.shouldProjectUseLocalEngine(project)) {
+                    project.property(PROP_LOCAL_ENGINE_REPO) as String?
+                } else {
+                    "$hostedRepository/${realmPrefix}download.flutter.io"
+                }
+            rootProject.allprojects {
+                repositories.maven {
+                    url = uri(repository!!)
+                }
             }
         }
 
@@ -252,11 +248,17 @@ class FlutterPlugin : Plugin<Project> {
     }
 
     private fun addFlutterDependencies(buildType: com.android.builder.model.BuildType) {
+        val version =
+            if (FlutterPluginUtils.buildModeFor(buildType) == "release") {
+                releaseEngineVersion ?: engineVersion!!
+            } else {
+                engineVersion!!
+            }
         FlutterPluginUtils.addFlutterDependencies(
             project!!,
             buildType,
             getPluginHandler(project!!),
-            engineVersion!!
+            version
         )
     }
 
@@ -275,7 +277,19 @@ class FlutterPlugin : Plugin<Project> {
         )
     }
 
-    private fun addTaskForLockfileGeneration(rootProject: Project) {
+    private fun addTaskForLockfileGeneration(rootProject: Project, managed: Boolean) {
+        if (managed) {
+            rootProject.tasks.register("generateLockfiles") {
+                if (rootProject.gradle.startParameter.isWriteDependencyLocks) {
+                    dependsOn(rootProject.subprojects.map { "${it.path}:dependencies" })
+                } else {
+                    doLast {
+                        throw GradleException("Run :generateLockfiles with --write-locks to update the lockfiles.")
+                    }
+                }
+            }
+            return
+        }
         rootProject.tasks.register("generateLockfiles") {
             doLast {
                 rootProject.subprojects.forEach { subproject ->
@@ -420,7 +434,7 @@ class FlutterPlugin : Plugin<Project> {
                     }
                 }
             }
-            getPluginHandler(projectToAddTasksTo).configurePlugins(engineVersion!!)
+            getPluginHandler(projectToAddTasksTo).configurePlugins(engineVersion!!, releaseEngineVersion)
             FlutterPluginUtils.detectLowCompileSdkVersionOrNdkVersion(
                 projectToAddTasksTo,
                 getPluginHandler(projectToAddTasksTo).getPluginList()
@@ -502,7 +516,7 @@ class FlutterPlugin : Plugin<Project> {
                 }
             }
         }
-        getPluginHandler(projectToAddTasksTo).configurePlugins(engineVersion!!)
+        getPluginHandler(projectToAddTasksTo).configurePlugins(engineVersion!!, releaseEngineVersion)
         FlutterPluginUtils.detectLowCompileSdkVersionOrNdkVersion(
             projectToAddTasksTo,
             getPluginHandler(projectToAddTasksTo).getPluginList()

@@ -103,6 +103,7 @@ class _DefaultDoctorValidatorsProvider implements DoctorValidatorsProvider {
         flutterRoot: () => Cache.flutterRoot!,
         operatingSystemUtils: globals.os,
         featureFlags: featureFlags,
+        verifyHostEngine: globals.cache.verifyShorebirdHostEngine,
       ),
       if (platform.isWindows)
         WindowsVersionValidator(
@@ -149,6 +150,7 @@ class _DefaultDoctorValidatorsProvider implements DoctorValidatorsProvider {
         platform: globals.platform,
         featureFlags: featureFlags,
         httpClient: globals.httpClientFactory?.call() ?? HttpClient(),
+        artifactHosts: globals.cache.shorebirdDoctorArtifacts,
       ),
     ];
   }
@@ -495,7 +497,9 @@ class FlutterValidator extends DoctorValidator {
     required String Function() flutterRoot,
     required OperatingSystemUtils operatingSystemUtils,
     required FeatureFlags featureFlags,
-  }) : _flutterVersion = flutterVersion,
+    Future<void> Function()? verifyHostEngine,
+  }) : _verifyHostEngine = verifyHostEngine,
+       _flutterVersion = flutterVersion,
        _devToolsVersion = devToolsVersion,
        _platform = platform,
        _fileSystem = fileSystem,
@@ -514,6 +518,7 @@ class FlutterValidator extends DoctorValidator {
   final Artifacts _artifacts;
   final ProcessManager _processManager;
   final OperatingSystemUtils _operatingSystemUtils;
+  final Future<void> Function()? _verifyHostEngine;
   final FeatureFlags _featureFlags;
 
   @override
@@ -584,6 +589,9 @@ class FlutterValidator extends DoctorValidator {
     // If the binaries are not downloaded (because android is not enabled), then do
     // not run this check.
     final String genSnapshotPath = _artifacts.getArtifactPath(Artifact.genSnapshot);
+    if (_fileSystem.file(genSnapshotPath).existsSync()) {
+      await _verifyHostEngine?.call();
+    }
     if (_fileSystem.file(genSnapshotPath).existsSync() && !_genSnapshotRuns(genSnapshotPath)) {
       final buffer = StringBuffer();
       buffer.writeln(flutterBinariesDoNotRun);

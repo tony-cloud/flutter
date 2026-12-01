@@ -196,6 +196,23 @@ function upgrade_flutter () (
 function shared::execute() {
   export FLUTTER_ROOT="$(cd "${BIN_DIR}/.." ; pwd -P)"
 
+  source "$FLUTTER_ROOT/bin/internal/shorebird_bootstrap.sh"
+  shorebird_bootstrap_describe "$FLUTTER_ROOT/bin/internal"
+  if [[ "$SB_PROFILE" != legacy ]]; then
+    shorebird_bootstrap_forward_offline "$@"
+    shorebird_bootstrap_verify_installation "${FLUTTER_ROOT%/flutter}"
+    local tool="$FLUTTER_ROOT/packages/flutter_tools"
+    local dart="$FLUTTER_ROOT/bin/cache/dart-sdk/bin/dart"
+    if [[ "$SB_HOST" == windows-* ]]; then dart="$dart.exe"; fi
+    case "$(basename "$PROG_NAME")" in
+      dart*) exec "$dart" "$@" ;;
+      flutter*)
+        exec "$dart" --packages="$tool/.dart_tool/package_config.json" $FLUTTER_TOOL_ARGS "$tool/bin/flutter_tools.dart" "$@"
+        ;;
+      *) shorebird_bootstrap_error 'Unknown Flutter launcher.' ;;
+    esac
+  fi
+
   # If present, run the bootstrap script first
   BOOTSTRAP_PATH="$FLUTTER_ROOT/bin/internal/bootstrap.sh"
   if [ -f "$BOOTSTRAP_PATH" ]; then

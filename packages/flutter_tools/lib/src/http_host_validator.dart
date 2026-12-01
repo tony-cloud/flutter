@@ -26,7 +26,9 @@ class HttpHostValidator extends DoctorValidator {
     required Platform platform,
     required FeatureFlags featureFlags,
     required HttpClient httpClient,
-  }) : _platform = platform,
+    Future<Iterable<Uri>?> Function()? artifactHosts,
+  }) : _artifactHosts = artifactHosts,
+       _platform = platform,
        _featureFlags = featureFlags,
        _httpClient = httpClient,
        super('Network resources');
@@ -34,6 +36,7 @@ class HttpHostValidator extends DoctorValidator {
   final Platform _platform;
   final FeatureFlags _featureFlags;
   final HttpClient _httpClient;
+  final Future<Iterable<Uri>?> Function()? _artifactHosts;
 
   final _activeHosts = <Uri>{};
 
@@ -46,13 +49,19 @@ class HttpHostValidator extends DoctorValidator {
   }
 
   /// Make a head request to the HTTP host for checking availability
-  Future<String?> _checkHostAvailability(Uri host) async {
+  Future<String?> _checkHostAvailability(Uri host, {bool artifact = false}) async {
     try {
       assert(!_activeHosts.contains(host));
       _activeHosts.add(host);
       final HttpClientRequest req = await _httpClient.headUrl(host);
-      await req.close();
-      // HTTP host is available if no exception happened.
+      if (artifact) {
+        req.followRedirects = false;
+      }
+      final HttpClientResponse response = await req.close();
+      if (artifact && response.statusCode != HttpStatus.ok) {
+        return 'Artifact $host returned HTTP ${response.statusCode}.';
+      }
+      // A general HTTP host is reachable if no exception happened.
       return null;
     } on SocketException catch (error) {
       return 'A network error occurred while checking "$host": ${error.message}';
@@ -99,7 +108,24 @@ class HttpHostValidator extends DoctorValidator {
     } else {
       requiredHosts.add(Uri.parse(kPubDev));
     }
-    if (_platform.environment.containsKey(kFlutterStorageBaseUrl)) {
+    final Iterable<Uri>? artifactHosts;
+    try {
+      artifactHosts = await _artifactHosts?.call();
+    } on Exception catch (error) {
+      return ValidationResult(ValidationType.partial, <ValidationMessage>[
+        ValidationMessage.error('Could not resolve artifact network resources: $error'),
+      ]);
+    }
+    if (artifactHosts != null) {
+      availabilityResults.addAll(
+        await Future.wait<String?>(
+          artifactHosts.map((Uri uri) => _checkHostAvailability(uri, artifact: true)),
+        ),
+      );
+      if (_featureFlags.isAndroidEnabled) {
+        requiredHosts.add(Uri.parse(kMaven));
+      }
+    } else if (_platform.environment.containsKey(kFlutterStorageBaseUrl)) {
       final Uri? url = _parseUrl(_platform.environment[kFlutterStorageBaseUrl]!);
       if (url == null) {
         availabilityResults.add(

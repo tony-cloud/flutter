@@ -20,6 +20,7 @@ import 'dart/package_map.dart';
 import 'dart/pub.dart';
 import 'globals.dart' as globals;
 import 'project.dart';
+import 'shorebird/shorebird_artifact_origins.dart';
 
 /// An implementation of the [Cache] which provides all of Flutter's default artifacts.
 class FlutterCache extends Cache {
@@ -32,9 +33,14 @@ class FlutterCache extends Cache {
     super.stdio,
   }) : super(logger: logger, platform: platform, artifacts: <ArtifactSet>[]) {
     registerArtifact(MaterialFonts(this));
-    registerArtifact(GradleWrapper(this));
+    if (Cache.flutterRoot == null || !shorebirdArtifactResolver.isManagedInstallation) {
+      registerArtifact(GradleWrapper(this));
+    }
     registerArtifact(AndroidGenSnapshotArtifacts(this, platform: platform));
     registerArtifact(AndroidInternalBuildArtifacts(this));
+    if (Cache.flutterRoot != null && shorebirdArtifactResolver.isHardened) {
+      registerArtifact(AndroidMavenArtifacts(this, java: () => globals.java, platform: platform));
+    }
     registerArtifact(IOSEngineArtifacts(this, platform: platform));
     registerArtifact(FlutterWebSdk(this));
     registerArtifact(FlutterEngineStamp(this, logger));
@@ -57,6 +63,7 @@ class FlutterCache extends Cache {
         // flutter root and pub must be lazily initialized to avoid accessing
         // before the version is determined.
         flutterRoot: () => Cache.flutterRoot!,
+        hardenedToolchain: () => shorebirdArtifactResolver.isHardened,
         pub: () => pub,
         projectFactory: projectFactory,
       ),
@@ -73,16 +80,19 @@ class PubDependencies extends ArtifactSet {
   PubDependencies({
     // Needs to be lazy to avoid reading from the cache before the root is initialized.
     required String Function() flutterRoot,
+    bool Function()? hardenedToolchain,
     required Logger logger,
     required Pub Function() pub,
     required FlutterProjectFactory projectFactory,
   }) : _logger = logger,
        _flutterRoot = flutterRoot,
+       _hardenedToolchain = hardenedToolchain,
        _pub = pub,
        _projectFactory = projectFactory,
        super(DevelopmentArtifact.universal);
 
   final String Function() _flutterRoot;
+  final bool Function()? _hardenedToolchain;
   final Logger _logger;
   final Pub Function() _pub;
   final FlutterProjectFactory _projectFactory;
@@ -128,6 +138,11 @@ class PubDependencies extends ArtifactSet {
     OperatingSystemUtils operatingSystemUtils, {
     bool offline = false,
   }) async {
+    if (_hardenedToolchain?.call() ?? false) {
+      throwToolExit(
+        'The installed Flutter tool package configuration is incomplete. Repair the SDK.',
+      );
+    }
     await _pub().get(
       context: PubContext.pubGet,
       project: _projectFactory.fromDirectory(
@@ -176,16 +191,52 @@ class FlutterWebSdk extends CachedArtifact {
   String? get version => cache.engineRevision;
 
   @override
+  bool get shouldCreateLocation => !cache.shorebirdArtifactResolver.isManagedInstallation;
+
+  Uri get _archiveUrl => Uri.parse(
+    '${cache.storageBaseUrl}/flutter_infra_release/flutter/$version/flutter-web-sdk.zip',
+  );
+
+  @override
+  Future<bool> isUpToDate(FileSystem fileSystem) async {
+    if (cache.shorebirdArtifactResolver.isHardened) {
+      final ShorebirdResolvedDownload? source = await cache.resolveShorebirdArtifact(_archiveUrl);
+      if (source?.sha256 != null || cache.shorebirdArtifactResolver.isManagedInstallation) {
+        return false; // A previous stamp never authenticates the installed archive members.
+      }
+    }
+    return super.isUpToDate(fileSystem);
+  }
+
+  @override
   Future<void> updateInner(
     ArtifactUpdater artifactUpdater,
     FileSystem fileSystem,
     OperatingSystemUtils operatingSystemUtils,
   ) async {
-    final Uri url = Uri.parse(
-      '${cache.storageBaseUrl}/flutter_infra_release/flutter/$version/flutter-web-sdk.zip',
-    );
+    if (cache.shorebirdArtifactResolver.isHardened) {
+      final ShorebirdResolvedDownload? source = await cache.resolveShorebirdArtifact(_archiveUrl);
+      if (source?.sha256 != null) {
+        try {
+          await cache.shorebirdArtifactStore.installSingleArchive(
+            source!,
+            location,
+            offline: cache.shorebirdOffline,
+          );
+        } on Exception catch (error) {
+          throwToolExit('Could not verify the Flutter Web SDK: $error');
+        }
+        return;
+      }
+      if (cache.shorebirdArtifactResolver.isManagedInstallation) {
+        throwToolExit('This managed Flutter distribution has no signed Web SDK archive.');
+      }
+      if (cache.shorebirdOffline) {
+        throwToolExit('The official Flutter Web SDK is unavailable offline.');
+      }
+    }
     ErrorHandlingFileSystem.deleteIfExists(location, recursive: true);
-    await artifactUpdater.downloadZipArchive(displayName, url, location);
+    await artifactUpdater.downloadZipArchive(displayName, _archiveUrl, location);
   }
 }
 
@@ -207,16 +258,54 @@ class FlutterEngineStamp extends CachedArtifact {
   @override
   String? get version => cache.engineRevision;
 
+  Uri get _stampUrl =>
+      Uri.parse('${cache.storageBaseUrl}/flutter_infra_release/flutter/$version/engine_stamp.json');
+
+  @override
+  Future<bool> isUpToDate(FileSystem fileSystem) async {
+    if (cache.shorebirdArtifactResolver.isManagedInstallation) {
+      if (!location.childFile('engine_stamp.json').existsSync()) {
+        throwToolExit('Installed Flutter engine metadata is missing. Repair the SDK.');
+      }
+      return true;
+    }
+    if (cache.shorebirdArtifactResolver.isHardened) {
+      final ShorebirdResolvedDownload? source = await cache.resolveShorebirdArtifact(_stampUrl);
+      if (source?.sha256 != null) {
+        return false;
+      }
+    }
+    return super.isUpToDate(fileSystem);
+  }
+
   @override
   Future<void> updateInner(
     ArtifactUpdater artifactUpdater,
     FileSystem fileSystem,
     OperatingSystemUtils operatingSystemUtils,
   ) async {
-    final Uri url = Uri.parse(
-      '${cache.storageBaseUrl}/flutter_infra_release/flutter/$version/engine_stamp.json',
-    );
-    await artifactUpdater.downloadFile(displayName, url, location);
+    if (cache.shorebirdArtifactResolver.isManagedInstallation) {
+      throwToolExit('Installed Flutter engine metadata must be replaced by the managed installer.');
+    }
+    if (cache.shorebirdArtifactResolver.isHardened) {
+      final ShorebirdResolvedDownload? source = await cache.resolveShorebirdArtifact(_stampUrl);
+      if (source?.sha256 != null) {
+        try {
+          await cache.shorebirdArtifactStore.installRawFile(
+            source!,
+            location.childFile('engine_stamp.json'),
+            offline: cache.shorebirdOffline,
+          );
+        } on Exception catch (error) {
+          throwToolExit('Could not verify Flutter engine metadata: $error');
+        }
+        return;
+      }
+      if (cache.shorebirdOffline) {
+        throwToolExit('The official Flutter engine metadata is unavailable offline.');
+      }
+    }
+    await artifactUpdater.downloadFile(displayName, _stampUrl, location);
   }
 }
 
@@ -237,6 +326,7 @@ class LegacyCanvasKitRemover extends ArtifactSet {
 
   @override
   Future<bool> isUpToDate(FileSystem fileSystem) async =>
+      cache.shorebirdArtifactResolver.isManagedInstallation ||
       !_getLegacyCanvasKitDirectory(fileSystem).existsSync();
 
   @override
@@ -409,16 +499,16 @@ class AndroidGenSnapshotArtifacts extends EngineCachedArtifact {
 
 /// A cached artifact containing the Maven dependencies used to build Android projects.
 ///
-/// This is a no-op if the android SDK is not available.
+/// With no Android SDK, only the Shorebird-verified Maven repository is cached.
 ///
-/// Set [Java] to `null` to indicate that no Java/JDK installation could be found.
+/// The Java lookup returns `null` if no Java/JDK installation could be found.
 class AndroidMavenArtifacts extends ArtifactSet {
-  AndroidMavenArtifacts(this.cache, {required Java? java, required Platform platform})
+  AndroidMavenArtifacts(this.cache, {required Java? Function() java, required Platform platform})
     : _java = java,
       _platform = platform,
       super(DevelopmentArtifact.androidMaven);
 
-  final Java? _java;
+  final Java? Function() _java;
   final Platform _platform;
   final Cache cache;
 
@@ -430,34 +520,60 @@ class AndroidMavenArtifacts extends ArtifactSet {
     OperatingSystemUtils operatingSystemUtils, {
     bool offline = false,
   }) async {
-    // TODO(andrewkolos): Should this really be no-op if the Android SDK
-    // is unavailable? https://github.com/flutter/flutter/issues/127848
+    final bool verifiedMaven = cache.shorebirdArtifactResolver.isHardened;
     if (globals.androidSdk == null) {
+      if (verifiedMaven) {
+        await cache.resolveShorebirdAndroidMaven(offline: offline);
+      }
       return;
     }
-    final Directory tempDir = cache.getRoot().createTempSync('flutter_gradle_wrapper.');
-    globals.gradleUtils?.injectGradleWrapperIfNeeded(tempDir);
+    final bool managed = cache.shorebirdArtifactResolver.isManagedInstallation;
+    final String? hostGradle = managed ? globals.gradleUtils!.getHostExecutable() : null;
+    final Directory tempDir = managed
+        ? globals.gradleUtils!.createManagedPrecacheProject(fileSystem)
+        : cache.workingDirectory.createTempSync('flutter_gradle_wrapper.');
 
     final Status status = logger.startProgress('Downloading Android Maven dependencies...');
-    final File gradle = tempDir.childFile(_platform.isWindows ? 'gradlew.bat' : 'gradlew');
+    final String gradle =
+        hostGradle ??
+        tempDir.childFile(_platform.isWindows ? 'gradlew.bat' : 'gradlew').absolute.path;
     try {
-      final String gradleExecutable = gradle.absolute.path;
-      final String flutterSdk = globals.fsUtils.escapePath(Cache.flutterRoot!);
-      final RunResult processResult = await globals.processUtils.run(<String>[
-        gradleExecutable,
-        '-b',
-        globals.fs.path.join(
-          flutterSdk,
-          'packages',
-          'flutter_tools',
-          'gradle',
-          'resolve_dependencies.gradle.kts',
-        ),
-        '--project-cache-dir',
-        tempDir.path,
-        'resolveDependencies',
-      ], environment: _java?.environment);
+      if (!managed) {
+        globals.gradleUtils?.injectGradleWrapperIfNeeded(tempDir);
+      }
+      tempDir.childFile('settings.gradle').writeAsStringSync('''
+def flutterRoot = gradle.startParameter.projectProperties['flutter-root']
+apply from: new File(flutterRoot, 'packages/flutter_tools/gradle/shorebird_android_maven.gradle')
+''');
+      tempDir.childFile('build.gradle').writeAsStringSync('''
+apply from: new File(findProperty('flutter-root'), 'packages/flutter_tools/gradle/resolve_dependencies.gradle.kts')
+''');
+      final Map<String, String>? javaEnvironment = _java()?.environment;
+      final RunResult processResult = await globals.processUtils.run(
+        <String>[
+          gradle,
+          '--project-dir',
+          tempDir.path,
+          '-Pflutter-root=${fileSystem.path.absolute(Cache.flutterRoot!)}',
+          if (offline || (verifiedMaven && cache.shorebirdArtifactResolver.offlineByDefault))
+            '--offline',
+          'resolveDependencies',
+        ],
+        workingDirectory: managed ? tempDir.path : null,
+        environment: verifiedMaven
+            ? javaEnvironment
+            : shorebirdGradleEnvironment(javaEnvironment, _platform.environment),
+      );
       if (processResult.exitCode != 0) {
+        if (verifiedMaven) {
+          if (managed) {
+            throwToolExit(
+              'Host Gradle failed to precache Android Maven artifacts. '
+              'Use a Gradle and Java combination supported by this Flutter installation.\n$processResult',
+            );
+          }
+          throwToolExit('Failed to precache Android Maven artifacts.\n$processResult');
+        }
         logger.printError('Failed to download the Android dependencies');
       }
     } finally {
