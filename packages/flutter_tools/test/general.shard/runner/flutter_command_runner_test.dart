@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+import 'package:args/command_runner.dart';
 import 'package:file/memory.dart';
 import 'package:flutter_tools/src/base/bot_detector.dart';
 import 'package:flutter_tools/src/base/file_system.dart';
@@ -13,6 +14,7 @@ import 'package:flutter_tools/src/globals.dart' as globals;
 import 'package:flutter_tools/src/resident_runner.dart';
 import 'package:flutter_tools/src/runner/flutter_command.dart';
 import 'package:flutter_tools/src/runner/flutter_command_runner.dart';
+import 'package:flutter_tools/src/shorebird/shorebird_verify_artifact_command.dart';
 import 'package:flutter_tools/src/version.dart';
 import 'package:unified_analytics/unified_analytics.dart';
 
@@ -52,6 +54,36 @@ void main() {
     });
 
     group('run', () {
+      testUsingContext(
+        'Shorebird verification skips artifact and version updates',
+        () async {
+          final verificationCache = globals.cache as _VerificationCache;
+          final version = globals.flutterVersion as FakeFlutterVersion;
+          final CommandRunner<void> runner = createTestCommandRunner(
+            ShorebirdVerifyArtifactCommand(),
+          );
+          await expectLater(
+            runner.run(const <String>[
+              '--version-check',
+              'shorebird-verify-artifact',
+              '--trust-only',
+            ]),
+            throwsToolExit(exitCode: 1, message: 'Hardened release trust verification failed'),
+          );
+          expect(verificationCache.updates, isEmpty);
+          expect(version.didCheckFlutterVersionFreshness, false);
+        },
+        overrides: <Type, Generator>{
+          Cache: _VerificationCache.new,
+          FileSystem: () => fileSystem,
+          ProcessManager: () => FakeProcessManager.any(),
+          Platform: () => platform,
+          FlutterVersion: () => FakeFlutterVersion(),
+          BotDetector: () => const FakeBotDetector(false),
+          OutputPreferences: () => OutputPreferences.test(),
+        },
+      );
+
       testUsingContext(
         'checks that Flutter installation is up-to-date',
         () async {
@@ -395,6 +427,21 @@ void main() {
       });
     });
   });
+}
+
+class _VerificationCache extends FakeCache {
+  final updates = <Set<DevelopmentArtifact>>[];
+
+  @override
+  Future<void> lock() async {}
+
+  @override
+  void releaseLock() {}
+
+  @override
+  Future<void> updateAll(Set<DevelopmentArtifact> requiredArtifacts, {bool offline = false}) async {
+    updates.add(requiredArtifacts);
+  }
 }
 
 class FakeFlutterCommand extends FlutterCommand {

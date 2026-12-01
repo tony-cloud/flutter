@@ -439,16 +439,22 @@ class FlutterCommandRunner extends CommandRunner<void> {
           await globals.cache.lock();
         }
 
-        if ((topLevelResults[FlutterGlobalOptions.kSuppressAnalyticsFlag] as bool?) ?? false) {
+        final bool printVersion = topLevelResults.flag(FlutterGlobalOptions.kVersionFlag);
+        final bool shorebirdVerification =
+            topLevelResults.command?.name == 'shorebird-verify-artifact' && !printVersion;
+        if (shorebirdVerification ||
+            topLevelResults.flag(FlutterGlobalOptions.kSuppressAnalyticsFlag)) {
           globals.analytics.suppressTelemetry();
         }
 
-        // Required to support `flutter --version` before artifacts are cached.
-        await globals.cache.updateAll(<DevelopmentArtifact>{DevelopmentArtifact.informative});
-
-        globals.flutterVersion.ensureVersionFile();
-        if (await _shouldCheckForUpdates(topLevelResults)) {
-          await globals.flutterVersion.checkFlutterVersionFreshness();
+        // Shorebird verification runs before the build may fetch any artifacts.
+        if (!shorebirdVerification) {
+          // Required to support `flutter --version` before artifacts are cached.
+          await globals.cache.updateAll(<DevelopmentArtifact>{DevelopmentArtifact.informative});
+          globals.flutterVersion.ensureVersionFile();
+          if (await _shouldCheckForUpdates(topLevelResults)) {
+            await globals.flutterVersion.checkFlutterVersionFreshness();
+          }
         }
 
         // See if the user specified a specific device.
@@ -459,7 +465,7 @@ class FlutterCommandRunner extends CommandRunner<void> {
 
         final bool topLevelMachineFlag =
             topLevelResults[FlutterGlobalOptions.kMachineFlag] as bool? ?? false;
-        if ((topLevelResults[FlutterGlobalOptions.kVersionFlag] as bool?) ?? false) {
+        if (printVersion) {
           globals.analytics.send(
             Event.flutterCommandResult(
               commandPath: 'version',
