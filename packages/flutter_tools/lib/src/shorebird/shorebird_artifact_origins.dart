@@ -45,6 +45,9 @@ const kShorebirdDefaultArtifactStoreUrl = 'http://localhost:8080/artifacts';
 const kShorebirdPinnedCatalogFileName = 'artifact-catalog.v4.json';
 const kShorebirdCatalogFileName = 'artifact-catalog.v1.json';
 
+const _materialFontsPrefix = 'flutter_infra_release/flutter/fonts/';
+final _materialFontsPath = RegExp('^$_materialFontsPrefix[0-9a-f]{40}/fonts\\.zip\$');
+
 /// The public SDK layout is provisioned by the managed Shorebird installer.
 bool shorebirdIsManagedInstallation(FileSystem fileSystem, String root) =>
     fileSystem.isFileSync(fileSystem.path.join(root, 'bin', 'internal', 'shorebird_install.tsv'));
@@ -295,6 +298,16 @@ class ShorebirdArtifactResolver {
     ).toString();
   }
 
+  /// Material Fonts has its own revision in the authenticated Flutter source.
+  String get materialFontsRoute {
+    final File version = _internal.childFile('material_fonts.version');
+    final String? route = version.existsSync() ? version.readAsStringSync().trim() : null;
+    if (route == null || !_materialFontsPath.hasMatch(route)) {
+      throw ShorebirdOriginException('Invalid Flutter Material Fonts version in ${version.path}.');
+    }
+    return route;
+  }
+
   Future<ShorebirdArtifactCatalog> _loadPinnedCatalog(
     ShorebirdFetch fetch, {
     required bool offline,
@@ -489,6 +502,16 @@ class ShorebirdArtifactResolver {
         return null;
       }
       final ShorebirdArtifactCatalog catalog = await pinnedCatalog(fetch, offline: offline);
+      if (relative.startsWith(_materialFontsPrefix)) {
+        if (relative != materialFontsRoute) {
+          throw ShorebirdOriginException('Material Fonts route must match the installed version.');
+        }
+        return ShorebirdResolvedDownload(
+          url: Uri.parse('${officialBase(catalog)}/$relative'),
+          route: relative,
+          custom: false,
+        );
+      }
       final String route;
       if (relative.startsWith('flutter_infra_release/flutter/$engine/')) {
         route = relative.replaceFirst('/$engine/', r'/$engine/');

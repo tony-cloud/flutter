@@ -13,6 +13,7 @@ import 'package:flutter_tools/src/base/io.dart';
 import 'package:flutter_tools/src/base/logger.dart';
 import 'package:flutter_tools/src/base/platform.dart';
 import 'package:flutter_tools/src/cache.dart';
+import 'package:flutter_tools/src/flutter_cache.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_artifact_catalog.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_artifact_origins.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_artifact_routes.dart';
@@ -21,6 +22,7 @@ import 'package:flutter_tools/src/shorebird/shorebird_release_trust.dart';
 
 import '../../src/common.dart';
 import '../../src/fake_http_client.dart';
+import '../../src/fake_process_manager.dart';
 import '../../src/fakes.dart';
 import 'shorebird_artifact_catalog_fixtures.dart';
 import 'shorebird_release_trust_fixtures.dart' as release_trust;
@@ -956,6 +958,130 @@ void main() {
         refusal,
       );
       expect(fetched, isEmpty);
+    });
+
+    const fontsRevision = '3012db47f3130e62f7cc0beabff968a33cbec8d8';
+    const fontsRoute = 'flutter_infra_release/flutter/fonts/$fontsRevision/fonts.zip';
+
+    test(
+      'hardened Material Fonts use the installed source version at the official origin',
+      () async {
+        final String catalog = v4Catalog();
+        installPins(catalog);
+        fileSystem
+            .file('$_flutterRoot/bin/internal/material_fonts.version')
+            .writeAsStringSync('$fontsRoute\n');
+        const official = 'https://OFFICIAL.example/artifacts';
+        final environment = <String, String>{
+          ...pinnedEnvironment,
+          'FLUTTER_STORAGE_BASE_URL': official,
+        };
+        final ShorebirdArtifactResolver artifactResolver = resolver(environment);
+        final ShorebirdResolvedDownload download = (await artifactResolver.resolve(
+          Uri.parse('$kShorebirdOfficialStorageUrl/$fontsRoute'),
+          serving(catalog, _productionSignature(catalog)),
+        ))!;
+        expect(download.url, Uri.parse('$official/$fontsRoute'));
+        expect(download.custom, isFalse);
+        expect(download.route, fontsRoute);
+        expect(fetched, hasLength(2));
+        expect(fetched.every((Uri url) => url.host == 'store.example'), isTrue);
+
+        fetched.clear();
+        final ShorebirdFetch noNetwork = serving(null, null, error: 'unexpected catalog fetch');
+        final platform = FakePlatform(environment: environment);
+        final cache = Cache.test(
+          rootOverride: fileSystem.directory(_flutterRoot),
+          platform: platform,
+          processManager: FakeProcessManager.any(),
+        );
+        final os = FakeOperatingSystemUtils();
+        final updater = ArtifactUpdater(
+          operatingSystemUtils: os,
+          logger: BufferLogger.test(),
+          fileSystem: fileSystem,
+          tempStorage: fileSystem.directory('/downloads'),
+          httpClient: FakeHttpClient.list(<FakeRequest>[
+            FakeRequest(download.url, response: FakeResponse(body: _bytes('material-fonts'))),
+          ]),
+          platform: platform,
+          allowedBaseUrls: <String>[official],
+          shorebirdResolver: artifactResolver,
+          shorebirdMetadataFetch: noNetwork,
+        );
+        await MaterialFonts(cache).updateInner(updater, fileSystem, os);
+        expect(updater.downloadedFiles.single.readAsStringSync(), 'material-fonts');
+
+        for (final route in <String>[
+          fontsRoute.replaceAll(fontsRevision, kFixtureUpstream),
+          '$fontsRoute?redirect=elsewhere',
+          fontsRoute.replaceFirst('/fonts.zip', '/%2e%2e%2f/fonts.zip'),
+          'flutter_infra_release/flutter/$kFixtureUpstream/darwin-arm64/artifacts.zip',
+          'flutter_infra_release/flutter/$fontsRevision/sky_engine.zip',
+        ]) {
+          await expectLater(
+            artifactResolver.resolve(Uri.parse('$kShorebirdOfficialStorageUrl/$route'), noNetwork),
+            refusal,
+          );
+        }
+        expect(fetched, isEmpty);
+      },
+    );
+
+    test('hardened Material Fonts reject malformed source version files', () {
+      installPins(v4Catalog());
+      final File version = fileSystem.file('$_flutterRoot/bin/internal/material_fonts.version');
+      final ShorebirdArtifactResolver artifactResolver = resolver(pinnedEnvironment);
+      expect(() => artifactResolver.materialFontsRoute, refusal);
+      for (final route in <String>[
+        '$kShorebirdOfficialStorageUrl/$fontsRoute',
+        fontsRoute.replaceFirst('/fonts.zip', '/other/../fonts.zip'),
+        'flutter_infra_release/flutter/$kFixtureEngine/darwin-arm64/artifacts.zip',
+      ]) {
+        version.writeAsStringSync('$route\n');
+        expect(() => artifactResolver.materialFontsRoute, refusal);
+      }
+    });
+
+    test('offline Material Fonts failure leaves the missing cache directory missing', () async {
+      installPins(v4Catalog());
+      fileSystem
+          .file('$_flutterRoot/bin/internal/material_fonts.version')
+          .writeAsStringSync('$fontsRoute\n');
+      final platform = FakePlatform(
+        environment: <String, String>{'SHOREBIRD_ARTIFACT_OFFLINE': '1'},
+      );
+      final cache = Cache.test(
+        rootOverride: fileSystem.directory(_flutterRoot),
+        platform: platform,
+        processManager: FakeProcessManager.any(),
+      );
+      final fonts = MaterialFonts(cache);
+      cache.getRoot().createSync(recursive: true);
+      cache.setStampFor(fonts.stampName, fontsRoute);
+      final logger = BufferLogger.test();
+      final os = FakeOperatingSystemUtils();
+
+      await expectLater(
+        fonts.update(
+          ArtifactUpdater(
+            operatingSystemUtils: os,
+            logger: logger,
+            fileSystem: fileSystem,
+            tempStorage: fileSystem.directory('/downloads'),
+            httpClient: FakeHttpClient.list(<FakeRequest>[]),
+            platform: platform,
+            allowedBaseUrls: <String>[],
+          ),
+          logger,
+          fileSystem,
+          os,
+          offline: true,
+        ),
+        throwsToolExit(message: 'Flutter Material Fonts are unavailable offline.'),
+      );
+      expect(fonts.location.existsSync(), isFalse);
+      expect(await fonts.isUpToDate(fileSystem), isFalse);
     });
 
     test(

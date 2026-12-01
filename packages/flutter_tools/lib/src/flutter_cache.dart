@@ -162,16 +162,25 @@ class MaterialFonts extends CachedArtifact {
   String get displayName => 'Material Fonts';
 
   @override
+  bool get shouldCreateLocation => !cache.shorebirdArtifactResolver.isHardened;
+
+  @override
   Future<void> updateInner(
     ArtifactUpdater artifactUpdater,
     FileSystem fileSystem,
     OperatingSystemUtils operatingSystemUtils,
   ) async {
-    final Uri archiveUri = _toStorageUri(version!);
-    return artifactUpdater.downloadZipArchive(displayName, archiveUri, location);
+    final ShorebirdArtifactResolver resolver = cache.shorebirdArtifactResolver;
+    final bool hardened = resolver.isHardened;
+    if (hardened && cache.shorebirdOffline) {
+      throwToolExit('Flutter Material Fonts are unavailable offline.');
+    }
+    final String route = hardened ? resolver.materialFontsRoute : version!;
+    // The resolver remaps the canonical URL to the validated official origin.
+    final String base = hardened ? kShorebirdOfficialStorageUrl : cache.storageBaseUrl;
+    final Uri archiveUri = Uri.parse('$base/$route');
+    await artifactUpdater.downloadZipArchive(displayName, archiveUri, location);
   }
-
-  Uri _toStorageUri(String path) => Uri.parse('${cache.storageBaseUrl}/$path');
 }
 
 /// A cached artifact containing the web dart:ui sources, platform dill files,
