@@ -41,11 +41,13 @@ class AndroidBundledSnapshot {
  public:
   explicit AndroidBundledSnapshot(std::string path) : path_(std::move(path)) {}
 
-  fml::RefPtr<fml::NativeLibrary> Library() {
-    std::call_once(loaded_, [this] {
+  fml::RefPtr<fml::NativeLibrary> Library(
+      const std::function<bool()>& allow_load = {}) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!library_ && (!allow_load || allow_load())) {
       auto loaded = fml::NativeLibrary::Create(path_.c_str());
       if (!loaded) {
-        return;
+        return nullptr;
       }
       const auto* data = loaded->ResolveSymbol(DartSnapshot::kVMDataSymbol);
       const auto* instr =
@@ -58,13 +60,13 @@ class AndroidBundledSnapshot {
           data_image.dli_fname && path_ == data_image.dli_fname) {
         library_ = std::move(loaded);
       }
-    });
+    }
     return library_;
   }
 
  private:
   std::string path_;
-  std::once_flag loaded_;
+  std::mutex mutex_;
   fml::RefPtr<fml::NativeLibrary> library_;
 };
 
@@ -174,19 +176,27 @@ bool ConfigureAndroidBundledSnapshot(Settings& settings,
                         std::to_string(info.st_ino) + ":" +
                         std::to_string(info.st_size) + ":" + installed_path;
   auto image = std::make_shared<AndroidBundledSnapshot>(installed_path);
-  settings.shorebird_commit_bundled_source = [identity] {
-    return Updater::Instance().CommitLoadSource(true, identity, true);
-  };
-  auto mapping = [image, recovery,
-                  commit = settings.shorebird_commit_bundled_source](
-                     const char* symbol) {
-    return [image, recovery, commit,
-            symbol]() -> std::unique_ptr<fml::Mapping> {
-      if (!(recovery ? commit()
-                     : Updater::Instance().DynamicOperationAllowed())) {
-        return nullptr;
+  const auto attempt = settings.shorebird_startup_attempt;
+  settings.shorebird_commit_bundled_source = [attempt, identity, image,
+                                              recovery] {
+    auto& updater = Updater::Instance();
+    if (!(recovery
+              ? updater.CommitBundledRecoverySource(identity)
+              : updater.CommitStartupSource(attempt, true, identity, true))) {
+      return false;
+    }
+    if (!image->Library()) {
+      if (!recovery) {
+        updater.ReportLaunchFailure(attempt);
       }
-      auto library = image->Library();
+      return false;
+    }
+    return true;
+  };
+  auto mapping = [image, attempt](const char* symbol) {
+    return [image, attempt, symbol]() -> std::unique_ptr<fml::Mapping> {
+      auto library = image->Library(
+          [attempt] { return Updater::Instance().AllowsStartupWork(attempt); });
       if (!library) {
         return nullptr;
       }
@@ -205,10 +215,11 @@ bool ConfigureAndroidBundledSnapshot(Settings& settings,
 bool ResolvePreparedAndroidSnapshot(
     std::shared_ptr<const fml::Mapping>& data,
     std::shared_ptr<const fml::Mapping>& instructions,
-    const std::function<bool()>& commit_base) {
+    const Settings& settings) {
+  const auto& commit_base = settings.shorebird_commit_bundled_source;
   bool base = false;
-  const bool loaded =
-      Updater::Instance().LoadPreparedBootSource(LoadSnapshot, [&]() {
+  const bool loaded = Updater::Instance().LoadPreparedBootSource(
+      settings.shorebird_startup_attempt, LoadSnapshot, [&]() {
         if (commit_base && !commit_base()) {
           return false;
         }

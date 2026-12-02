@@ -170,7 +170,8 @@ static std::shared_ptr<const fml::Mapping> ResolveIsolateData(
 #if SHOREBIRD_SECURITY_HARDENED
   if (settings.shorebird_updater_configured)
 #endif
-    shorebird::Updater::Instance().ReportLaunchStart();
+    shorebird::Updater::Instance().ReportLaunchStart(
+        settings.shorebird_startup_attempt);
 #if SHOREBIRD_USE_INTERPRETER && !FML_OS_IOS
   // Try loading from a Shorebird patch first.
   if (auto mapping = TryLoadFromPatch(settings.application_library_paths,
@@ -244,8 +245,8 @@ fml::RefPtr<const DartSnapshot> DartSnapshot::IsolateSnapshotFromSettings(
   if (settings.shorebird_use_prepared_native_source) {
     std::shared_ptr<const fml::Mapping> data;
     std::shared_ptr<const fml::Mapping> instructions;
-    if (!shorebird::ResolvePreparedAndroidSnapshot(
-            data, instructions, settings.shorebird_commit_bundled_source)) {
+    if (!shorebird::ResolvePreparedAndroidSnapshot(data, instructions,
+                                                   settings)) {
       return nullptr;
     }
     if (data && instructions) {

@@ -97,10 +97,12 @@ bool CommitInterpreterSourceForProcess(
 // synchronous callbacks run under the selection lock and must not re-enter
 // provider/selection APIs. Updater launch reports only take their own locks.
 bool RejectInterpreterPatchForProcess(
-    const std::function<void()>& report_outcome = {});
+    const std::function<void()>& report_outcome = {},
+    const std::function<bool()>& allow_rejection = {});
 void CompleteInterpreterMainForProcess(
     bool succeeded,
-    const std::function<void()>& report_outcome = {});
+    const std::function<void()>& report_outcome = {},
+    const std::function<bool(bool)>& report_checked_outcome = {});
 void ResetInterpreterKeyProviderForTesting();
 
 // Small seam for exercising the production install sequence without executing

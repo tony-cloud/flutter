@@ -205,7 +205,8 @@ class Shell final : public PlatformView::Delegate,
       RunConfiguration run_configuration,
       const std::string& initial_route,
       const CreateCallback<PlatformView>& on_create_platform_view,
-      const CreateCallback<Rasterizer>& on_create_rasterizer) const;
+      const CreateCallback<Rasterizer>& on_create_rasterizer,
+      const Settings* startup_settings = nullptr) const;
 
   //----------------------------------------------------------------------------
   /// @brief      Starts an isolate for the given RunConfiguration.
@@ -442,7 +443,7 @@ class Shell final : public PlatformView::Delegate,
   // TODO(dkwingsmt): Extracting this method is part of a bigger change. If the
   // entire change is not eventually landed, we should merge this method back
   // to Create. https://github.com/flutter/flutter/issues/136826
-  static std::pair<DartVMRef, fml::RefPtr<const DartSnapshot>>
+  static std::optional<std::pair<DartVMRef, fml::RefPtr<const DartSnapshot>>>
   InferVmInitDataFromSettings(Settings& settings);
 
  private:

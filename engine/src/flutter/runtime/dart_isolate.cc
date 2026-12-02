@@ -5,6 +5,7 @@
 #include "flutter/runtime/dart_isolate.h"
 
 #include <cstdlib>
+#include <optional>
 #include <utility>
 
 #include "flutter/fml/logging.h"
@@ -48,12 +49,14 @@ UIDartState::Context WithShorebirdMainResult(
   auto result = context;
   const auto success = settings.shorebird_launch_success_callback;
   const auto failure = settings.shorebird_launch_failure_callback;
+  const auto checked_report = settings.shorebird_checked_main_result_callback;
   if (!success && !failure) {
     return result;
   }
-  result.shorebird_main_result_callback = [success, failure](bool succeeded) {
-    shorebird::CompleteInterpreterMainForProcess(succeeded,
-                                                 succeeded ? success : failure);
+  result.shorebird_main_result_callback = [success, failure,
+                                           checked_report](bool succeeded) {
+    shorebird::CompleteInterpreterMainForProcess(
+        succeeded, succeeded ? success : failure, checked_report);
   };
   return result;
 }
@@ -120,8 +123,11 @@ std::weak_ptr<DartIsolate> DartIsolate::CreateRunningRootIsolate(
     FML_LOG(ERROR) << "Invalid isolate snapshot.";
     return {};
   }
+  const bool shared_shorebird_group =
+      spawning_isolate && settings.shorebird_reusing_committed_group;
   if (settings.shorebird_boot_refused ||
-      (settings.shorebird_allow_interpreter_operations &&
+      (!shared_shorebird_group &&
+       settings.shorebird_allow_interpreter_operations &&
        !settings.shorebird_allow_interpreter_operations())) {
     return {};
   }
@@ -195,6 +201,13 @@ std::weak_ptr<DartIsolate> DartIsolate::CreateRunningRootIsolate(
                                         settings.shorebird_interpreter_patch)
                                   : nullptr;
   const auto& bundled_base = settings.shorebird_interpreter_replacement_base;
+  std::optional<shorebird::InterpreterPatchConfig> bound_patch;
+  if (selected_patch) {
+    bound_patch = *selected_patch;
+    if (settings.shorebird_bind_interpreter_operations) {
+      settings.shorebird_bind_interpreter_operations(*bound_patch);
+    }
+  }
   if (!spawning_isolate && !selected_patch &&
       settings.shorebird_interpreter_begin_base &&
       !settings.shorebird_interpreter_begin_base()) {
@@ -212,7 +225,7 @@ std::weak_ptr<DartIsolate> DartIsolate::CreateRunningRootIsolate(
           selected_patch.get(), bundled_base.get(),
           [&] {
             return shorebird::ApplyInterpreterPatch(
-                *selected_patch, &error, &install_status,
+                *bound_patch, &error, &install_status,
                 &rejected_authenticated_image);
           },
           [&] {
@@ -228,23 +241,25 @@ std::weak_ptr<DartIsolate> DartIsolate::CreateRunningRootIsolate(
     if (!installed) {
       FML_LOG(ERROR) << "Shorebird interpreter installation rejected: "
                      << error;
-      if (selected_patch) {
-        shorebird::RejectInterpreterPatchForProcess([&] {
-          if (selected_patch->abort_boot_source) {
-            selected_patch->abort_boot_source(rejected_authenticated_image);
-          } else if (shorebird::IsInterpreterPatchRetryableFailure(
-                         *selected_patch, install_status) &&
-                     settings.shorebird_launch_deferred_callback) {
-            // Finalize the outcome before BASE becomes visible to any engine,
-            // including engines on independent UI task runners.
-            if (!settings.shorebird_launch_deferred_callback(
-                    selected_patch->path)) {
-              FML_LOG(ERROR) << "Could not defer interpreter patch boot";
-            }
-          } else if (settings.shorebird_launch_failure_callback) {
-            settings.shorebird_launch_failure_callback();
-          }
-        });
+      if (bound_patch) {
+        shorebird::RejectInterpreterPatchForProcess(
+            [&] {
+              if (bound_patch->abort_boot_source) {
+                bound_patch->abort_boot_source(rejected_authenticated_image);
+              } else if (shorebird::IsInterpreterPatchRetryableFailure(
+                             *bound_patch, install_status) &&
+                         settings.shorebird_launch_deferred_callback) {
+                // Finalize the outcome before BASE becomes visible to any
+                // engine, including engines on independent UI task runners.
+                if (!settings.shorebird_launch_deferred_callback(
+                        bound_patch->path)) {
+                  FML_LOG(ERROR) << "Could not defer interpreter patch boot";
+                }
+              } else if (settings.shorebird_launch_failure_callback) {
+                settings.shorebird_launch_failure_callback();
+              }
+            },
+            settings.shorebird_allow_interpreter_operations);
       }
       // shutdown_on_error destroys this entire transient isolate group. A
       // caller may install the retained bundled base in a fresh group, but
@@ -255,7 +270,7 @@ std::weak_ptr<DartIsolate> DartIsolate::CreateRunningRootIsolate(
   // Install and key callbacks intentionally run without a process lock. The
   // commitment arbitrates any concurrent refusal before making this group
   // runnable: a stale installed group is destroyed and can retry only BASE.
-  if (interpreter_source &&
+  if (interpreter_source && !shared_shorebird_group &&
       !shorebird::CommitInterpreterSourceForProcess(selected_patch.get(), [&] {
         return !settings.shorebird_commit_interpreter_source ||
                settings.shorebird_commit_interpreter_source(
@@ -271,7 +286,8 @@ std::weak_ptr<DartIsolate> DartIsolate::CreateRunningRootIsolate(
   fml::ScopedCleanupClosure report_committed_startup_failure([&] {
     if (interpreter_source) {
       shorebird::CompleteInterpreterMainForProcess(
-          false, settings.shorebird_launch_failure_callback);
+          false, settings.shorebird_launch_failure_callback,
+          settings.shorebird_checked_main_result_callback);
     }
   });
 #endif

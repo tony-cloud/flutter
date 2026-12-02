@@ -1,0 +1,22 @@
+// Copyright 2026 The Flutter Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+LANGUAGE 0x09, 0x01
+
+1 VERSIONINFO
+ FILEVERSION 1,2,3,4
+ PRODUCTVERSION 1,2,3,4
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904e4"
+        BEGIN
+            VALUE "ProductVersion", "1.2.3+4\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1252
+    END
+END

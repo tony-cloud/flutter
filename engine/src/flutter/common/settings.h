@@ -92,6 +92,7 @@ using FrameRasterizedCallback = std::function<void(const FrameTiming&)>;
 
 class DartIsolate;
 namespace shorebird {
+class CheckedStartupState;
 struct InterpreterPatchConfig;
 struct InterpreterReplacementBaseConfig;
 }  // namespace shorebird
@@ -138,6 +139,9 @@ struct Settings {
   std::vector<std::string> application_library_paths;
 
   bool shorebird_updater_configured = false;
+  // An engine's startup keeps its own admission and source receipt.
+  std::shared_ptr<shorebird::CheckedStartupState> shorebird_startup_attempt;
+  bool shorebird_reusing_committed_group = false;
   bool shorebird_boot_refused = false;
   bool shorebird_use_prepared_native_source = false;
   bool shorebird_strict_snapshot_callbacks = false;
@@ -145,6 +149,8 @@ struct Settings {
   std::function<bool()> shorebird_commit_bundled_source;
   std::string shorebird_interpreter_base_identity;
   std::function<bool()> shorebird_allow_interpreter_operations;
+  std::function<void(shorebird::InterpreterPatchConfig&)>
+      shorebird_bind_interpreter_operations;
   std::function<bool(const shorebird::InterpreterPatchConfig*,
                      const std::string&)>
       shorebird_commit_interpreter_source;
@@ -168,6 +174,7 @@ struct Settings {
   // Supplied by the shell; runtime startup stays independent of updater APIs.
   fml::closure shorebird_launch_success_callback;
   fml::closure shorebird_launch_failure_callback;
+  std::function<bool(bool)> shorebird_checked_main_result_callback;
   std::function<bool(const std::string&)> shorebird_launch_deferred_callback;
 
   // Path to a library containing compiled Dart code usable for launching

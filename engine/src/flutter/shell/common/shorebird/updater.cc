@@ -4,6 +4,8 @@
 
 #include "flutter/shell/common/shorebird/updater.h"
 
+#include "flutter/common/settings.h"
+
 #include <sstream>
 #include <utility>
 
@@ -171,17 +173,34 @@ int PreparedBootSource::TakeFD() {
 }
 
 // Static member definitions
+class CheckedStartupState {
+  friend class Updater;
+
+  enum class Admission { kUnarmed, kPending, kAdmitted, kRefused };
+  struct Source {
+    bool bundled_base;
+    std::string identity;
+
+    bool operator==(const Source&) const = default;
+  };
+
+  Admission admission_ = Admission::kUnarmed;
+  bool consuming_ = false;
+  std::optional<Source> confirmed_source_;
+};
+
 std::unique_ptr<Updater> Updater::instance_;
 std::mutex Updater::instance_mutex_;
 std::mutex Updater::prepared_load_mutex_;
 std::atomic<uint64_t> Updater::loaded_selection_id_{0};
+std::mutex Updater::startup_mutex_;
+CheckedStartupAttempt Updater::current_startup_;
 std::atomic<bool> Updater::prepared_sources_{false};
 std::atomic<bool> Updater::selection_v2_required_{false};
-std::atomic<bool> Updater::prepared_configuration_failed_{false};
-std::atomic<bool> Updater::prepared_initialized_{false};
 std::atomic<bool> Updater::prepared_recovery_failed_{false};
 std::atomic<bool> Updater::launch_started_{false};
 std::atomic<bool> Updater::launch_completed_{false};
+std::atomic<bool> Updater::launch_report_finished_{false};
 std::atomic<bool> Updater::initialized_{false};
 std::atomic<bool> Updater::update_thread_started_{false};
 
@@ -211,11 +230,14 @@ void Updater::ResetLaunchStateForTesting() {
   loaded_selection_id_.store(0);
   prepared_sources_.store(false);
   selection_v2_required_.store(false);
-  prepared_configuration_failed_.store(false);
-  prepared_initialized_.store(false);
+  {
+    std::lock_guard<std::mutex> lock(startup_mutex_);
+    current_startup_.reset();
+  }
   prepared_recovery_failed_.store(false);
   launch_started_.store(false);
   launch_completed_.store(false);
+  launch_report_finished_.store(false);
   initialized_.store(false);
   update_thread_started_.store(false);
 }
@@ -266,8 +288,15 @@ StartupResult Updater::InitForStartup(
       config.macos_resource
           ? AdmitInstalledMacOSYaml(config.yaml_config, *config.macos_resource)
           : AdmitInstalledYaml(config.yaml_config);
+  const auto attempt =
+      config.startup_attempt ? config.startup_attempt : NewStartupAttempt();
+  TrackRawAdmission(attempt, admission);
   if (admission != StartupResult::kAdmitted) {
     return admission;
+  }
+  if (RequiresSelectionV2() || config.max_native_image_bytes != 0 ||
+      config.selection_protocol_v2) {
+    RequireCheckedStartup(attempt);
   }
   // A compiled protocol marker cannot be ignored by an older initializer or
   // by a later independently created engine after failed v2 configuration.
@@ -283,46 +312,254 @@ StartupResult Updater::InitForStartup(
     const auto value =
         begin == std::string::npos ? "" : line.substr(begin, end - begin + 1);
     if (value != "1" && value != "\"1\"" && value != "'1'")
-      RequireSelectionV2();
+      RequireSelectionV2(attempt);
   }
   if (protocol_keys > 1)
-    RequireSelectionV2();
+    RequireSelectionV2(attempt);
   if (config.selection_protocol_v2)
-    RequireSelectionV2();
+    RequireSelectionV2(attempt);
+  if (config.max_native_image_bytes != 0 || config.selection_protocol_v2) {
+    RequirePreparedBootSource(attempt);
+  }
   if (selection_v2_required_.load() && !config.selection_protocol_v2) {
     RecordConfigurationRefusal();
-    return StartupResult::kConfigurationRefused;
+    return FinishCheckedStartup(attempt, StartupResult::kConfigurationRefused);
   }
-  if (config.max_native_image_bytes != 0 || config.selection_protocol_v2) {
-    RequirePreparedBootSource();
+  {
+    std::lock_guard<std::mutex> lock(startup_mutex_);
+    if (current_startup_ &&
+        (attempt != current_startup_ ||
+         attempt->admission_ == CheckedStartupState::Admission::kRefused)) {
+      return StartupResult::kIncompatible;
+    }
   }
   if (!DoInitWithHost(config, establish_host)) {
-    return InitFailureResult();
+    return FinishCheckedStartup(attempt, InitFailureResult());
   }
-  // Latch rather than assign: add-to-app calls Init once per engine, and a
-  // later failure must not forget that the process already configured.
-  initialized_.store(true);
-  if (config.max_native_image_bytes != 0 || config.selection_protocol_v2) {
-    prepared_initialized_.store(true);
-    prepared_configuration_failed_.store(false);
-  }
-  return StartupResult::kAdmitted;
+  return FinishCheckedStartup(attempt, StartupResult::kAdmitted);
 }
 
 bool Updater::RequiresSelectionV2() const {
   return selection_v2_required_.load();
 }
 
-void Updater::RequireSelectionV2() {
-  selection_v2_required_.store(true);
-  RequirePreparedBootSource();
+CheckedStartupAttempt Updater::NewStartupAttempt() {
+  return std::make_shared<CheckedStartupState>();
 }
 
-void Updater::RequirePreparedBootSource() {
-  prepared_sources_.store(true);
-  if (!prepared_initialized_.load()) {
-    prepared_configuration_failed_.store(true);
+bool Updater::IsCheckedStartup(const CheckedStartupAttempt& attempt) {
+  std::lock_guard<std::mutex> lock(startup_mutex_);
+  return attempt &&
+         attempt->admission_ != CheckedStartupState::Admission::kUnarmed;
+}
+
+void Updater::RequireCheckedStartup(const CheckedStartupAttempt& attempt) {
+  ArmCheckedStartup(attempt, false);
+}
+
+void Updater::TrackRawAdmission(const CheckedStartupAttempt& attempt,
+                                StartupResult result) {
+  if (!EnforcesInstalledPolicy()) {
+    return;
   }
+  switch (result) {
+    case StartupResult::kAdmitted:
+      ArmCheckedStartup(attempt, false);
+      break;
+    case StartupResult::kConfigurationRefused:
+    case StartupResult::kIncompatible:
+      ArmCheckedStartup(attempt, true);
+      break;
+    case StartupResult::kIntegrityRefused:
+    case StartupResult::kUnconfigured:
+      break;
+  }
+}
+
+void Updater::ArmCheckedStartup(const CheckedStartupAttempt& attempt,
+                                bool refused) {
+  FML_DCHECK(attempt);
+  std::lock_guard<std::mutex> lock(startup_mutex_);
+  using Admission = CheckedStartupState::Admission;
+  if (attempt->admission_ == Admission::kUnarmed) {
+    attempt->admission_ = refused ? Admission::kRefused : Admission::kPending;
+    current_startup_ = attempt;
+  } else if (refused && attempt == current_startup_) {
+    attempt->admission_ = Admission::kRefused;
+  }
+}
+
+StartupResult Updater::FinishCheckedStartup(
+    const CheckedStartupAttempt& attempt,
+    StartupResult result) {
+  std::lock_guard<std::mutex> lock(startup_mutex_);
+  using Admission = CheckedStartupState::Admission;
+  if (attempt->admission_ == Admission::kUnarmed && !current_startup_) {
+    if (result == StartupResult::kAdmitted) {
+      initialized_.store(true);
+    }
+    return result;
+  }
+  if (attempt != current_startup_ ||
+      attempt->admission_ == Admission::kRefused) {
+    return result == StartupResult::kAdmitted ? StartupResult::kIncompatible
+                                              : result;
+  }
+  attempt->admission_ = result == StartupResult::kAdmitted
+                            ? Admission::kAdmitted
+                            : Admission::kRefused;
+  if (result == StartupResult::kAdmitted) {
+    initialized_.store(true);
+  }
+  return result;
+}
+
+void Updater::RefuseStartup(const CheckedStartupAttempt& attempt) {
+  if (attempt) {
+    FinishCheckedStartup(attempt, StartupResult::kConfigurationRefused);
+  }
+}
+
+bool Updater::IsCurrentAdmitted(const CheckedStartupAttempt& attempt) const {
+  std::lock_guard<std::mutex> lock(startup_mutex_);
+  using Admission = CheckedStartupState::Admission;
+  return !current_startup_
+             ? !attempt || attempt->admission_ == Admission::kUnarmed
+             : attempt == current_startup_ &&
+                   attempt->admission_ == Admission::kAdmitted;
+}
+
+bool Updater::AllowsStartupWork(const CheckedStartupAttempt& attempt) const {
+  if (!attempt && EnforcesInstalledPolicy()) {
+    return false;
+  }
+  return IsCurrentAdmitted(attempt) && DynamicOperationAllowed() &&
+         IsCurrentAdmitted(attempt);
+}
+
+bool Updater::AllowsStartupHost(const CheckedStartupAttempt& attempt) const {
+  const auto pending = [&] {
+    std::lock_guard<std::mutex> lock(startup_mutex_);
+    using Admission = CheckedStartupState::Admission;
+    if (!current_startup_) {
+      return !attempt || attempt->admission_ == Admission::kUnarmed;
+    }
+    return attempt == current_startup_ &&
+           attempt->admission_ == Admission::kPending;
+  };
+  return pending() && StartupIntegrityOpen() && pending();
+}
+
+bool Updater::CanReportStartup(const CheckedStartupAttempt& attempt) const {
+  const bool hardened = EnforcesInstalledPolicy();
+  {
+    std::lock_guard<std::mutex> lock(startup_mutex_);
+    if ((hardened || current_startup_) &&
+        (!attempt || !attempt->confirmed_source_)) {
+      return false;
+    }
+    if (attempt && attempt->confirmed_source_ &&
+        attempt->confirmed_source_->bundled_base &&
+        prepared_recovery_failed_.load()) {
+      return false;
+    }
+  }
+  return DynamicOperationAllowed();
+}
+
+bool Updater::CommitStartupSource(const CheckedStartupAttempt& attempt,
+                                  bool bundled_base,
+                                  const std::string& identity,
+                                  bool independently_proven_base) {
+  if (identity.empty() || !AllowsStartupWork(attempt)) {
+    return false;
+  }
+  const CheckedStartupState::Source source{bundled_base, identity};
+  bool checked = false;
+  {
+    std::lock_guard<std::mutex> lock(startup_mutex_);
+    checked = static_cast<bool>(current_startup_);
+    if (checked) {
+      if (attempt != current_startup_ ||
+          attempt->admission_ != CheckedStartupState::Admission::kAdmitted ||
+          attempt->consuming_ ||
+          (attempt->confirmed_source_ &&
+           *attempt->confirmed_source_ != source)) {
+        return false;
+      }
+      attempt->consuming_ = true;
+    }
+  }
+  // The current attempt reserves just this consumption. Rust commits outside
+  // the attempt lock, and a later ordinary refusal cannot cancel its receipt.
+  const bool committed =
+      CommitLoadSource(bundled_base, identity, independently_proven_base);
+  if (checked) {
+    std::lock_guard<std::mutex> lock(startup_mutex_);
+    attempt->consuming_ = false;
+    if (committed) {
+      attempt->confirmed_source_ = source;
+    }
+  }
+  return committed;
+}
+
+bool Updater::CommitBundledRecoverySource(const std::string& identity) {
+  return CommitLoadSource(true, identity, true);
+}
+
+bool Updater::ReuseStartupSource(const CheckedStartupAttempt& previous,
+                                 const CheckedStartupAttempt& attempt) {
+  std::optional<CheckedStartupState::Source> source;
+  {
+    std::lock_guard<std::mutex> lock(startup_mutex_);
+    if (!current_startup_) {
+      return true;
+    }
+    if (!previous || previous == attempt) {
+      return false;
+    }
+    source = previous->confirmed_source_;
+  }
+  return source &&
+         CommitStartupSource(attempt, source->bundled_base, source->identity);
+}
+
+void Updater::BindLaunchCallbacks(Settings& settings) {
+  const auto attempt = settings.shorebird_startup_attempt;
+#if SHOREBIRD_SECURITY_HARDENED
+  if (!settings.shorebird_updater_configured) {
+    return;
+  }
+#endif
+  settings.shorebird_launch_success_callback = [attempt] {
+    Instance().ReportLaunchSuccess(attempt);
+  };
+  settings.shorebird_launch_failure_callback = [attempt] {
+    Instance().ReportLaunchFailure(attempt);
+  };
+  settings.shorebird_launch_deferred_callback =
+      [attempt](const std::string& path) {
+        return Instance().ReportLaunchDeferred(path, attempt);
+      };
+  if (attempt) {
+    settings.shorebird_checked_main_result_callback =
+        [attempt](bool succeeded) {
+          auto& updater = Instance();
+          return succeeded ? updater.ReportLaunchSuccess(attempt)
+                           : updater.ReportLaunchFailure(attempt);
+        };
+  }
+}
+
+void Updater::RequireSelectionV2(const CheckedStartupAttempt& attempt) {
+  selection_v2_required_.store(true);
+  RequirePreparedBootSource(attempt);
+}
+
+void Updater::RequirePreparedBootSource(const CheckedStartupAttempt& attempt) {
+  RequireCheckedStartup(attempt);
+  prepared_sources_.store(true);
 }
 
 bool Updater::UsesPreparedBootSource() const {
@@ -333,8 +570,18 @@ std::unique_ptr<PreparedBootSource> Updater::PrepareBootSource() {
   return nullptr;
 }
 
-bool Updater::BeginBootSource(uint64_t selection_id) {
-  if (!DynamicOperationAllowed() || !DoBeginBootSource(selection_id)) {
+std::unique_ptr<PreparedBootSource> Updater::PrepareStartupSource(
+    const CheckedStartupAttempt& attempt) {
+  if (!AllowsStartupWork(attempt)) {
+    return nullptr;
+  }
+  auto source = PrepareBootSource();
+  return AllowsStartupWork(attempt) ? std::move(source) : nullptr;
+}
+
+bool Updater::BeginBootSource(uint64_t selection_id,
+                              const CheckedStartupAttempt& attempt) {
+  if (!AllowsStartupWork(attempt) || !DoBeginBootSource(selection_id)) {
     return false;
   }
   launch_started_.store(true);
@@ -350,7 +597,6 @@ bool Updater::AbortBootSource(uint64_t selection_id) {
   }
   // Failed bookkeeping must not turn the subsequent base boot into a success
   // report for a candidate whose breadcrumb could not be cleared.
-  launch_completed_.store(true);
   prepared_recovery_failed_.store(true);
   return false;
 }
@@ -360,22 +606,24 @@ bool Updater::AbortInvalidBootSource(uint64_t selection_id) {
 }
 
 bool Updater::LoadPreparedBootSource(
+    const CheckedStartupAttempt& attempt,
     const std::function<bool(PreparedBootSource&)>& load_patch,
     const std::function<bool()>& load_base) {
-  if (prepared_configuration_failed_.load() || !DynamicOperationAllowed()) {
+  if (!AllowsStartupWork(attempt)) {
     return false;
   }
   if (prepared_recovery_failed_.load()) {
     // Retain the unresolved breadcrumb for crash recovery. A later engine
     // must not try the candidate again in this process.
-    return loaded_selection_id_.load() == 0 && load_base();
+    return loaded_selection_id_.load() == 0 && AllowsStartupWork(attempt) &&
+           load_base();
   }
-  auto source = PrepareBootSource();
+  auto source = PrepareStartupSource(attempt);
   if (!source) {
     return false;
   }
   std::unique_lock<std::mutex> lock(prepared_load_mutex_);
-  if (prepared_configuration_failed_.load() || !DynamicOperationAllowed()) {
+  if (!AllowsStartupWork(attempt)) {
     return false;
   }
   const auto loaded_id = loaded_selection_id_.load();
@@ -383,26 +631,45 @@ bool Updater::LoadPreparedBootSource(
     if (EnforcesInstalledPolicy() &&
         source->kind() == PreparedBootSource::Kind::kPath) {
       // The PATH consumer commits the digest of its owned bytes.
-      return DynamicOperationAllowed() && load_patch(*source);
+      return AllowsStartupWork(attempt) && load_patch(*source);
     }
-    return CommitLoadSource(false,
-                            PreparedSourceIdentity(source->selection_id())) &&
-           load_patch(*source);
+    const auto identity = PreparedSourceIdentity(source->selection_id());
+    if (EnforcesInstalledPolicy()) {
+      if (!CommitStartupSource(attempt, false, identity)) {
+        return false;
+      }
+      if (!load_patch(*source)) {
+        if (loaded_selection_id_.load() == 0) {
+          ReportLaunchFailure(attempt);
+        }
+        return false;
+      }
+      return true;
+    }
+    return AllowsStartupWork(attempt) && load_patch(*source) &&
+           CommitStartupSource(attempt, false, identity);
+  };
+  const auto run_base = [&] {
+    if (EnforcesInstalledPolicy()) {
+      return AllowsStartupWork(attempt) && load_base();
+    }
+    return AllowsStartupWork(attempt) && load_base() &&
+           CommitStartupSource(attempt, true, "B");
   };
   if (loaded_id != 0) {
     // A running process cannot switch images when a later engine fails to
     // consume its frozen PATH/FD. Refuse that engine without aborting the
     // selection or executing bundled instructions alongside the loaded patch.
     return source->kind() != PreparedBootSource::Kind::kBase &&
-           source->selection_id() == loaded_id && BeginBootSource(loaded_id) &&
-           run_patch();
+           source->selection_id() == loaded_id &&
+           BeginBootSource(loaded_id, attempt) && run_patch();
   }
   if (prepared_recovery_failed_.load()) {
-    return load_base();
+    return AllowsStartupWork(attempt) && load_base();
   }
-  if (BeginBootSource(source->selection_id())) {
+  if (BeginBootSource(source->selection_id(), attempt)) {
     if (source->kind() == PreparedBootSource::Kind::kBase) {
-      return load_base();
+      return run_base();
     }
     if (run_patch()) {
       loaded_selection_id_.store(source->selection_id());
@@ -416,24 +683,21 @@ bool Updater::LoadPreparedBootSource(
     }
 #endif
     if (!AbortBootSource(source->selection_id())) {
-      return load_base();
+      return AllowsStartupWork(attempt) && load_base();
     }
   }
   // A stale token or returned loader failure invalidates the old selection.
   // Never retry it, ask for a different patch, or fall through to legacy APIs.
   lock.unlock();
-  if (!DynamicOperationAllowed()) {
-    return false;
-  }
-  source = PrepareBootSource();
+  source = PrepareStartupSource(attempt);
   lock.lock();
-  return !prepared_configuration_failed_.load() && source &&
-         source->kind() == PreparedBootSource::Kind::kBase &&
-         BeginBootSource(source->selection_id()) && load_base();
+  return source && source->kind() == PreparedBootSource::Kind::kBase &&
+         BeginBootSource(source->selection_id(), attempt) && run_base();
 }
 
-void Updater::ReportLaunchStart() {
-  if (UsesPreparedBootSource() || !DynamicOperationAllowed()) {
+void Updater::ReportLaunchStart(const CheckedStartupAttempt& attempt) {
+  if (UsesPreparedBootSource() || EnforcesInstalledPolicy() ||
+      !AllowsStartupWork(attempt)) {
     // Only the checked loader-bound begin may start this selection.
     return;
   }
@@ -446,9 +710,9 @@ void Updater::ReportLaunchStart() {
   DoReportLaunchStart();
 }
 
-void Updater::ReportLaunchSuccess() {
-  if (!DynamicOperationAllowed()) {
-    return;
+bool Updater::ReportLaunchSuccess(const CheckedStartupAttempt& attempt) {
+  if (!CanReportStartup(attempt)) {
+    return false;
   }
   // Guard: only report success once per process. Subsequent engines reuse
   // the same patch and don't need to re-confirm the boot. A boot already
@@ -456,15 +720,19 @@ void Updater::ReportLaunchSuccess() {
   bool expected = false;
   if (launch_completed_.compare_exchange_strong(expected, true)) {
     DoReportLaunchSuccess();
+    launch_report_finished_.store(true);
   }
 
   // Outside the guard above: a patch that failed to load already claimed it
   // from TryLoadFromPatch, and the base-code boot reaching here is the launch
   // that most needs a replacement patch. See the class comment.
-  MaybeStartUpdateThread();
+  if (launch_report_finished_.load()) {
+    MaybeStartUpdateThread(attempt);
+  }
+  return true;
 }
 
-void Updater::MaybeStartUpdateThread() {
+void Updater::MaybeStartUpdateThread(const CheckedStartupAttempt& attempt) {
   // Two paths reach here and they do not share an invariant. After a
   // successful boot the success report has gone to the updater, so an
   // install can no longer retire the patch we booted and the patch check
@@ -481,63 +749,65 @@ void Updater::MaybeStartUpdateThread() {
   // Checked before the guard below so an engine that never configured cannot
   // claim it on behalf of one that did.
   if (prepared_recovery_failed_.load() || !initialized_.load() ||
-      !DynamicOperationAllowed()) {
+      !AllowsStartupWork(attempt)) {
     FML_LOG(INFO) << "Shorebird updater not configured, not checking for "
                      "updates.";
     return;
   }
-  // Guard: one update thread per process, not one per engine.
-  bool expected = false;
-  if (!update_thread_started_.compare_exchange_strong(expected, true)) {
+  if (update_thread_started_.load() || !ShouldAutoUpdate()) {
     return;
   }
-  if (ShouldAutoUpdate()) {
+  // Claim the worker only after the provider query and the independent grant.
+  bool expected = false;
+  if (AllowsStartupWork(attempt) &&
+      update_thread_started_.compare_exchange_strong(expected, true)) {
     FML_LOG(INFO) << "Starting Shorebird update";
-    if (DynamicOperationAllowed()) {
-      StartUpdateThread();
-    }
-  } else {
-    FML_LOG(INFO)
-        << "Shorebird auto_update disabled, not checking for updates.";
+    StartUpdateThread();
   }
 }
 
-void Updater::ReportLaunchFailure() {
-  if (!DynamicOperationAllowed()) {
-    return;
+bool Updater::ReportLaunchFailure(const CheckedStartupAttempt& attempt) {
+  if (!CanReportStartup(attempt)) {
+    return false;
   }
   // Guard: only report failure once per process.
   bool expected = false;
   if (!launch_completed_.compare_exchange_strong(expected, true)) {
-    return;
+    return true;
   }
   DoReportLaunchFailure();
+  launch_report_finished_.store(true);
+  return true;
 }
 
-bool Updater::ReportLaunchDeferred(const std::string& expected_patch_path) {
+bool Updater::ReportLaunchDeferred(const std::string& expected_patch_path,
+                                   const CheckedStartupAttempt& attempt) {
   if (!DynamicOperationAllowed()) {
     return false;
   }
-  bool expected = false;
-  if (!launch_completed_.compare_exchange_strong(expected, true)) {
-    return !prepared_recovery_failed_.load();
-  }
-  // A later generic failure or BASE success must not consume this candidate's
-  // breadcrumb, including when the persistent abort itself fails.
   bool deferred;
   if (UsesPreparedBootSource()) {
     // Legacy deferral forbids every later preparation. Prepared interpreters
     // instead abort this exact token retryably, retaining encrypted content
     // and authorization while allowing a begun BASE in a fresh group.
-    auto source = PrepareBootSource();
+    auto source = PrepareStartupSource(attempt);
     deferred = source && source->kind() == PreparedBootSource::Kind::kPath &&
                source->path() == expected_patch_path &&
                AbortBootSource(source->selection_id());
   } else {
+    if (!EnforcesInstalledPolicy()) {
+      bool expected = false;
+      if (!launch_completed_.compare_exchange_strong(expected, true)) {
+        return !prepared_recovery_failed_.load();
+      }
+    }
     deferred = DoReportLaunchDeferred(expected_patch_path);
   }
   if (!deferred) {
     prepared_recovery_failed_.store(true);
+  }
+  if (deferred && !EnforcesInstalledPolicy() && !UsesPreparedBootSource()) {
+    launch_report_finished_.store(true);
   }
   return deferred;
 }
@@ -596,6 +866,10 @@ StartupResult RealUpdater::InitFailureResult() const {
 
 bool RealUpdater::DynamicOperationAllowed() const {
   return shorebird_dynamic_operation_allowed();
+}
+
+bool RealUpdater::StartupIntegrityOpen() const {
+  return shorebird_admission_open();
 }
 
 bool RealUpdater::ValidatePatchSource(const std::string& identity) const {

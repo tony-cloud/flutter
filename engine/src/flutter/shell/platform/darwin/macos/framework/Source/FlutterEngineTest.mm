@@ -5,6 +5,7 @@
 #import "flutter/shell/platform/darwin/macos/framework/Headers/FlutterEngine.h"
 #import "flutter/shell/platform/darwin/macos/framework/Source/FlutterEngine_Internal.h"
 
+#include <dlfcn.h>
 #include <objc/objc.h>
 
 #include <algorithm>
@@ -42,6 +43,7 @@
 #include "flutter/testing/stream_capture.h"
 #include "flutter/testing/test_dart_native_resolver.h"
 #include "gtest/gtest.h"
+#include "third_party/dart/runtime/include/dart_native_api.h"
 
 // CREATE_NATIVE_ENTRY and MOCK_ENGINE_PROC are leaky by design
 // NOLINTBEGIN(clang-analyzer-core.StackAddressEscape)
@@ -51,7 +53,8 @@
 - (flutter::shorebird::StartupResult)
     configureShorebird:(std::string*)patchPath
                 policy:(const flutter::InstalledShorebirdPolicy&)policy
-                 paths:(const FlutterShorebirdPackagedPaths&)paths;
+                 paths:(const FlutterShorebirdPackagedPaths&)paths
+    signedHostIdentity:(std::string*)signedHostIdentity;
 - (void)loadAOTData:(NSString*)elfPath;
 - (FlutterEngineResult)initializeShorebirdInterpreter:(const flutter::ShorebirdConfigArgs*)args
                                        rendererConfig:(const FlutterRendererConfig*)rendererConfig
@@ -99,10 +102,14 @@
 - (flutter::shorebird::StartupResult)
     configureShorebird:(std::string*)patchPath
                 policy:(const flutter::InstalledShorebirdPolicy&)policy
-                 paths:(const FlutterShorebirdPackagedPaths&)paths {
+                 paths:(const FlutterShorebirdPackagedPaths&)paths
+    signedHostIdentity:(std::string*)signedHostIdentity {
   self.usedNativeConfiguration = YES;
   if (self.usesRealNativeConfiguration) {
-    return [super configureShorebird:patchPath policy:policy paths:paths];
+    return [super configureShorebird:patchPath
+                              policy:policy
+                               paths:paths
+                  signedHostIdentity:signedHostIdentity];
   }
   return flutter::shorebird::StartupResult::kUnconfigured;
 }
@@ -296,10 +303,18 @@ class RecordingNativeHostUpdater : public flutter::shorebird::MockUpdater {
   bool SupportsPreparedBootSources() const override { return true; }
   bool EnforcesInstalledPolicy() const override { return true; }
   flutter::shorebird::StartupResult AdmitInstalledYaml(const std::string& yaml) override {
+    if (yaml == admitted_yaml && refuse_configuration) {
+      return flutter::shorebird::StartupResult::kConfigurationRefused;
+    }
     return yaml == admitted_yaml && !refused ? flutter::shorebird::StartupResult::kAdmitted
                                              : flutter::shorebird::StartupResult::kIntegrityRefused;
   }
-  bool DynamicOperationAllowed() const override { return !refused; }
+  bool DynamicOperationAllowed() const override {
+    if (observe_work_grant) {
+      observe_work_grant();
+    }
+    return !refused;
+  }
   std::unique_ptr<flutter::shorebird::PreparedBootSource> PrepareBootSource() override {
     ++preparations;
     using Kind = flutter::shorebird::PreparedBootSource::Kind;
@@ -323,6 +338,8 @@ class RecordingNativeHostUpdater : public flutter::shorebird::MockUpdater {
   int preparations = 0;
   int commitments = 0;
   bool refused = false;
+  bool refuse_configuration = false;
+  std::function<void()> observe_work_grant;
   std::string admitted_yaml = kAcceptedMacTestPolicy;
   std::string source;
   std::string patch;
@@ -419,13 +436,15 @@ TEST_F(FlutterEngineTest, HardenedNativeRepeatRetainsActualLoadedSnapshot) {
   ScopedMacOSShorebirdBundle bundle(directory.path());
   const auto alternate = fml::paths::JoinPaths({directory.path(), "Alternate"});
   std::error_code error;
-  ASSERT_TRUE(std::filesystem::copy_file(fixture, bundle.executable_path, error))
-      << error.message();
   ASSERT_TRUE(std::filesystem::copy_file(fixture, alternate, error)) << error.message();
 
   ShorebirdCustomProject* project = bundle.Project(GetFlutterEngine().project.ICUDataPath);
   int initializers = 0;
   const uint8_t* selected_address = nullptr;
+  std::string mapped_identity;
+  std::string changed_data_identity;
+  std::string changed_instr_identity;
+  flutter::shorebird::CheckedStartupAttempt selected_attempt;
   auto run = [&]() {
     ShorebirdRoutingEngine* engine = [[ShorebirdRoutingEngine alloc] initWithName:@"hardened-native"
                                                                           project:project
@@ -436,13 +455,33 @@ TEST_F(FlutterEngineTest, HardenedNativeRepeatRetainsActualLoadedSnapshot) {
                            ++initializers;
                            flutter::Settings settings;
                            flutter::ScopedShorebirdLaunch::Apply(settings);
-                           if (settings.vm_snapshot_data) {
+                           if (settings.vm_snapshot_data && settings.vm_snapshot_instr) {
                              auto mapping = settings.vm_snapshot_data();
+                             auto instructions = settings.vm_snapshot_instr();
                              const auto* address = mapping->GetMapping();
                              if (selected_address) {
                                EXPECT_EQ(address, selected_address);
                              }
                              selected_address = address;
+                             selected_attempt = settings.shorebird_startup_attempt;
+                             const auto* text = instructions->GetMapping();
+                             const auto data_size = Dart_SnapshotDataSize(address);
+                             const auto instr_size = Dart_SnapshotInstrSize(text);
+                             if (data_size > 1 && instr_size > 1) {
+                               const auto data_identity = flutter::shorebird::ImageSourceIdentity(
+                                   'B', fml::NonOwnedMapping(address, data_size));
+                               const auto instr_identity = flutter::shorebird::ImageSourceIdentity(
+                                   'I', fml::NonOwnedMapping(text, instr_size));
+                               mapped_identity = data_identity + instr_identity;
+                               changed_data_identity =
+                                   flutter::shorebird::ImageSourceIdentity(
+                                       'B', fml::NonOwnedMapping(address, data_size - 1)) +
+                                   instr_identity;
+                               changed_instr_identity =
+                                   data_identity +
+                                   flutter::shorebird::ImageSourceIdentity(
+                                       'I', fml::NonOwnedMapping(text, instr_size - 1));
+                             }
                            }
                            // Inspect the loaded source without launching Dart.
                            return kInvalidArguments;
@@ -451,23 +490,67 @@ TEST_F(FlutterEngineTest, HardenedNativeRepeatRetainsActualLoadedSnapshot) {
     EXPECT_FALSE(engine.usedElfLoader);
     EXPECT_FALSE(engine.usedPrivateInitializer);
   };
+  std::ofstream(bundle.executable_path) << "invalid native snapshot fixture";
+  run();
+  EXPECT_EQ(initializers, 0);
+  EXPECT_EQ(scope.updater->commitments, 0);
+  EXPECT_EQ(scope.updater->launch_failure_count(), 0);
+
+  ASSERT_TRUE(std::filesystem::copy_file(fixture, bundle.executable_path,
+                                         std::filesystem::copy_options::overwrite_existing, error))
+      << error.message();
+  bool refused_after_staging = false;
+  scope.updater->observe_work_grant = [&] {
+    if (refused_after_staging) {
+      return;
+    }
+    void* staged = dlopen(bundle.executable_path.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+    if (!staged) {
+      return;
+    }
+    dlclose(staged);
+    refused_after_staging = true;
+    scope.updater->refuse_configuration = true;
+    const flutter::InstalledShorebirdPolicy refused(kAcceptedMacTestPolicy);
+    EXPECT_EQ(refused.result(), flutter::shorebird::StartupResult::kConfigurationRefused);
+    scope.updater->refuse_configuration = false;
+  };
+  run();
+  scope.updater->observe_work_grant = {};
+  EXPECT_TRUE(refused_after_staging);
+  EXPECT_EQ(initializers, 0);
+  EXPECT_EQ(scope.updater->commitments, 0);
+  EXPECT_EQ(scope.updater->launch_failure_count(), 0);
+
   run();
   ASSERT_NE(selected_address, nullptr);
   ASSERT_EQ(initializers, 1);
-  ASSERT_EQ(scope.updater->preparations, 1);
+  ASSERT_EQ(scope.updater->preparations, 3);
+  const auto image = fml::FileMapping::CreateReadOnly(bundle.executable_path);
+  ASSERT_TRUE(image);
+  const auto signed_identity = flutter::shorebird::ImageSourceIdentity('M', *image);
+  ASSERT_EQ(mapped_identity.size(), 66u);
+  EXPECT_EQ(scope.updater->source, mapped_identity + signed_identity);
+  EXPECT_NE(scope.updater->source, changed_data_identity + signed_identity);
+  EXPECT_NE(scope.updater->source, changed_instr_identity + signed_identity);
   scope.updater->set_next_boot_patch_path(alternate);
 
   run();
   EXPECT_EQ(initializers, 2);
-  EXPECT_EQ(scope.updater->preparations, 2);
+  EXPECT_EQ(scope.updater->preparations, 4);
   EXPECT_EQ(scope.updater->validate_count(), 0);
   flutter::Settings different;
-  EXPECT_FALSE(flutter::shorebird::ConfigureSignedNativeHost(alternate, different));
+  different.shorebird_startup_attempt = selected_attempt;
+  EXPECT_FALSE(flutter::shorebird::ConfigureSignedNativeHost(bundle.executable_path,
+                                                             "Mchanged identity", different));
+  EXPECT_FALSE(
+      flutter::shorebird::ConfigureSignedNativeHost(alternate, signed_identity, different));
+  EXPECT_EQ(scope.updater->commitments, 2);
 
   scope.updater->refused = true;
   run();
   EXPECT_EQ(initializers, 2);
-  EXPECT_EQ(scope.updater->preparations, 2);
+  EXPECT_EQ(scope.updater->preparations, 4);
 }
 
 TEST_F(FlutterEngineTest, HardenedPatchRepeatUsesOwnedAotDataAfterRollback) {

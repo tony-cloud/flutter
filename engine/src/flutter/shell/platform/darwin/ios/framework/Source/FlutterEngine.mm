@@ -1576,12 +1576,10 @@ static void SetEntryPoint(flutter::Settings* settings, NSString* entrypoint, NSS
                          initialRoute:(/*nullable*/ NSString*)initialRoute
                        entrypointArgs:(/*nullable*/ NSArray<NSString*>*)entrypointArgs {
   NSAssert(_shell, @"Spawning from an engine without a shell (possibly not run).");
-#if SHOREBIRD_SECURITY_HARDENED
   auto settings = [self.dartProject settingsForLaunch];
   if (settings.shorebird_boot_refused) {
     return nil;
   }
-#endif
   FlutterEngine* result = [[FlutterEngine alloc] initWithName:self.labelPrefix
                                                       project:self.dartProject
                                        allowHeadlessExecution:self.allowHeadlessExecution];
@@ -1619,8 +1617,12 @@ static void SetEntryPoint(flutter::Settings* settings, NSString* entrypoint, NSS
     cppInitialRoute = [initialRoute UTF8String];
   }
 
-  std::unique_ptr<flutter::Shell> shell = _shell->Spawn(
-      std::move(configuration), cppInitialRoute, on_create_platform_view, on_create_rasterizer);
+  std::unique_ptr<flutter::Shell> shell =
+      _shell->Spawn(std::move(configuration), cppInitialRoute, on_create_platform_view,
+                    on_create_rasterizer, &settings);
+  if (!shell) {
+    return nil;
+  }
 
   result->_threadHost = _threadHost;
   result->_profiler = _profiler;

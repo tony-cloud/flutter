@@ -73,12 +73,14 @@ bool HasExternalShorebirdSource(const std::vector<std::string>& switches) {
   return false;
 }
 
-FlutterEngineAOTData LoadPreparedMacOSPatch(const flutter::shorebird::PreparedBootSource& source,
-                                            FlutterEngineCollectAOTDataFnPtr collect) {
+FlutterEngineAOTData LoadPreparedMacOSPatch(
+    const flutter::shorebird::PreparedBootSource& source,
+    const flutter::shorebird::CheckedStartupAttempt& attempt,
+    FlutterEngineCollectAOTDataFnPtr collect) {
   using flutter::shorebird::PreparedBootSource;
   auto& updater = flutter::shorebird::Updater::Instance();
   if (source.kind() != PreparedBootSource::Kind::kPath || !collect ||
-      !updater.DynamicOperationAllowed()) {
+      !updater.AllowsStartupWork(attempt)) {
     return nullptr;
   }
 
@@ -92,7 +94,7 @@ FlutterEngineAOTData LoadPreparedMacOSPatch(const flutter::shorebird::PreparedBo
   static std::optional<LoadedPatch> loaded;
   if (loaded) {
     return source.selection_id() == loaded->selection_id && source.path() == loaded->path &&
-                   updater.CommitLoadSource(false, loaded->identity)
+                   updater.CommitStartupSource(attempt, false, loaded->identity)
                ? loaded->data.get()
                : nullptr;
   }
@@ -108,14 +110,17 @@ FlutterEngineAOTData LoadPreparedMacOSPatch(const flutter::shorebird::PreparedBo
   auto identity =
       flutter::shorebird::PreparedSourceIdentity(source.selection_id()) + digest.substr(1);
   FlutterEngineAOTData data = nullptr;
-  if (!updater.CommitLoadSource(false, identity) ||
-      flutter::shorebird::CreateAOTDataFromMemory(image->GetMapping(), image->GetSize(),
+  if (!updater.CommitStartupSource(attempt, false, identity)) {
+    return nullptr;
+  }
+  if (flutter::shorebird::CreateAOTDataFromMemory(image->GetMapping(), image->GetSize(),
                                                   source.selection_id(), &data) != kSuccess) {
+    updater.ReportLaunchFailure(attempt);
     return nullptr;
   }
   loaded.emplace(
       LoadedPatch{source.selection_id(), source.path(), std::move(identity), {data, collect}});
-  return updater.DynamicOperationAllowed() ? loaded->data.get() : nullptr;
+  return loaded->data.get();
 }
 
 }  // namespace
@@ -749,7 +754,8 @@ static void SetThreadPriority(FlutterThreadPriority priority) {
 - (flutter::shorebird::StartupResult)
     configureShorebird:(std::string*)patchPath
                 policy:(const flutter::InstalledShorebirdPolicy&)policy
-                 paths:(const FlutterShorebirdPackagedPaths&)paths {
+                 paths:(const FlutterShorebirdPackagedPaths&)paths
+    signedHostIdentity:(std::string*)signedHostIdentity {
   NSString* version =
       [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"";
   NSString* build = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"";
@@ -772,6 +778,7 @@ static void SetThreadPriority(FlutterThreadPriority priority) {
       return HostReadiness::kConfigurationRefused;
     }
     std::copy_n(digest.data() + 1, 32, fingerprint);
+    *signedHostIdentity = std::move(identity);
     return HostReadiness::kReady;
   };
   return flutter::ConfigureShorebird(args, policy, *patchPath, true, establish);
@@ -814,9 +821,8 @@ static void SetThreadPriority(FlutterThreadPriority priority) {
 
   std::vector<std::string> switches = self.switches;
 #if SHOREBIRD_SECURITY_HARDENED
-  flutter::RequireSelectionV2IfMarked(installedPolicy.bytes());
   if (paths.executable.empty() || paths.yaml.empty() || HasExternalShorebirdSource(switches)) {
-    flutter::RefuseShorebirdConfiguration();
+    flutter::RefuseShorebirdConfiguration(installedPolicy.attempt());
     return NO;
   }
 #endif
@@ -935,9 +941,14 @@ static void SetThreadPriority(FlutterThreadPriority priority) {
                                    installedPolicy.bytes(), paths.assets) != nullptr;
   bool updaterConfigured = false;
   flutter::Settings nativeSnapshot;
+  nativeSnapshot.shorebird_startup_attempt = installedPolicy.attempt();
   if (!fullInterpreter) {
     std::string patchPath;
-    const auto startup = [self configureShorebird:&patchPath policy:installedPolicy paths:paths];
+    std::string signedHostIdentity;
+    const auto startup = [self configureShorebird:&patchPath
+                                           policy:installedPolicy
+                                            paths:paths
+                               signedHostIdentity:&signedHostIdentity];
     updaterConfigured = startup == flutter::shorebird::StartupResult::kAdmitted;
 #if SHOREBIRD_SECURITY_HARDENED
     if (!updaterConfigured) {
@@ -947,18 +958,20 @@ static void SetThreadPriority(FlutterThreadPriority priority) {
     if (_embedderAPI.RunsAOTCompiledDartCode()) {
       auto& updater = flutter::shorebird::Updater::Instance();
       auto loadBase = [&]() {
-        return flutter::shorebird::ConfigureSignedNativeHost(paths.executable, nativeSnapshot);
+        return flutter::shorebird::ConfigureSignedNativeHost(paths.executable, signedHostIdentity,
+                                                             nativeSnapshot);
       };
       const bool loaded = updater.UsesPreparedBootSource() &&
                           updater.LoadPreparedBootSource(
+                              installedPolicy.attempt(),
                               [&](flutter::shorebird::PreparedBootSource& source) {
-                                preparedPatch =
-                                    LoadPreparedMacOSPatch(source, _embedderAPI.CollectAOTData);
+                                preparedPatch = LoadPreparedMacOSPatch(
+                                    source, installedPolicy.attempt(), _embedderAPI.CollectAOTData);
                                 return preparedPatch != nullptr;
                               },
                               loadBase);
       if (!loaded) {
-        flutter::RefuseShorebirdConfiguration();
+        flutter::RefuseShorebirdConfiguration(installedPolicy.attempt());
         return NO;
       }
     }
@@ -1016,13 +1029,15 @@ static void SetThreadPriority(FlutterThreadPriority priority) {
                                       projectArgs:&flutterArguments];
   } else {
 #if SHOREBIRD_SECURITY_HARDENED
-    if (!flutter::shorebird::Updater::Instance().DynamicOperationAllowed()) {
-      flutter::RefuseShorebirdConfiguration();
+    if (!_embedderAPI.RunsAOTCompiledDartCode() &&
+        !flutter::shorebird::Updater::Instance().AllowsStartupWork(installedPolicy.attempt())) {
+      flutter::RefuseShorebirdConfiguration(installedPolicy.attempt());
       return NO;
     }
 #endif
     flutter::ScopedShorebirdLaunch launch(
-        updaterConfigured, nativeSnapshot.vm_snapshot_data ? &nativeSnapshot : nullptr);
+        updaterConfigured, installedPolicy.attempt(),
+        nativeSnapshot.vm_snapshot_data ? &nativeSnapshot : nullptr);
     result = _embedderAPI.Initialize(FLUTTER_ENGINE_VERSION, &rendererConfig, &flutterArguments,
                                      (__bridge void*)(self), &_engine);
   }

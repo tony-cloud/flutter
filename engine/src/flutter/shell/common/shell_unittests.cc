@@ -3030,6 +3030,33 @@ TEST_F(ShellTest, EngineRootIsolateLaunchesDontTakeVMDataSettings) {
   isolate_create_latch.Wait();
 }
 
+TEST_F(ShellTest, RefusedCheckedStartupCannotBorrowLiveVMSnapshots) {
+  ASSERT_FALSE(DartVMRef::IsInstanceRunning());
+  auto original_settings = CreateSettingsForFixture();
+  const auto vm = DartVMRef::Create(original_settings);
+  ASSERT_TRUE(vm);
+  ASSERT_TRUE(DartVMRef::IsInstanceRunning());
+
+  using shorebird::Updater;
+  Updater::ResetLaunchStateForTesting();
+  auto mock = std::make_unique<shorebird::MockUpdater>();
+  mock->set_init_result(false);
+  Updater::SetInstanceForTesting(std::move(mock));
+  fml::ScopedCleanupClosure reset([] {
+    Updater::ResetInstanceForTesting();
+    Updater::ResetLaunchStateForTesting();
+  });
+  shorebird::AppConfig config;
+  config.max_native_image_bytes = 1024;
+  config.startup_attempt = Updater::NewStartupAttempt();
+  ASSERT_FALSE(Updater::Instance().Init(config));
+
+  Settings refused;
+  refused.shorebird_startup_attempt = config.startup_attempt;
+  EXPECT_FALSE(Shell::InferVmInitDataFromSettings(refused));
+  EXPECT_TRUE(DartVMRef::IsInstanceRunning());
+}
+
 TEST_F(ShellTest, AssetManagerSingle) {
   fml::ScopedTemporaryDirectory asset_dir;
   fml::UniqueFD asset_dir_fd = fml::OpenDirectory(

@@ -161,7 +161,8 @@ TEST(Shorebird, NativeV2EarlyMarkerLatchPreventsLegacyMetadataFailureFallback) {
        {"selection_protocol: 2\n", "selection_protocol: bad\n",
         "selection_protocol: 1\nselection_protocol: 2\n"}) {
     shorebird::Updater::ResetLaunchStateForTesting();
-    ASSERT_TRUE(RequireSelectionV2IfMarked(yaml));
+    const InstalledShorebirdPolicy policy(yaml);
+    ASSERT_TRUE(policy.requires_selection_v2());
     shorebird::MockUpdater mock;
     EXPECT_FALSE(mock.Init(shorebird::AppConfig{}));
     EXPECT_TRUE(mock.RequiresSelectionV2());
@@ -169,8 +170,8 @@ TEST(Shorebird, NativeV2EarlyMarkerLatchPreventsLegacyMetadataFailureFallback) {
     EXPECT_EQ(mock.init_count(), 0);
   }
   shorebird::Updater::ResetLaunchStateForTesting();
-  EXPECT_FALSE(RequireSelectionV2IfMarked("selection_protocol: '1'\n"));
-  EXPECT_FALSE(RequireSelectionV2IfMarked("app_id: app\n"));
+  EXPECT_FALSE(SelectionV2IsMarked("selection_protocol: '1'\n"));
+  EXPECT_FALSE(SelectionV2IsMarked("app_id: app\n"));
 }
 TEST(Shorebird, AndroidV2RejectsLibraryOverridesBeforeSnapshotResolution) {
   EXPECT_TRUE(ValidateAndroidNativeReleaseLibraryPaths(

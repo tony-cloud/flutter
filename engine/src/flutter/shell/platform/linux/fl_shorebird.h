@@ -15,9 +15,11 @@ shorebird::StartupResult SetUpShorebirdForStartup(
     const char* assets_path,
     const char* original_aot_path,
     std::string& patch_path,
+    shorebird::CheckedStartupAttempt& attempt,
     bool* development_fixture = nullptr);
 bool LoadLinuxBundledAot(const char* original_aot_path,
                          shorebird::StartupResult startup,
+                         const shorebird::CheckedStartupAttempt& attempt,
                          bool development_fixture,
                          const std::function<bool(int)>& load_fd);
 

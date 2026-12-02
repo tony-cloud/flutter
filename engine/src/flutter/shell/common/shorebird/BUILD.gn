@@ -142,7 +142,10 @@ source_set("updater") {
     "updater.h",
   ]
 
-  deps = [ "//flutter/fml" ]
+  deps = [
+    "//flutter/common",
+    "//flutter/fml",
+  ]
 
   # For the Rust updater C API (shorebird_report_launch_start, etc.)
   include_dirs = [ "//flutter" ]

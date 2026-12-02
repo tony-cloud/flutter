@@ -186,39 +186,35 @@ shorebird::StartupResult InitializeWithReleaseBaseline(
     std::lock_guard<std::mutex> lock(baseline_mutex);
     if (baseline_bytes && (baseline_identity != config.release_scope_json ||
                            *baseline_bytes != *config.release_baseline)) {
-      return RefuseShorebirdConfiguration();
+      return RefuseShorebirdConfiguration(config.startup_attempt);
     }
   }
   auto previous = std::exchange(attempt_baseline, config.release_baseline);
   const auto result = updater.InitForStartup(config, establish_host);
   attempt_baseline = std::move(previous);
   if (result == shorebird::StartupResult::kAdmitted &&
-      updater.DynamicOperationAllowed()) {
+      updater.AllowsStartupWork(config.startup_attempt)) {
     std::lock_guard<std::mutex> lock(baseline_mutex);
     if (!baseline_bytes) {
       baseline_identity = config.release_scope_json;
       baseline_bytes = config.release_baseline;
     } else if (baseline_identity != config.release_scope_json ||
                *baseline_bytes != *config.release_baseline) {
-      return RefuseShorebirdConfiguration();
+      return RefuseShorebirdConfiguration(config.startup_attempt);
     }
   }
   return result;
 }
 
-bool RequireSelectionV2IfMarked(const std::string& yaml) {
+bool SelectionV2IsMarked(const std::string& yaml) {
   std::stringstream lines(yaml);
   std::string line;
   size_t count = 0;
   while (std::getline(lines, line)) {
     count += line.compare(0, 19, "selection_protocol:") == 0;
   }
-  if (count == 0 ||
-      (count == 1 && GetValueFromYaml(yaml, "selection_protocol") == "1")) {
-    return false;
-  }
-  shorebird::Updater::Instance().RequireSelectionV2();
-  return true;
+  return count > 1 ||
+         (count == 1 && GetValueFromYaml(yaml, "selection_protocol") != "1");
 }
 
 std::string ShorebirdHostArch() {
@@ -306,7 +302,10 @@ bool ConfigureSelectionV2(shorebird::AppConfig& config,
   if (count == 1 && protocol == "1")
     return true;
   config.selection_protocol_v2 = true;
-  shorebird::Updater::Instance().RequireSelectionV2();
+  if (!config.startup_attempt) {
+    config.startup_attempt = shorebird::Updater::NewStartupAttempt();
+  }
+  shorebird::Updater::Instance().RequireSelectionV2(config.startup_attempt);
   const auto asset_name = ReleaseScopeAssetName(platform, arch);
   if (count != 1 || protocol != "2" || asset_name.empty())
     return false;

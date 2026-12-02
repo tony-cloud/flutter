@@ -379,19 +379,21 @@ bool GetLocalAppDataPath(std::string& outPath) {
   return true;
 }
 
-shorebird::StartupResult SetUpShorebird(const std::string& assets_path,
-                                        const std::string& original_aot_path,
-                                        std::string& patch_path) {
+shorebird::StartupResult SetUpShorebird(
+    const std::string& assets_path,
+    const std::string& original_aot_path,
+    std::string& patch_path,
+    shorebird::CheckedStartupAttempt& attempt) {
   patch_path.clear();
   const auto yaml_path =
       assets_path.empty()
           ? std::string()
           : fml::paths::JoinPaths({assets_path, "shorebird.yaml"});
   const InstalledShorebirdPolicy policy(ReadInstalledShorebirdYaml(yaml_path));
+  attempt = policy.attempt();
   if (!policy.admitted()) {
     return policy.result();
   }
-  RequireSelectionV2IfMarked(policy.bytes());
 #if !SHOREBIRD_SECURITY_HARDENED
   if (policy.bytes().empty()) {
     return shorebird::StartupResult::kUnconfigured;
@@ -401,7 +403,7 @@ shorebird::StartupResult SetUpShorebird(const std::string& assets_path,
   ReleaseVersion release_version;
   if (original_aot_path.empty() || !GetLocalAppDataPath(code_cache_path) ||
       GetReleaseVersionAndBuildNumber(&release_version) != kSuccess) {
-    return RefuseShorebirdConfiguration();
+    return RefuseShorebirdConfiguration(attempt);
   }
 
   ShorebirdConfigArgs args(code_cache_path, code_cache_path, original_aot_path,
@@ -415,9 +417,10 @@ bool FlutterWindowsEngine::Run(std::string_view entrypoint) {
   std::string icu_path_string = fml::PathToUtf8(project_->icu_path());
 
   std::string patch_path;
-  const auto startup =
-      SetUpShorebird(assets_path_string,
-                     fml::PathToUtf8(shorebird_original_aot_path_), patch_path);
+  shorebird::CheckedStartupAttempt shorebird_attempt;
+  const auto startup = SetUpShorebird(
+      assets_path_string, fml::PathToUtf8(shorebird_original_aot_path_),
+      patch_path, shorebird_attempt);
   const bool shorebird_configured =
       startup == shorebird::StartupResult::kAdmitted;
   if (!project_->HasValidPaths()) {
@@ -463,10 +466,13 @@ bool FlutterWindowsEngine::Run(std::string_view entrypoint) {
       fml::FileMapping image(file);
       const auto identity = shorebird::ImageSourceIdentity('B', image);
       FlutterEngineAOTData data = nullptr;
-      if (identity.empty() || !updater.CommitLoadSource(true, identity) ||
-          shorebird::CreateAOTDataFromMemory(
+      if (!updater.CommitStartupSource(shorebird_attempt, true, identity)) {
+        return false;
+      }
+      if (shorebird::CreateAOTDataFromMemory(
               image.GetMapping(), image.GetSize(),
               std::numeric_limits<uint64_t>::max(), &data) != kSuccess) {
+        updater.ReportLaunchFailure(shorebird_attempt);
         return false;
       }
       aot_data_ = UniqueAotDataPtr(data, embedder_api_.CollectAOTData);
@@ -478,6 +484,7 @@ bool FlutterWindowsEngine::Run(std::string_view entrypoint) {
     bool loaded;
     if (shorebird_configured && updater.UsesPreparedBootSource()) {
       loaded = updater.LoadPreparedBootSource(
+          shorebird_attempt,
           [&](shorebird::PreparedBootSource& source) {
             if (source.kind() == shorebird::PreparedBootSource::Kind::kMemory) {
               FlutterEngineAOTData data = nullptr;
@@ -500,7 +507,8 @@ bool FlutterWindowsEngine::Run(std::string_view entrypoint) {
 #if SHOREBIRD_SECURITY_HARDENED
       loaded = load_base();
 #else
-      loaded = !updater.RequiresSelectionV2() &&
+      loaded = !shorebird::Updater::IsCheckedStartup(shorebird_attempt) &&
+               !updater.RequiresSelectionV2() &&
                LoadPatchOrBase(patch_path, base_path_utf8, load_path);
 #endif
     }
@@ -758,7 +766,8 @@ bool FlutterWindowsEngine::Run(std::string_view entrypoint) {
         egl_manager_ ? GetOpenGLRendererConfig() : GetSoftwareRendererConfig();
   }
 
-  ScopedShorebirdLaunch shorebird_launch(shorebird_configured);
+  ScopedShorebirdLaunch shorebird_launch(shorebird_configured,
+                                         shorebird_attempt);
   auto result = embedder_api_.Run(FLUTTER_ENGINE_VERSION, &renderer_config,
                                   &args, this, &engine_);
   if (result != kSuccess || engine_ == nullptr) {

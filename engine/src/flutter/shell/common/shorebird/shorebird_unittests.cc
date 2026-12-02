@@ -105,6 +105,8 @@ class RecordingUpdater : public shorebird::MockUpdater {
   int prepared_count = 0;
   int begun_count = 0;
   bool prepared_available = true;
+  bool prepared_patch = false;
+  bool enforce_installed_policy = false;
   bool refuse_next_admission = false;
   bool integrity_refused = false;
   int ordinary_refusals = 0;
@@ -114,12 +116,27 @@ class RecordingUpdater : public shorebird::MockUpdater {
     return integrity_refused ? shorebird::StartupResult::kIntegrityRefused
                              : MockUpdater::AdmitInstalledYaml(yaml);
   }
+  shorebird::StartupResult AdmitInstalledMacOSYaml(
+      const std::string& yaml,
+      const shorebird::MacOSPolicyResource& resource) override {
+    return resource.owner_bundle == "/unavailable.app"
+               ? shorebird::StartupResult::kConfigurationRefused
+               : AdmitInstalledYaml(yaml);
+  }
   bool DynamicOperationAllowed() const override { return !integrity_refused; }
+  bool EnforcesInstalledPolicy() const override {
+    return enforce_installed_policy;
+  }
   void RecordConfigurationRefusal() override { ++ordinary_refusals; }
   std::unique_ptr<shorebird::PreparedBootSource> PrepareBootSource() override {
     ++prepared_count;
     if (!prepared_available) {
       return nullptr;
+    }
+    if (prepared_patch) {
+      return std::make_unique<shorebird::PreparedBootSource>(
+          shorebird::PreparedBootSource::Kind::kMemory, 42, 7, 1, -1, "",
+          std::make_shared<const uint8_t>(11));
     }
     return std::make_unique<shorebird::PreparedBootSource>(
         shorebird::PreparedBootSource::Kind::kBase, 42, 0, 0, -1, "");
@@ -187,6 +204,33 @@ TEST_F(DesktopInterpreterConfigTest,
   EXPECT_EQ(updater_->init_count(), 0);
 }
 
+TEST_F(DesktopInterpreterConfigTest,
+       InstalledPolicyRawRefusalClosesOnlyNewWork) {
+  using shorebird::StartupResult;
+  auto args = Args();
+  updater_->enforce_installed_policy = true;
+  const InstalledShorebirdPolicy earlier(args.shorebird_yaml);
+  std::string patch;
+  ASSERT_EQ(ConfigureShorebird(args, earlier, patch), StartupResult::kAdmitted);
+  ASSERT_TRUE(
+      updater_->CommitStartupSource(earlier.attempt(), true, "Bfixture-image"));
+
+  const InstalledShorebirdPolicy later(
+      args.shorebird_yaml,
+      shorebird::MacOSPolicyResource{"/unavailable.app", "/unavailable.app/App",
+                                     "/unavailable.app/shorebird.yaml"});
+  EXPECT_EQ(ConfigureShorebird(args, later, patch),
+            StartupResult::kConfigurationRefused);
+  EXPECT_TRUE(shorebird::Updater::IsCheckedStartup(later.attempt()));
+  EXPECT_FALSE(updater_->AllowsStartupWork(earlier.attempt()));
+  EXPECT_FALSE(updater_->AllowsStartupWork(later.attempt()));
+  EXPECT_EQ(updater_->init_count(), 1);
+  EXPECT_EQ(updater_->ordinary_refusals, 0);
+  EXPECT_TRUE(updater_->ReportLaunchSuccess(earlier.attempt()));
+  EXPECT_EQ(updater_->launch_success_count(), 1);
+  EXPECT_EQ(updater_->start_update_thread_count(), 0);
+}
+
 TEST_F(DesktopInterpreterConfigTest, CompiledV2MissingScopeRefusesStartup) {
   auto args = Args();
   args.shorebird_yaml += "selection_protocol: 2\n";
@@ -218,6 +262,7 @@ TEST_F(DesktopInterpreterConfigTest, RefusedAttemptCannotInheritPriorPatch) {
   EXPECT_EQ(updater_->init_count(), 1);
   int loader_calls = 0;
   EXPECT_FALSE(updater_->LoadPreparedBootSource(
+      {},
       [&](auto&) {
         ++loader_calls;
         return true;
@@ -266,6 +311,54 @@ TEST(InstalledShorebirdPolicyDeathTest, RawFailurePrecedesBadScopeAndRoute) {
 }
 #endif
 #if FML_OS_MACOSX && !FML_OS_IOS && (FML_ARCH_CPU_ARM64 || FML_ARCH_CPU_X86_64)
+TEST_F(DesktopInterpreterConfigTest,
+       BadCompiledScopeBlocksNewLoadsButPreservesPriorSettingsMainResult) {
+  fml::ScopedTemporaryDirectory assets;
+  auto args = Args();
+  args.assets_path = assets.path();
+  args.shorebird_yaml = "app_id: app\nselection_protocol: 2\n";
+  const auto scope_path = fml::paths::JoinPaths(
+      {assets.path(), ReleaseScopeAssetName("macos", ShorebirdHostArch())});
+  {
+    std::ofstream scope(scope_path);
+    scope
+        << R"({"app_id":"app","release_version":"1.0+2","platform":"macos","arch":")"
+        << ShorebirdHostArch() << R"(","base_artifact_hash":")"
+        << std::string(64, 'a')
+        << R"(","host_abi_hash":null,"runtime_profile":"native-aot"})";
+  }
+  updater_->enforce_installed_policy = true;
+  updater_->prepared_patch = true;
+  updater_->set_should_auto_update(true);
+  const InstalledShorebirdPolicy earlier(args.shorebird_yaml);
+  std::string patch;
+  ASSERT_EQ(ConfigureShorebird(args, earlier, patch),
+            shorebird::StartupResult::kAdmitted);
+  auto load = [&](const InstalledShorebirdPolicy& policy) {
+    return updater_->LoadPreparedBootSource(
+        policy.attempt(),
+        [](auto& source) { return source.memory() && *source.memory() == 11; },
+        [] { return false; });
+  };
+  ASSERT_TRUE(load(earlier));
+  Settings running;
+  running.shorebird_startup_attempt = earlier.attempt();
+  running.shorebird_updater_configured = true;
+  shorebird::Updater::BindLaunchCallbacks(running);
+
+  std::ofstream(scope_path) << "{ invalid scope";
+  const InstalledShorebirdPolicy later(args.shorebird_yaml);
+  EXPECT_EQ(ConfigureShorebird(args, later, patch),
+            shorebird::StartupResult::kConfigurationRefused);
+  EXPECT_FALSE(load(later));
+  EXPECT_FALSE(load(earlier));
+  EXPECT_EQ(updater_->prepared_count, 1);
+  EXPECT_TRUE(running.shorebird_checked_main_result_callback(true));
+  running.shorebird_launch_success_callback();
+  EXPECT_EQ(updater_->launch_success_count(), 1);
+  EXPECT_EQ(updater_->start_update_thread_count(), 0);
+}
+
 TEST_F(DesktopInterpreterConfigTest,
        V2CheckedInitFailureRefusesUnpreparedBase) {
   fml::ScopedTemporaryDirectory assets;

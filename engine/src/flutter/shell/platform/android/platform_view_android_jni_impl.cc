@@ -221,7 +221,8 @@ static jobject SpawnJNI(JNIEnv* env,
                         jstring jInitialRoute,
                         jobject jEntrypointArgs,
                         jlong engineId) {
-  if (FlutterMain::Get().GetSettingsForLaunch().shorebird_boot_refused) {
+  const auto startup_settings = FlutterMain::Get().GetSettingsForLaunch();
+  if (startup_settings.shorebird_boot_refused) {
     return nullptr;
   }
   jobject jni = env->NewObject(g_flutter_jni_class->obj(), g_jni_constructor);
@@ -239,9 +240,9 @@ static jobject SpawnJNI(JNIEnv* env,
   auto initial_route = fml::jni::JavaStringToString(env, jInitialRoute);
   auto entrypoint_args = fml::jni::StringListToVector(env, jEntrypointArgs);
 
-  auto spawned_shell_holder =
-      ANDROID_SHELL_HOLDER->Spawn(jni_facade, entrypoint, libraryUrl,
-                                  initial_route, entrypoint_args, engineId);
+  auto spawned_shell_holder = ANDROID_SHELL_HOLDER->Spawn(
+      jni_facade, entrypoint, libraryUrl, initial_route, entrypoint_args,
+      engineId, &startup_settings);
 
   if (spawned_shell_holder == nullptr || !spawned_shell_holder->IsValid()) {
     FML_LOG(ERROR) << "Could not spawn Shell";

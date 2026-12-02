@@ -31,16 +31,26 @@ class FlutterMain {
       int api_level);
 
  private:
+  struct ShorebirdStartup {
+    bool enabled = false;
+    std::string installed_policy;
+    std::string compiled_scope;
+    std::string installed_aot_path;
+    std::string installed_native_library_dir;
+    std::string code_cache_path;
+    std::string app_storage_path;
+    std::string version;
+    std::string version_code;
+  };
+
   const flutter::Settings settings_;
-  const std::string installed_policy_;
-  const std::string installed_aot_path_;
+  const ShorebirdStartup shorebird_startup_;
   const flutter::AndroidRenderingAPI android_rendering_api_;
   DartServiceIsolate::CallbackHandle vm_service_uri_callback_ = 0;
 
   explicit FlutterMain(const flutter::Settings& settings,
                        flutter::AndroidRenderingAPI android_rendering_api,
-                       std::string installed_policy,
-                       std::string installed_aot_path);
+                       ShorebirdStartup shorebird_startup);
 
   static void Init(JNIEnv* env,
                    jclass clazz,

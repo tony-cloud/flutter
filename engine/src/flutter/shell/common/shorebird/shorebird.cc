@@ -37,6 +37,7 @@ constexpr bool kHardenedEngine = true;
 constexpr bool kHardenedEngine = false;
 #endif
 thread_local bool updater_configured_for_embedder = false;
+thread_local shorebird::CheckedStartupAttempt startup_for_embedder;
 thread_local const Settings* first_party_native_snapshot = nullptr;
 
 bool WriteHostFingerprint(const Settings& settings, uint8_t* fingerprint) {
@@ -59,7 +60,27 @@ InstalledShorebirdPolicy::InstalledShorebirdPolicy(
                   ? shorebird::Updater::Instance().AdmitInstalledMacOSYaml(
                         bytes_,
                         *macos_resource_)
-                  : shorebird::Updater::Instance().AdmitInstalledYaml(bytes_)) {
+                  : shorebird::Updater::Instance().AdmitInstalledYaml(bytes_)),
+      attempt_(shorebird::Updater::NewStartupAttempt()) {
+  auto& updater = shorebird::Updater::Instance();
+  updater.TrackRawAdmission(attempt_, result_);
+  if (!admitted()) {
+    return;
+  }
+  requires_selection_v2_ = SelectionV2IsMarked(bytes_);
+  if (requires_selection_v2_) {
+    updater.RequireSelectionV2(attempt_);
+  }
+#if FML_OS_LINUX || FML_OS_WIN ||                     \
+    (FML_OS_ANDROID && !SHOREBIRD_USE_INTERPRETER) || \
+    (FML_OS_MACOSX && !FML_OS_IOS && SHOREBIRD_SECURITY_HARDENED)
+  if (!bytes_.empty() && updater.SupportsPreparedBootSources() &&
+      DartVM::IsRunningPrecompiledCode() &&
+      GetValueFromYaml(bytes_, "aot_patch_runtime_mode") !=
+          "dart-bytecode-interpreter") {
+    updater.RequirePreparedBootSource(attempt_);
+  }
+#endif
 }
 
 std::string ReadInstalledShorebirdYaml(const std::string& path) {
@@ -75,26 +96,35 @@ std::string ReadInstalledShorebirdYaml(const std::string& path) {
           mapping->GetSize()};
 }
 
-shorebird::StartupResult RefuseShorebirdConfiguration() {
-  shorebird::Updater::Instance().RecordConfigurationRefusal();
+shorebird::StartupResult RefuseShorebirdConfiguration(
+    const shorebird::CheckedStartupAttempt& attempt) {
+  auto& updater = shorebird::Updater::Instance();
+  updater.RefuseStartup(attempt);
+  updater.RecordConfigurationRefusal();
   return shorebird::StartupResult::kConfigurationRefused;
 }
 
-ScopedShorebirdLaunch::ScopedShorebirdLaunch(bool configured,
-                                             const Settings* native_snapshot)
+ScopedShorebirdLaunch::ScopedShorebirdLaunch(
+    bool configured,
+    shorebird::CheckedStartupAttempt attempt,
+    const Settings* native_snapshot)
     : previous_(updater_configured_for_embedder),
+      previous_attempt_(std::move(startup_for_embedder)),
       previous_native_snapshot_(first_party_native_snapshot) {
   updater_configured_for_embedder = configured;
+  startup_for_embedder = std::move(attempt);
   first_party_native_snapshot = native_snapshot;
 }
 
 ScopedShorebirdLaunch::~ScopedShorebirdLaunch() {
   updater_configured_for_embedder = previous_;
+  startup_for_embedder = previous_attempt_;
   first_party_native_snapshot = previous_native_snapshot_;
 }
 
 void ScopedShorebirdLaunch::Apply(Settings& settings) {
   settings.shorebird_updater_configured = updater_configured_for_embedder;
+  settings.shorebird_startup_attempt = std::move(startup_for_embedder);
   updater_configured_for_embedder = false;
   if (first_party_native_snapshot) {
     const auto& snapshot = *first_party_native_snapshot;
@@ -223,17 +253,17 @@ std::optional<shorebird::InterpreterPatchTarget> MacInterpreterTarget() {
 #endif
 }
 
-bool AllowShorebirdOperation() {
-  return shorebird::Updater::Instance().DynamicOperationAllowed();
+bool AllowShorebirdOperation(const shorebird::CheckedStartupAttempt& attempt) {
+  return shorebird::Updater::Instance().AllowsStartupWork(attempt);
 }
 
-std::string FindLegacyPatch() {
+std::string FindLegacyPatch(const shorebird::CheckedStartupAttempt& attempt) {
   auto& updater = shorebird::Updater::Instance();
-  if (!updater.DynamicOperationAllowed()) {
+  if (!updater.AllowsStartupWork(attempt)) {
     return {};
   }
   updater.ValidateNextBootPatch();
-  return updater.DynamicOperationAllowed() ? updater.NextBootPatchPath() : "";
+  return updater.AllowsStartupWork(attempt) ? updater.NextBootPatchPath() : "";
 }
 
 bool PinInterpreterBase(Settings& settings) {
@@ -241,27 +271,30 @@ bool PinInterpreterBase(Settings& settings) {
   if (!shorebird::Updater::Instance().EnforcesInstalledPolicy()) {
     return true;
   }
-  settings.shorebird_allow_interpreter_operations = AllowShorebirdOperation;
+  const auto attempt = settings.shorebird_startup_attempt;
+  settings.shorebird_allow_interpreter_operations = [attempt] {
+    return AllowShorebirdOperation(attempt);
+  };
   settings.shorebird_commit_interpreter_source =
-      [](const shorebird::InterpreterPatchConfig* patch,
-         const std::string& base_identity) {
+      [attempt](const shorebird::InterpreterPatchConfig* patch,
+                const std::string& base_identity) {
         auto& updater = shorebird::Updater::Instance();
         if (!patch) {
-          return updater.CommitLoadSource(true, base_identity);
+          return updater.CommitStartupSource(attempt, true, base_identity);
         }
         if (patch->selection_protocol_v2) {
           if (!patch->owned_artifact) {
             return false;
           }
-          return updater.CommitLoadSource(
-              false,
+          return updater.CommitStartupSource(
+              attempt, false,
               shorebird::PreparedSourceIdentity(patch->selection_id) +
                   shorebird::ImageSourceIdentity('P', *patch->owned_artifact)
                       .substr(1));
         }
         return patch->owned_artifact &&
-               updater.CommitLoadSource(
-                   false,
+               updater.CommitStartupSource(
+                   attempt, false,
                    shorebird::ImageSourceIdentity('P', *patch->owned_artifact));
       };
   if (!settings.shorebird_interpreter_replacement_base) {
@@ -283,33 +316,18 @@ bool PinInterpreterBase(Settings& settings) {
 }
 
 std::shared_ptr<const shorebird::InterpreterPatchConfig> PinInterpreterPatch(
-    std::shared_ptr<const shorebird::InterpreterPatchConfig> config) {
+    std::shared_ptr<const shorebird::InterpreterPatchConfig> config,
+    [[maybe_unused]] const shorebird::CheckedStartupAttempt& attempt) {
 #if SHOREBIRD_SECURITY_HARDENED
   if (!shorebird::Updater::Instance().EnforcesInstalledPolicy()) {
     return config;
   }
-  if (config && AllowShorebirdOperation()) {
+  if (config && AllowShorebirdOperation(attempt)) {
     auto patch = std::make_shared<shorebird::InterpreterPatchConfig>(*config);
-    patch->allow_operation = AllowShorebirdOperation;
     if (!patch->selection_protocol_v2) {
       patch->owned_artifact =
           shorebird::LoadOwnedInterpreterArtifact(patch->path);
       patch->owned_artifact_read_failed = !patch->owned_artifact;
-      if (patch->owned_artifact) {
-        const auto identity =
-            shorebird::ImageSourceIdentity('P', *patch->owned_artifact);
-        patch->allow_operation = [identity] {
-          auto& updater = shorebird::Updater::Instance();
-          return updater.DynamicOperationAllowed() &&
-                 updater.ValidatePatchSource(identity);
-        };
-        patch->abort_boot_source = [identity,
-                                    path = patch->path](bool invalid) {
-          auto& updater = shorebird::Updater::Instance();
-          return invalid ? updater.RejectStagedPatch(identity)
-                         : updater.ReportLaunchDeferred(path);
-        };
-      }
     }
     return patch;
   }
@@ -319,15 +337,53 @@ std::shared_ptr<const shorebird::InterpreterPatchConfig> PinInterpreterPatch(
 #endif
 }
 
+void BindInterpreterOperations(Settings& settings) {
+  auto& updater = shorebird::Updater::Instance();
+  const auto attempt = settings.shorebird_startup_attempt;
+  const bool hardened = updater.EnforcesInstalledPolicy();
+  settings.shorebird_bind_interpreter_operations =
+      [attempt, hardened](shorebird::InterpreterPatchConfig& patch) {
+        if (patch.selection_protocol_v2) {
+          patch.begin_boot_source = [attempt, id = patch.selection_id] {
+            return shorebird::Updater::Instance().BeginBootSource(id, attempt);
+          };
+          if (hardened) {
+            patch.abort_boot_source = [id = patch.selection_id](bool invalid) {
+              auto& updater = shorebird::Updater::Instance();
+              return invalid ? updater.AbortInvalidBootSource(id)
+                             : updater.AbortBootSource(id);
+            };
+          }
+        }
+        patch.allow_operation = [attempt] {
+          return AllowShorebirdOperation(attempt);
+        };
+        if (hardened && !patch.selection_protocol_v2 && patch.owned_artifact) {
+          const auto identity =
+              shorebird::ImageSourceIdentity('P', *patch.owned_artifact);
+          patch.allow_operation = [attempt, identity] {
+            auto& updater = shorebird::Updater::Instance();
+            return updater.AllowsStartupWork(attempt) &&
+                   updater.ValidatePatchSource(identity) &&
+                   updater.AllowsStartupWork(attempt);
+          };
+          patch.abort_boot_source = [attempt, identity,
+                                     path = patch.path](bool invalid) {
+            auto& updater = shorebird::Updater::Instance();
+            return invalid ? updater.RejectStagedPatch(identity)
+                           : updater.ReportLaunchDeferred(path, attempt);
+          };
+        }
+      };
+}
+
 bool SelectPreparedInterpreterPatch(const std::string& yaml,
                                     const std::string& version,
                                     Settings& settings,
                                     shorebird::InterpreterPatchTarget target) {
   auto& updater = shorebird::Updater::Instance();
-  if (!AllowShorebirdOperation()) {
-    return false;
-  }
-  auto source = updater.PrepareBootSource();
+  const auto attempt = settings.shorebird_startup_attempt;
+  auto source = updater.PrepareStartupSource(attempt);
   if (!source) {
     return false;
   }
@@ -349,22 +405,12 @@ bool SelectPreparedInterpreterPatch(const std::string& yaml,
       patch->verified_selection_json = source->verified_selection_json();
       patch->selection_id = source->selection_id();
       patch->patch_number = source->patch_number();
-      if (AllowShorebirdOperation()) {
+      if (AllowShorebirdOperation(attempt)) {
         patch->owned_artifact =
             shorebird::LoadOwnedInterpreterArtifact(source->path());
       }
       patch->owned_artifact_read_failed = !patch->owned_artifact;
-      patch->begin_boot_source = [id = source->selection_id()] {
-        return shorebird::Updater::Instance().BeginBootSource(id);
-      };
-      if (updater.EnforcesInstalledPolicy()) {
-        patch->abort_boot_source = [id = source->selection_id()](bool invalid) {
-          auto& updater = shorebird::Updater::Instance();
-          return invalid ? updater.AbortInvalidBootSource(id)
-                         : updater.AbortBootSource(id);
-        };
-      }
-      candidate = PinInterpreterPatch(std::move(patch));
+      candidate = std::move(patch);
     }
     if (!candidate) {
       return false;
@@ -372,18 +418,19 @@ bool SelectPreparedInterpreterPatch(const std::string& yaml,
   } else if (source->kind() != Kind::kBase) {
     return false;
   }
-  if (!AllowShorebirdOperation()) {
+  if (!AllowShorebirdOperation(attempt)) {
     return false;
   }
-  settings.shorebird_interpreter_begin_base = [] {
+  settings.shorebird_interpreter_begin_base = [attempt] {
     auto& updater = shorebird::Updater::Instance();
-    if (!updater.DynamicOperationAllowed()) {
-      return false;
-    }
-    auto source = updater.PrepareBootSource();
+    auto source = updater.PrepareStartupSource(attempt);
     return source && source->kind() == Kind::kBase &&
-           updater.BeginBootSource(source->selection_id());
+           updater.BeginBootSource(source->selection_id(), attempt);
   };
+  settings.shorebird_allow_interpreter_operations = [attempt] {
+    return AllowShorebirdOperation(attempt);
+  };
+  BindInterpreterOperations(settings);
   settings.shorebird_interpreter_patch =
       shorebird::SelectInterpreterPatchForProcess(std::move(candidate));
   return true;
@@ -411,7 +458,6 @@ shorebird::StartupResult ConfigureShorebird(
     return policy.result();
   }
   const auto& yaml = policy.bytes();
-  RequireSelectionV2IfMarked(yaml);
 #if !SHOREBIRD_SECURITY_HARDENED
   if (yaml.empty()) {
     return shorebird::StartupResult::kUnconfigured;
@@ -423,7 +469,7 @@ shorebird::StartupResult ConfigureShorebird(
   std::string app_id = GetValueFromYaml(yaml, "app_id");
   if (app_id.empty()) {
     FML_LOG(ERROR) << "Shorebird updater: appid not found in shorebird.yaml";
-    return RefuseShorebirdConfiguration();
+    return RefuseShorebirdConfiguration(policy.attempt());
   }
 
   auto code_cache_dir = fml::paths::JoinPaths(
@@ -444,12 +490,13 @@ shorebird::StartupResult ConfigureShorebird(
   config.app_storage_dir = app_storage_dir;
   config.code_cache_dir = code_cache_dir;
   config.file_callbacks = ShorebirdFileCallbacks();
+  config.startup_attempt = policy.attempt();
   config.yaml_config = yaml;
   config.macos_resource = policy.macos_resource();
   config.max_native_image_bytes = args.max_native_image_bytes;
   if (!ConfigureSelectionV2(config, args.assets_path, HostPlatform(),
                             ShorebirdHostArch())) {
-    return RefuseShorebirdConfiguration();
+    return RefuseShorebirdConfiguration(policy.attempt());
   }
 #if FML_OS_LINUX || FML_OS_WIN || \
     (FML_OS_MACOSX && !FML_OS_IOS && SHOREBIRD_SECURITY_HARDENED)
@@ -458,11 +505,11 @@ shorebird::StartupResult ConfigureShorebird(
   if (native_mode &&
       shorebird::Updater::Instance().SupportsPreparedBootSources() &&
       DartVM::IsRunningPrecompiledCode()) {
-    shorebird::Updater::Instance().RequirePreparedBootSource();
+    shorebird::Updater::Instance().RequirePreparedBootSource(policy.attempt());
     if (!ResolveNativePatchMaxBytes(yaml, args.max_native_image_bytes,
                                     config.max_native_image_bytes)) {
       FML_LOG(ERROR) << "Invalid native_patch_max_bytes release configuration";
-      return RefuseShorebirdConfiguration();
+      return RefuseShorebirdConfiguration(policy.attempt());
     }
   }
 #endif
@@ -485,7 +532,7 @@ shorebird::StartupResult ConfigureShorebird(
     return init_result;
   }
 
-  patch_path = FindLegacyPatch();
+  patch_path = FindLegacyPatch(policy.attempt());
 
   // Launch reporting does not happen here. ResolveIsolateData in
   // runtime/dart_snapshot.cc reports the start, so a FlutterEngineGroup or
@@ -511,19 +558,20 @@ bool ConfigureShorebirdInterpreter(
   settings.shorebird_interpreter_replacement_base.reset();
   settings.shorebird_interpreter_begin_base = {};
   settings.shorebird_interpreter_base_identity.clear();
+  settings.shorebird_startup_attempt = policy->attempt();
   settings.shorebird_allow_interpreter_operations = {};
+  settings.shorebird_bind_interpreter_operations = {};
   settings.shorebird_commit_interpreter_source = {};
   settings.shorebird_updater_configured = false;
   if (!policy->admitted()) {
     return false;
   }
   const auto& yaml = policy->bytes();
-  RequireSelectionV2IfMarked(yaml);
   shorebird::SealInterpreterKeyProvider();
   const auto target = MacInterpreterTarget();
   if (!target) {
     FML_LOG(ERROR) << "Unsupported signed interpreter host architecture";
-    RefuseShorebirdConfiguration();
+    RefuseShorebirdConfiguration(policy->attempt());
     return false;
   }
   settings.shorebird_interpreter_replacement_base =
@@ -533,7 +581,7 @@ bool ConfigureShorebirdInterpreter(
       !PinInterpreterBase(settings)) {
     // Retain an invalid profile in Settings as well as rejecting this startup.
     // An inactive native app must never be used as an implicit fallback.
-    RefuseShorebirdConfiguration();
+    RefuseShorebirdConfiguration(policy->attempt());
     return false;
   }
   std::string active_path;
@@ -566,7 +614,7 @@ bool ConfigureShorebirdInterpreter(
       return false;
     }
   }
-  if (!host_ready || !AllowShorebirdOperation()) {
+  if (!host_ready || !AllowShorebirdOperation(policy->attempt())) {
     return false;
   }
   settings.shorebird_updater_configured = initialized;
@@ -578,18 +626,24 @@ bool ConfigureShorebirdInterpreter(
     if (!initialized ||
         !SelectPreparedInterpreterPatch(yaml, version, settings, *target)) {
       settings.shorebird_updater_configured = false;
-      RefuseShorebirdConfiguration();
+      RefuseShorebirdConfiguration(policy->attempt());
       return false;
     }
     return true;
   }
   if (initialized) {
-    active_path = FindLegacyPatch();
+    active_path = FindLegacyPatch(policy->attempt());
   }
+  if (!AllowShorebirdOperation(policy->attempt())) {
+    settings.shorebird_updater_configured = false;
+    return false;
+  }
+  BindInterpreterOperations(settings);
   settings.shorebird_interpreter_patch =
-      shorebird::SelectInterpreterPatchForProcess(
-          PinInterpreterPatch(CreateInterpreterPatchConfig(
-              yaml, version, active_path, base.get(), *target)));
+      shorebird::SelectInterpreterPatchForProcess(PinInterpreterPatch(
+          CreateInterpreterPatchConfig(yaml, version, active_path, base.get(),
+                                       *target),
+          policy->attempt()));
   return true;
 }
 
@@ -648,7 +702,9 @@ shorebird::StartupResult ConfigureShorebird(
   settings.shorebird_interpreter_replacement_base.reset();
   settings.shorebird_interpreter_begin_base = {};
   settings.shorebird_interpreter_base_identity.clear();
+  settings.shorebird_startup_attempt = policy.attempt();
   settings.shorebird_allow_interpreter_operations = {};
+  settings.shorebird_bind_interpreter_operations = {};
   settings.shorebird_commit_interpreter_source = {};
   settings.shorebird_mixed_patch_path.clear();
   if (!policy.admitted()) {
@@ -660,14 +716,13 @@ shorebird::StartupResult ConfigureShorebird(
     return StartupResult::kUnconfigured;
   }
 #endif
-  [[maybe_unused]] const bool requires_v2 =
-      RequireSelectionV2IfMarked(shorebird_yaml);
+  [[maybe_unused]] const bool requires_v2 = policy.requires_selection_v2();
 #if FML_OS_ANDROID
   if (requires_v2 && !ValidateAndroidNativeReleaseLibraryPaths(
                          settings.application_library_paths)) {
     FML_LOG(ERROR) << "V2 requires the unambiguous packaged original libapp.so";
     settings.shorebird_boot_refused = true;
-    return RefuseShorebirdConfiguration();
+    return RefuseShorebirdConfiguration(policy.attempt());
   }
 #endif
   auto shorebird_updater_dir_name = "shorebird_updater";
@@ -685,22 +740,23 @@ shorebird::StartupResult ConfigureShorebird(
   config.app_storage_dir = app_storage_dir;
   config.code_cache_dir = code_cache_dir;
   config.file_callbacks = ShorebirdFileCallbacks();
+  config.startup_attempt = policy.attempt();
   config.yaml_config = shorebird_yaml;
   config.max_native_image_bytes = max_native_image_bytes;
   if (!ConfigureSelectionV2(config, settings.assets_path, HostPlatform(),
                             ShorebirdHostArch(), compiled_scope_json)) {
     settings.shorebird_boot_refused = true;
-    return RefuseShorebirdConfiguration();
+    return RefuseShorebirdConfiguration(policy.attempt());
   }
 #if FML_OS_ANDROID && !SHOREBIRD_USE_INTERPRETER
   if (shorebird::Updater::Instance().SupportsPreparedBootSources() &&
       DartVM::IsRunningPrecompiledCode()) {
-    shorebird::Updater::Instance().RequirePreparedBootSource();
+    shorebird::Updater::Instance().RequirePreparedBootSource(policy.attempt());
     if (!ResolveNativePatchMaxBytes(shorebird_yaml, max_native_image_bytes,
                                     config.max_native_image_bytes)) {
       FML_LOG(ERROR) << "Invalid native_patch_max_bytes release configuration";
       settings.shorebird_boot_refused = true;
-      return RefuseShorebirdConfiguration();
+      return RefuseShorebirdConfiguration(policy.attempt());
     }
   }
 #endif
@@ -714,7 +770,7 @@ shorebird::StartupResult ConfigureShorebird(
   if ((base && !base->validation_error.empty()) ||
       !PinInterpreterBase(settings)) {
     settings.shorebird_boot_refused = true;
-    return RefuseShorebirdConfiguration();
+    return RefuseShorebirdConfiguration(policy.attempt());
   }
 #endif
 
@@ -723,6 +779,9 @@ shorebird::StartupResult ConfigureShorebird(
 #if SHOREBIRD_USE_INTERPRETER
   fml::RefPtr<const DartSnapshot> bundled_snapshot;
   establish_host = [&](const std::string&, uint8_t* fingerprint) {
+    if (!updater.AllowsStartupHost(policy.attempt())) {
+      return shorebird::HostReadiness::kConfigurationRefused;
+    }
     bundled_snapshot = PinBaseSnapshot(settings);
     if (!bundled_snapshot) {
       return shorebird::HostReadiness::kConfigurationRefused;
@@ -749,7 +808,7 @@ shorebird::StartupResult ConfigureShorebird(
   if (!bundled_snapshot) {
     settings.shorebird_boot_refused = true;
     settings.shorebird_updater_configured = false;
-    return RefuseShorebirdConfiguration();
+    return RefuseShorebirdConfiguration(policy.attempt());
   }
   {
     std::lock_guard<std::mutex> lock(vm_snapshot_mutex);
@@ -767,7 +826,7 @@ shorebird::StartupResult ConfigureShorebird(
             shorebird::InterpreterPatchTarget::kIOSArm64)) {
       settings.shorebird_boot_refused = true;
       settings.shorebird_updater_configured = false;
-      return RefuseShorebirdConfiguration();
+      return RefuseShorebirdConfiguration(policy.attempt());
     }
 #endif
 #if FML_OS_ANDROID
@@ -776,7 +835,15 @@ shorebird::StartupResult ConfigureShorebird(
     // Preserve release paths for BASE; the actual loader begins the source.
     return StartupResult::kAdmitted;
   }
-  std::string active_path = FindLegacyPatch();
+  std::string active_path = FindLegacyPatch(policy.attempt());
+#if FML_OS_IOS
+  if (!AllowShorebirdOperation(policy.attempt())) {
+    settings.shorebird_boot_refused = true;
+    settings.shorebird_updater_configured = false;
+    return StartupResult::kIncompatible;
+  }
+  BindInterpreterOperations(settings);
+#endif
   if (!active_path.empty()) {
     FML_LOG(INFO) << "Shorebird updater: active path: " << active_path;
 
@@ -800,11 +867,12 @@ shorebird::StartupResult ConfigureShorebird(
     // An encrypted artifact is JSON/bytecode data, never a native image. Keep
     // the reviewed base snapshot linked and install only before its main runs.
     settings.shorebird_interpreter_patch =
-        shorebird::SelectInterpreterPatchForProcess(
-            PinInterpreterPatch(CreateInterpreterPatchConfig(
+        shorebird::SelectInterpreterPatchForProcess(PinInterpreterPatch(
+            CreateInterpreterPatchConfig(
                 shorebird_yaml, config.release_version, active_path,
                 settings.shorebird_interpreter_replacement_base.get(),
-                shorebird::InterpreterPatchTarget::kIOSArm64)));
+                shorebird::InterpreterPatchTarget::kIOSArm64),
+            policy.attempt()));
 #elif SHOREBIRD_USE_INTERPRETER
     // Front-insert rather than clear. A linked patch carries only the code it
     // rewrote, and everything it linked against still executes out of the base
@@ -829,9 +897,10 @@ shorebird::StartupResult ConfigureShorebird(
   if (!settings.shorebird_interpreter_patch &&
       !settings.shorebird_interpreter_replacement_base) {
     settings.shorebird_commit_bundled_source =
-        [identity = settings.shorebird_interpreter_base_identity] {
-          return shorebird::Updater::Instance().CommitLoadSource(true,
-                                                                 identity);
+        [attempt = policy.attempt(),
+         identity = settings.shorebird_interpreter_base_identity] {
+          return shorebird::Updater::Instance().CommitStartupSource(
+              attempt, true, identity);
         };
   }
 #endif

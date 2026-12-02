@@ -288,50 +288,71 @@ HostReadiness VerifyMacOSShorebirdPackagedHost(
 #endif
 }
 
-bool ConfigureSignedNativeHost(const std::string& path, Settings& settings) {
+bool ConfigureSignedNativeHost(const std::string& path,
+                               const std::string& signed_identity,
+                               Settings& settings) {
 #if FML_OS_MACOSX && !FML_OS_IOS
   struct LoadedHost {
     std::string path;
-    std::string identity;
+    std::string signed_identity;
+    std::string source_identity;
     Settings snapshots;
   };
   static std::mutex native_host_mutex;
   static std::shared_ptr<const LoadedHost> native_host;
+  auto& updater = Updater::Instance();
+  const auto attempt = settings.shorebird_startup_attempt;
   auto use = [&](const LoadedHost& host) {
-    if (path != host.path ||
-        !Updater::Instance().CommitLoadSource(true, host.identity)) {
-      return false;
-    }
     settings.vm_snapshot_data = host.snapshots.vm_snapshot_data;
     settings.vm_snapshot_instr = host.snapshots.vm_snapshot_instr;
     settings.isolate_snapshot_data = host.snapshots.isolate_snapshot_data;
     settings.isolate_snapshot_instr = host.snapshots.isolate_snapshot_instr;
     settings.shorebird_strict_snapshot_callbacks = true;
-    return true;
   };
-  if (path.empty() || !Updater::Instance().DynamicOperationAllowed()) {
+  if (path.empty() || signed_identity.size() < 2 ||
+      signed_identity.size() > 33 || signed_identity.front() != 'M') {
+    return false;
+  }
+  std::shared_ptr<const LoadedHost> loaded;
+  {
+    std::lock_guard<std::mutex> lock(native_host_mutex);
+    loaded = native_host;
+  }
+  if (loaded) {
+    if (loaded->path != path || loaded->signed_identity != signed_identity ||
+        !updater.CommitStartupSource(attempt, true, loaded->source_identity)) {
+      return false;
+    }
+    use(*loaded);
+    return true;
+  }
+  auto observed = std::make_shared<LoadedHost>();
+  observed->path = path;
+  observed->signed_identity = signed_identity;
+  std::string mapped_identity;
+  // Stage the already verified Mach-O before committing the exact snapshots.
+  // The snapshot callbacks remain local until the updater grants that source.
+  if (!updater.AllowsStartupWork(attempt) ||
+      !PinHostSnapshots(path, observed->snapshots, mapped_identity) ||
+      mapped_identity.size() != 66) {
+    return false;
+  }
+  observed->source_identity = mapped_identity + signed_identity;
+  if (!updater.CommitStartupSource(attempt, true, observed->source_identity)) {
     return false;
   }
   {
     std::lock_guard<std::mutex> lock(native_host_mutex);
-    if (native_host) {
-      return use(*native_host);
+    if (!native_host) {
+      native_host = observed;
     }
+    loaded = native_host;
   }
-  auto observed = std::make_shared<LoadedHost>();
-  observed->path = path;
-  if (!Updater::Instance().DynamicOperationAllowed() ||
-      !PinHostSnapshots(path, observed->snapshots, observed->identity)) {
+  if (loaded->path != path || loaded->signed_identity != signed_identity ||
+      loaded->source_identity != observed->source_identity) {
     return false;
   }
-  std::lock_guard<std::mutex> lock(native_host_mutex);
-  if (native_host) {
-    return native_host->identity == observed->identity && use(*native_host);
-  }
-  if (!use(*observed)) {
-    return false;
-  }
-  native_host = std::move(observed);
+  use(*loaded);
   return true;
 #else
   return false;
@@ -339,7 +360,8 @@ bool ConfigureSignedNativeHost(const std::string& path, Settings& settings) {
 }
 
 bool ConfigureSignedInterpreterHost(const ShorebirdConfigArgs& args,
-                                    Settings& settings) {
+                                    Settings& settings,
+                                    bool has_asset_override) {
   if (!args.installed_policy) {
 #if FML_OS_MACOSX && !FML_OS_IOS && SHOREBIRD_SECURITY_HARDENED
     const auto paths = ResolveMacOSInterpreterPaths(
@@ -352,7 +374,8 @@ bool ConfigureSignedInterpreterHost(const ShorebirdConfigArgs& args,
 #endif
     auto admitted = args;
     admitted.installed_policy = &policy;
-    return ConfigureSignedInterpreterHost(admitted, settings);
+    return ConfigureSignedInterpreterHost(admitted, settings,
+                                          has_asset_override);
   }
   if (!args.installed_policy->admitted()) {
     return false;
@@ -360,7 +383,7 @@ bool ConfigureSignedInterpreterHost(const ShorebirdConfigArgs& args,
 #if FML_OS_MACOSX && !FML_OS_IOS && (FML_ARCH_CPU_ARM64 || FML_ARCH_CPU_X86_64)
   // Full replacement can execute only the reviewed, signed host's snapshot.
   // Reject user-supplied snapshot buffers, ELF data and command-line overrides.
-  if (!flutter::DartVM::IsRunningPrecompiledCode() ||
+  if (has_asset_override || !flutter::DartVM::IsRunningPrecompiledCode() ||
       args.release_app_library_path.empty() || settings.vm_snapshot_data ||
       settings.vm_snapshot_instr || settings.isolate_snapshot_data ||
       settings.isolate_snapshot_instr ||
@@ -370,7 +393,7 @@ bool ConfigureSignedInterpreterHost(const ShorebirdConfigArgs& args,
       !settings.isolate_snapshot_instr_path.empty() ||
       !settings.application_library_paths.empty() ||
       !settings.vmservice_snapshot_library_path.empty()) {
-    RefuseShorebirdConfiguration();
+    RefuseShorebirdConfiguration(args.installed_policy->attempt());
     return false;
   }
   Settings attempt = settings;
@@ -383,7 +406,7 @@ bool ConfigureSignedInterpreterHost(const ShorebirdConfigArgs& args,
       args.installed_policy->macos_resource() != resource ||
       (!args.assets_path.empty() &&
        CanonicalMacOSPath(args.assets_path) != paths.assets)) {
-    RefuseShorebirdConfiguration();
+    RefuseShorebirdConfiguration(args.installed_policy->attempt());
     return false;
   }
   packaged.release_app_library_path = paths.executable;
@@ -401,7 +424,9 @@ bool ConfigureSignedInterpreterHost(const ShorebirdConfigArgs& args,
     }
     attempt.shorebird_interpreter_base_identity += signed_identity;
 #endif
-    if (!PinHostSnapshots(packaged.release_app_library_path, attempt,
+    if (!Updater::Instance().AllowsStartupHost(
+            args.installed_policy->attempt()) ||
+        !PinHostSnapshots(packaged.release_app_library_path, attempt,
                           host_identity)) {
       return HostReadiness::kConfigurationRefused;
     }
@@ -418,7 +443,7 @@ bool ConfigureSignedInterpreterHost(const ShorebirdConfigArgs& args,
 #else
   // Never fall through on unsupported hosts to native ELF loading, JIT, or
   // an inactive application snapshot.
-  RefuseShorebirdConfiguration();
+  RefuseShorebirdConfiguration(args.installed_policy->attempt());
   return false;
 #endif
 }

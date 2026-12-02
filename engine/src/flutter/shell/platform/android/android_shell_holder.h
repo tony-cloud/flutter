@@ -80,7 +80,8 @@ class AndroidShellHolder {
       const std::string& libraryUrl,
       const std::string& initial_route,
       const std::vector<std::string>& entrypoint_args,
-      int64_t engine_id) const;
+      int64_t engine_id,
+      const Settings* startup_settings = nullptr) const;
 
   void Launch(std::unique_ptr<APKAssetProvider> apk_asset_provider,
               const std::string& entrypoint,

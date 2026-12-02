@@ -35,8 +35,11 @@ FlutterEngineResult InitializeWithShorebirdInterpreter(
 // bytecode settings. Rejects external AOT sources; no executable patch mapping
 // occurs.
 bool ConfigureSignedInterpreterHost(const ShorebirdConfigArgs& args,
-                                    Settings& settings);
-bool ConfigureSignedNativeHost(const std::string& path, Settings& settings);
+                                    Settings& settings,
+                                    bool has_asset_override = false);
+bool ConfigureSignedNativeHost(const std::string& path,
+                               const std::string& signed_identity,
+                               Settings& settings);
 
 struct MacOSShorebirdPackagedPaths {
   std::string executable;

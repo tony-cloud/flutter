@@ -585,7 +585,8 @@ bool RuntimeController::LaunchRootIsolate(
 #if FML_OS_MACOSX
   if (!strong_root_isolate && attempting_interpreter_patch &&
       shorebird::RejectInterpreterPatchForProcess(
-          settings.shorebird_launch_failure_callback)) {
+          settings.shorebird_launch_failure_callback,
+          settings.shorebird_allow_interpreter_operations)) {
     // The rejected transient group has shut down before this call. Recreate
     // all base state; never continue in a group the bytecode loader touched.
     Settings base_settings(settings);

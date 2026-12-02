@@ -109,21 +109,7 @@ void RegisterCodecsWithSkia() {
 // that cause shell initialization failures will still lead to some of their
 // settings being applied.
 void PerformInitializationTasks(Settings& settings) {
-#if SHOREBIRD_SECURITY_HARDENED
-  if (settings.shorebird_updater_configured) {
-#endif
-    settings.shorebird_launch_success_callback = [] {
-      shorebird::Updater::Instance().ReportLaunchSuccess();
-    };
-    settings.shorebird_launch_failure_callback = [] {
-      shorebird::Updater::Instance().ReportLaunchFailure();
-    };
-    settings.shorebird_launch_deferred_callback = [](const std::string& path) {
-      return shorebird::Updater::Instance().ReportLaunchDeferred(path);
-    };
-#if SHOREBIRD_SECURITY_HARDENED
-  }
-#endif
+  shorebird::Updater::BindLaunchCallbacks(settings);
 
   {
     fml::LogSettings log_settings;
@@ -220,21 +206,43 @@ bool ValidateViewportMetrics(const ViewportMetrics& metrics) {
 
 }  // namespace
 
-std::pair<DartVMRef, fml::RefPtr<const DartSnapshot>>
+std::optional<std::pair<DartVMRef, fml::RefPtr<const DartSnapshot>>>
 Shell::InferVmInitDataFromSettings(Settings& settings) {
+  auto& updater = shorebird::Updater::Instance();
+  const auto& attempt = settings.shorebird_startup_attempt;
+  const bool checked = shorebird::Updater::IsCheckedStartup(attempt);
+  if (settings.shorebird_boot_refused ||
+      (settings.shorebird_updater_configured && !checked &&
+       updater.EnforcesInstalledPolicy()) ||
+      (checked && !updater.AllowsStartupWork(attempt) &&
+       !updater.CanReportStartup(attempt))) {
+    return std::nullopt;
+  }
   // Always use the `vm_snapshot` and `isolate_snapshot` provided by the
   // settings to launch the VM.  If the VM is already running, the snapshot
   // arguments are ignored.
+  const bool require_snapshots =
+      DartVM::IsRunningPrecompiledCode() &&
+      (settings.shorebird_strict_snapshot_callbacks || checked);
   auto vm_snapshot = DartSnapshot::VMSnapshotFromSettings(settings);
+  if (require_snapshots && !vm_snapshot) {
+    return std::nullopt;
+  }
   auto isolate_snapshot = DartSnapshot::IsolateSnapshotFromSettings(settings);
+  if (require_snapshots && !isolate_snapshot) {
+    return std::nullopt;
+  }
   auto vm = DartVMRef::Create(settings, vm_snapshot, isolate_snapshot);
+  if (!vm) {
+    return std::nullopt;
+  }
 
   // If the settings did not specify an `isolate_snapshot`, fall back to the
   // one the VM was launched with.
   if (!isolate_snapshot) {
     isolate_snapshot = vm->GetVMData()->GetIsolateSnapshot();
   }
-  return {std::move(vm), isolate_snapshot};
+  return std::make_pair(std::move(vm), std::move(isolate_snapshot));
 }
 
 std::unique_ptr<Shell> Shell::Create(
@@ -249,7 +257,14 @@ std::unique_ptr<Shell> Shell::Create(
 
   TRACE_EVENT0("flutter", "Shell::Create");
 
-  auto [vm, isolate_snapshot] = InferVmInitDataFromSettings(settings);
+  auto snapshots = InferVmInitDataFromSettings(settings);
+  if (!snapshots) {
+    if (settings.shorebird_launch_failure_callback) {
+      settings.shorebird_launch_failure_callback();
+    }
+    return nullptr;
+  }
+  auto& [vm, isolate_snapshot] = *snapshots;
   auto resource_cache_limit_calculator =
       std::make_shared<ResourceCacheLimitCalculator>(
           settings.resource_cache_max_bytes_threshold);
@@ -710,7 +725,8 @@ std::unique_ptr<Shell> Shell::Spawn(
     RunConfiguration run_configuration,
     const std::string& initial_route,
     const CreateCallback<PlatformView>& on_create_platform_view,
-    const CreateCallback<Rasterizer>& on_create_rasterizer) const {
+    const CreateCallback<Rasterizer>& on_create_rasterizer,
+    const Settings* startup_settings) const {
   FML_DCHECK(task_runners_.IsValid());
 
   if (settings_.merged_platform_ui_thread ==
@@ -728,9 +744,31 @@ std::unique_ptr<Shell> Shell::Spawn(
       fml::SyncSwitch::Handlers()
           .SetIfFalse([&is_gpu_disabled] { is_gpu_disabled = false; })
           .SetIfTrue([&is_gpu_disabled] { is_gpu_disabled = true; }));
+  using shorebird::Updater;
+  const bool checked =
+      Updater::IsCheckedStartup(settings_.shorebird_startup_attempt) ||
+      (startup_settings &&
+       Updater::IsCheckedStartup(startup_settings->shorebird_startup_attempt));
+  if (startup_settings && startup_settings->shorebird_boot_refused) {
+    return nullptr;
+  }
+  auto child_settings =
+      checked && startup_settings ? *startup_settings : settings_;
+  if (checked && !child_settings.shorebird_updater_configured &&
+      !child_settings.shorebird_commit_bundled_source) {
+    return nullptr;
+  }
+  if (checked && child_settings.shorebird_updater_configured) {
+    if (!Updater::Instance().ReuseStartupSource(
+            settings_.shorebird_startup_attempt,
+            child_settings.shorebird_startup_attempt)) {
+      return nullptr;
+    }
+    child_settings.shorebird_reusing_committed_group = true;
+  }
   std::unique_ptr<Shell> result = CreateWithSnapshot(
       PlatformData{}, task_runners_, rasterizer_->GetRasterThreadMerger(),
-      io_manager_, resource_cache_limit_calculator_, GetSettings(), vm_,
+      io_manager_, resource_cache_limit_calculator_, child_settings, vm_,
       vm_->GetVMData()->GetIsolateSnapshot(), on_create_platform_view,
       on_create_rasterizer,
       [engine = this->engine_.get(), initial_route](
@@ -756,7 +794,9 @@ std::unique_ptr<Shell> Shell::Spawn(
             /*gpu_disabled_switch=*/is_gpu_disabled_sync_switch);
       },
       is_gpu_disabled);
-  result->RunEngine(std::move(run_configuration));
+  if (result) {
+    result->RunEngine(std::move(run_configuration));
+  }
   return result;
 }
 

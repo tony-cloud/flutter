@@ -2218,13 +2218,10 @@ FlutterEngineResult InitializeEngine(
   }
 
   flutter::Settings settings = flutter::SettingsFromCommandLine(command_line);
+  bool has_shorebird_asset_override = false;
 #if FML_OS_MACOSX && !FML_OS_IOS && SHOREBIRD_SECURITY_HARDENED
-  if (shorebird_args && !settings.assets_path.empty()) {
-    flutter::RefuseShorebirdConfiguration();
-    return LOG_EMBEDDER_ERROR(
-        kInvalidArguments,
-        "Signed interpreter assets must come from the application bundle.");
-  }
+  has_shorebird_asset_override =
+      shorebird_args && !settings.assets_path.empty();
 #endif
 
   if (SAFE_ACCESS(args, aot_data, nullptr)) {
@@ -2248,8 +2245,9 @@ FlutterEngineResult InitializeEngine(
 
   settings.icu_data_path = icu_data_path;
   settings.assets_path = args->assets_path;
-  if (shorebird_args && !flutter::shorebird::ConfigureSignedInterpreterHost(
-                            *shorebird_args, settings)) {
+  if (shorebird_args &&
+      !flutter::shorebird::ConfigureSignedInterpreterHost(
+          *shorebird_args, settings, has_shorebird_asset_override)) {
     return LOG_EMBEDDER_ERROR(
         kInvalidArguments, "Invalid or unsupported signed interpreter host.");
   }

@@ -168,6 +168,17 @@ TEST(AndroidShellHolder, Create) {
   holder->GetPlatformView()->NotifyCreated(window);
 }
 
+TEST(AndroidShellHolder, RefusedShellCreationLeavesHolderInvalid) {
+  Settings settings;
+  settings.shorebird_boot_refused = true;
+  auto jni = std::make_shared<MockPlatformViewAndroidJNI>();
+  auto holder = std::make_unique<AndroidShellHolder>(
+      settings, jni, AndroidRenderingAPI::kImpellerOpenGLES);
+
+  EXPECT_FALSE(holder->IsValid());
+  EXPECT_EQ(holder->GetShellForTesting(), nullptr);
+}
+
 TEST(AndroidShellHolder, HandlePlatformMessage) {
   Settings settings;
   settings.enable_software_rendering = false;

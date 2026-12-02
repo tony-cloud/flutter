@@ -398,9 +398,11 @@ bool CommitInterpreterSourceForProcess(const InterpreterPatchConfig* expected,
 }
 
 bool RejectInterpreterPatchForProcess(
-    const std::function<void()>& report_outcome) {
+    const std::function<void()>& report_outcome,
+    const std::function<bool()>& allow_rejection) {
   std::lock_guard<std::mutex> lock(provider_mutex);
-  if (committed_source_failed || (source_committed && process_patch)) {
+  if (committed_source_failed || (source_committed && process_patch) ||
+      (allow_rejection && !allow_rejection())) {
     return false;
   }
   if (boot_selected && !process_patch) {
@@ -421,12 +423,17 @@ bool RejectInterpreterPatchForProcess(
 
 void CompleteInterpreterMainForProcess(
     bool succeeded,
-    const std::function<void()>& report_outcome) {
+    const std::function<void()>& report_outcome,
+    const std::function<bool(bool)>& report_checked_outcome) {
   std::lock_guard<std::mutex> lock(provider_mutex);
   // Order actual-main completion with rejection too. A later loader failure
   // cannot claim the updater's outcome before this main's success report.
   // Later reports retain the updater's once-only outcome/update-thread guards.
-  if (report_outcome) {
+  if (report_checked_outcome) {
+    if (!report_checked_outcome(succeeded)) {
+      return;
+    }
+  } else if (report_outcome) {
     report_outcome();
   }
   if (main_completed) {

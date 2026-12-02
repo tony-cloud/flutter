@@ -194,7 +194,9 @@ class EngineContext {
       Settings settings,                //
       const TaskRunners& task_runners,  //
       std::unique_ptr<Animator> animator) {
-    auto [vm, isolate_snapshot] = Shell::InferVmInitDataFromSettings(settings);
+    auto snapshots = Shell::InferVmInitDataFromSettings(settings);
+    FML_CHECK(snapshots);
+    auto& [vm, isolate_snapshot] = *snapshots;
     FML_CHECK(vm) << "Must be able to initialize the VM.";
     // Construct the class with `new` because `make_unique` has no access to the
     // private constructor.

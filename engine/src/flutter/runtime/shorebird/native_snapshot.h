@@ -23,7 +23,7 @@ namespace flutter::shorebird {
 bool ResolvePreparedAndroidSnapshot(
     std::shared_ptr<const fml::Mapping>& data,
     std::shared_ptr<const fml::Mapping>& instructions,
-    const std::function<bool()>& commit_base);
+    const Settings& settings);
 bool ConfigureAndroidBundledSnapshot(Settings& settings,
                                      const std::string& installed_path,
                                      bool recovery);

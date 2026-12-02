@@ -164,6 +164,8 @@ AndroidShellHolder::AndroidShellHolder(
       );
 
   if (shell_) {
+    platform_view_ = weak_platform_view;
+    FML_DCHECK(platform_view_);
     shell_->GetDartVM()->GetConcurrentMessageLoop()->PostTaskToAllWorkers([]() {
       if (::setpriority(PRIO_PROCESS, gettid(), 1) != 0) {
         FML_LOG(ERROR) << "Failed to set Workers task runner priority";
@@ -178,8 +180,6 @@ AndroidShellHolder::AndroidShellHolder(
     FML_DLOG(INFO) << "Registered Android SDK image decoder (API level 28+)";
   }
 
-  platform_view_ = weak_platform_view;
-  FML_DCHECK(platform_view_);
   is_valid_ = shell_ != nullptr;
 }
 
@@ -225,7 +225,8 @@ std::unique_ptr<AndroidShellHolder> AndroidShellHolder::Spawn(
     const std::string& libraryUrl,
     const std::string& initial_route,
     const std::vector<std::string>& entrypoint_args,
-    int64_t engine_id) const {
+    int64_t engine_id,
+    const Settings* startup_settings) const {
   FML_DCHECK(shell_ && shell_->IsSetup())
       << "A new Shell can only be spawned "
          "if the current Shell is properly constructed";
@@ -274,14 +275,17 @@ std::unique_ptr<AndroidShellHolder> AndroidShellHolder::Spawn(
   }
   config->SetEngineId(engine_id);
 
-  std::unique_ptr<flutter::Shell> shell =
-      shell_->Spawn(std::move(config.value()), initial_route,
-                    on_create_platform_view, on_create_rasterizer);
+  std::unique_ptr<flutter::Shell> shell = shell_->Spawn(
+      std::move(config.value()), initial_route, on_create_platform_view,
+      on_create_rasterizer, startup_settings);
+  if (!shell) {
+    return nullptr;
+  }
 
   return std::unique_ptr<AndroidShellHolder>(new AndroidShellHolder(
-      GetSettings(), jni_facade, thread_host_, std::move(shell),
-      apk_asset_provider_->Clone(), weak_platform_view,
-      android_context->RenderingApi()));
+      startup_settings ? *startup_settings : GetSettings(), jni_facade,
+      thread_host_, std::move(shell), apk_asset_provider_->Clone(),
+      weak_platform_view, android_context->RenderingApi()));
 }
 
 void AndroidShellHolder::Launch(

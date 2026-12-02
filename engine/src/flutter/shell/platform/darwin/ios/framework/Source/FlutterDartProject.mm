@@ -499,11 +499,10 @@ flutter::Settings FLTDefaultSettingsForBundle(NSBundle* bundle, NSProcessInfo* p
   if (!policy.admitted()) {
     return settings;
   }
-  flutter::RequireSelectionV2IfMarked(policy.bytes());
   if (CanonicalPath(@(settings.assets_path.c_str())) != bundledAssets ||
       !FLTPrepareShorebirdPackagedHost(settings, application.bundlePath,
                                        dartBundle.executablePath)) {
-    flutter::RefuseShorebirdConfiguration();
+    flutter::RefuseShorebirdConfiguration(policy.attempt());
     return settings;
   }
   settings.assets_path = bundledAssets;

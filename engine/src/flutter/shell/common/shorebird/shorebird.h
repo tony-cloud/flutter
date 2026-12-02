@@ -34,6 +34,8 @@ class InstalledShorebirdPolicy {
   bool admitted() const {
     return result_ == shorebird::StartupResult::kAdmitted;
   }
+  const shorebird::CheckedStartupAttempt& attempt() const { return attempt_; }
+  bool requires_selection_v2() const { return requires_selection_v2_; }
   const std::optional<shorebird::MacOSPolicyResource>& macos_resource() const {
     return macos_resource_;
   }
@@ -42,23 +44,28 @@ class InstalledShorebirdPolicy {
   const std::string bytes_;
   const std::optional<shorebird::MacOSPolicyResource> macos_resource_;
   const shorebird::StartupResult result_;
+  const shorebird::CheckedStartupAttempt attempt_;
+  bool requires_selection_v2_ = false;
 };
 
 constexpr size_t kMaxInstalledShorebirdYamlBytes = 1024 * 1024;
 std::string ReadInstalledShorebirdYaml(const std::string& path);
-shorebird::StartupResult RefuseShorebirdConfiguration();
+shorebird::StartupResult RefuseShorebirdConfiguration(
+    const shorebird::CheckedStartupAttempt& attempt);
 
 // The first-party embedders call the public Initialize proc synchronously.
 // Only their admitted attempt may enable updater accounting in its Settings.
 class ScopedShorebirdLaunch {
  public:
   explicit ScopedShorebirdLaunch(bool configured,
+                                 shorebird::CheckedStartupAttempt attempt,
                                  const Settings* native_snapshot = nullptr);
   ~ScopedShorebirdLaunch();
   static void Apply(Settings& settings);
 
  private:
   const bool previous_;
+  const shorebird::CheckedStartupAttempt previous_attempt_;
   const Settings* const previous_native_snapshot_;
 };
 
@@ -135,9 +142,8 @@ CreateInterpreterPatchConfig(
     const shorebird::InterpreterReplacementBaseConfig* base,
     shorebird::InterpreterPatchTarget target);
 
-// Detect and latch the protocol before any platform metadata/path operation can
-// fail. Invalid or duplicate markers require v2 too and cannot downgrade.
-bool RequireSelectionV2IfMarked(const std::string& compiled_yaml);
+// Invalid or duplicate compiled markers also require checked v2 selection.
+bool SelectionV2IsMarked(const std::string& compiled_yaml);
 std::string ShorebirdHostArch();
 std::string ReleaseScopeAssetName(const std::string& platform,
                                   const std::string& arch);

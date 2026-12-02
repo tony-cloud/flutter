@@ -15,7 +15,11 @@
 #include <vector>
 
 namespace flutter {
+struct Settings;
 namespace shorebird {
+
+class CheckedStartupState;
+using CheckedStartupAttempt = std::shared_ptr<CheckedStartupState>;
 
 /// File callbacks for iOS patch loading.
 /// Mirrors the FileCallbacks struct from the Rust updater.
@@ -96,6 +100,7 @@ struct AppConfig {
   /// YAML configuration from shorebird.yaml.
   std::string yaml_config;
   std::optional<MacOSPolicyResource> macos_resource;
+  CheckedStartupAttempt startup_attempt;
 
   // Compiled release scope plus an independent stream over the ORIGINAL
   // interpreter bytecode. Native Mach-O snapshot callbacks are not bytecode.
@@ -222,6 +227,24 @@ class Updater {
     return AdmitInstalledYaml(yaml);
   }
   virtual bool DynamicOperationAllowed() const { return true; }
+  static CheckedStartupAttempt NewStartupAttempt();
+  static bool IsCheckedStartup(const CheckedStartupAttempt& attempt);
+  void TrackRawAdmission(const CheckedStartupAttempt& attempt,
+                         StartupResult result);
+  // The private host-readiness callback runs while its attempt is pending.
+  bool AllowsStartupHost(const CheckedStartupAttempt& attempt) const;
+  bool AllowsStartupWork(const CheckedStartupAttempt& attempt) const;
+  // A later ordinary refusal leaves the confirmed engine's result reportable.
+  bool CanReportStartup(const CheckedStartupAttempt& attempt) const;
+  void RefuseStartup(const CheckedStartupAttempt& attempt);
+  bool CommitStartupSource(const CheckedStartupAttempt& attempt,
+                           bool bundled_base,
+                           const std::string& identity,
+                           bool independently_proven_base = false);
+  bool CommitBundledRecoverySource(const std::string& identity);
+  bool ReuseStartupSource(const CheckedStartupAttempt& previous,
+                          const CheckedStartupAttempt& attempt);
+  static void BindLaunchCallbacks(Settings& settings);
   virtual bool ValidatePatchSource(const std::string& identity) const {
     return true;
   }
@@ -237,10 +260,8 @@ class Updater {
       const AppConfig& config,
       const EstablishShorebirdHost& establish_host = {});
 
-  /// Initialize the updater with configuration. Remembers a success so
-  /// `ReportLaunchSuccess` knows whether it may start the update thread; a
-  /// later failed call (add-to-app calls this once per engine) does not
-  /// forget an earlier success.
+  /// Initialize the updater with configuration. Checked startup retains the
+  /// caller's own admission handle through loading and launch reporting.
   /// @param config Configuration containing release version, paths, and
   /// callbacks
   /// @return true if initialization succeeded
@@ -255,12 +276,16 @@ class Updater {
 
   // Require checked selection before native configuration parsing/init.
   virtual bool SupportsPreparedBootSources() const { return false; }
-  void RequirePreparedBootSource();
-  void RequireSelectionV2();
+  void RequireCheckedStartup(const CheckedStartupAttempt& attempt);
+  void RequirePreparedBootSource(const CheckedStartupAttempt& attempt);
+  void RequireSelectionV2(const CheckedStartupAttempt& attempt);
   bool RequiresSelectionV2() const;
   bool UsesPreparedBootSource() const;
   virtual std::unique_ptr<PreparedBootSource> PrepareBootSource();
-  bool BeginBootSource(uint64_t selection_id);
+  std::unique_ptr<PreparedBootSource> PrepareStartupSource(
+      const CheckedStartupAttempt& attempt);
+  bool BeginBootSource(uint64_t selection_id,
+                       const CheckedStartupAttempt& attempt);
   // Opaque loader failures are retryable; they never condemn signed bytes.
   bool AbortBootSource(uint64_t selection_id);
   bool AbortInvalidBootSource(uint64_t selection_id);
@@ -268,6 +293,7 @@ class Updater {
   /// successful bookkeeping begins the new BASE token before its loader.
   /// Failed bookkeeping permits bundled code only and suppresses success.
   bool LoadPreparedBootSource(
+      const CheckedStartupAttempt& attempt,
       const std::function<bool(PreparedBootSource&)>& load_patch,
       const std::function<bool()>& load_base);
 
@@ -275,12 +301,13 @@ class Updater {
   // process, and later calls are silently ignored. `ReportLaunchSuccess`
   // still attempts the update-thread start on every call, which carries its
   // own guard. See the class comment.
-  void ReportLaunchStart();
-  void ReportLaunchSuccess();
-  void ReportLaunchFailure();
+  void ReportLaunchStart(const CheckedStartupAttempt& attempt = {});
+  bool ReportLaunchSuccess(const CheckedStartupAttempt& attempt = {});
+  bool ReportLaunchFailure(const CheckedStartupAttempt& attempt = {});
   // A typed key refusal freezes BASE for this process, retaining the encrypted
   // candidate for a fresh process. False suppresses updates after I/O failure.
-  bool ReportLaunchDeferred(const std::string& expected_patch_path);
+  bool ReportLaunchDeferred(const std::string& expected_patch_path,
+                            const CheckedStartupAttempt& attempt = {});
 
   // Update checking
   virtual bool ShouldAutoUpdate() = 0;
@@ -303,6 +330,9 @@ class Updater {
 
   // Subclass hooks — called by the public guarded methods above.
   virtual bool DoInit(const AppConfig& config) = 0;
+  virtual bool StartupIntegrityOpen() const {
+    return DynamicOperationAllowed();
+  }
   virtual bool DoInitWithHost(const AppConfig& config,
                               const EstablishShorebirdHost& establish_host);
   virtual StartupResult InitFailureResult() const;
@@ -319,21 +349,26 @@ class Updater {
  private:
   // Starts the update thread at most once per process, if the updater is
   // configured and auto-update is on. Called from `ReportLaunchSuccess`.
-  void MaybeStartUpdateThread();
+  void MaybeStartUpdateThread(const CheckedStartupAttempt& attempt);
+  StartupResult FinishCheckedStartup(const CheckedStartupAttempt& attempt,
+                                     StartupResult result);
+  bool IsCurrentAdmitted(const CheckedStartupAttempt& attempt) const;
+  void ArmCheckedStartup(const CheckedStartupAttempt& attempt, bool refused);
 
   static std::unique_ptr<Updater> instance_;
   static std::mutex instance_mutex_;
   static std::mutex prepared_load_mutex_;
   static std::atomic<uint64_t> loaded_selection_id_;
+  static std::mutex startup_mutex_;
+  static CheckedStartupAttempt current_startup_;
 
   // Once-per-process guards for launch lifecycle.
   static std::atomic<bool> prepared_sources_;
   static std::atomic<bool> selection_v2_required_;
-  static std::atomic<bool> prepared_configuration_failed_;
-  static std::atomic<bool> prepared_initialized_;
   static std::atomic<bool> prepared_recovery_failed_;
   static std::atomic<bool> launch_started_;
   static std::atomic<bool> launch_completed_;
+  static std::atomic<bool> launch_report_finished_;
   // Whether any `Init` succeeded; the update thread needs a configured
   // updater. Latched, never cleared outside tests.
   static std::atomic<bool> initialized_;
@@ -377,6 +412,7 @@ class RealUpdater : public Updater {
       const std::string& yaml,
       const MacOSPolicyResource& resource) override;
   bool DynamicOperationAllowed() const override;
+  bool StartupIntegrityOpen() const override;
   bool ValidatePatchSource(const std::string& identity) const override;
   bool RejectStagedPatch(const std::string& identity) override;
 #if SHOREBIRD_SECURITY_HARDENED

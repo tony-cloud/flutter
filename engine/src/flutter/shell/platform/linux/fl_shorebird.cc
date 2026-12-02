@@ -17,14 +17,18 @@ namespace flutter {
 gboolean SetUpShorebird(const char* assets_path,
                         const char* original_aot_path,
                         std::string& patch_path) {
-  return SetUpShorebirdForStartup(assets_path, original_aot_path, patch_path) ==
+  shorebird::CheckedStartupAttempt attempt;
+  return SetUpShorebirdForStartup(assets_path, original_aot_path, patch_path,
+                                  attempt) ==
          shorebird::StartupResult::kAdmitted;
 }
 
-shorebird::StartupResult SetUpShorebirdForStartup(const char* assets_path,
-                                                  const char* original_aot_path,
-                                                  std::string& patch_path,
-                                                  bool* development_fixture) {
+shorebird::StartupResult SetUpShorebirdForStartup(
+    const char* assets_path,
+    const char* original_aot_path,
+    std::string& patch_path,
+    shorebird::CheckedStartupAttempt& attempt,
+    bool* development_fixture) {
   patch_path.clear();
   if (development_fixture) {
     *development_fixture = false;
@@ -40,24 +44,24 @@ shorebird::StartupResult SetUpShorebirdForStartup(const char* assets_path,
       yaml_path, original_aot_path ? original_aot_path : "", scope_path);
 #endif
   const InstalledShorebirdPolicy policy(ReadInstalledShorebirdYaml(yaml_path));
+  attempt = policy.attempt();
   if (!policy.admitted()) {
     return policy.result();
   }
-  RequireSelectionV2IfMarked(policy.bytes());
 #if !SHOREBIRD_SECURITY_HARDENED
   if (policy.bytes().empty()) {
     return shorebird::StartupResult::kUnconfigured;
   }
 #endif
   if (!original_aot_path || !*original_aot_path) {
-    return RefuseShorebirdConfiguration();
+    return RefuseShorebirdConfiguration(attempt);
   }
   std::string code_cache_path =
       fml::paths::JoinPaths({g_get_home_dir(), ".shorebird_cache"});
   auto version_json_path = fml::paths::JoinPaths({assets, "version.json"});
   std::ifstream input(version_json_path);
   if (!input) {
-    return RefuseShorebirdConfiguration();
+    return RefuseShorebirdConfiguration(attempt);
   }
   std::string json_contents{std::istreambuf_iterator<char>(input),
                             std::istreambuf_iterator<char>()};
@@ -66,13 +70,13 @@ shorebird::StartupResult SetUpShorebirdForStartup(const char* assets_path,
   json_doc.Parse(json_contents.c_str());
   if (json_doc.HasParseError()) {
     // Could not parse version file, aborting.
-    return RefuseShorebirdConfiguration();
+    return RefuseShorebirdConfiguration(attempt);
   }
 
   if (!json_doc.IsObject() || !json_doc.HasMember("version") ||
       !json_doc["version"].IsString() || !json_doc.HasMember("build_number") ||
       !json_doc["build_number"].IsString())
-    return RefuseShorebirdConfiguration();
+    return RefuseShorebirdConfiguration(attempt);
   const auto version_map = json_doc.GetObject();
   ReleaseVersion release_version{version_map["version"].GetString(),
                                  version_map["build_number"].GetString()};
@@ -91,6 +95,7 @@ shorebird::StartupResult SetUpShorebirdForStartup(const char* assets_path,
 
 bool LoadLinuxBundledAot(const char* original_aot_path,
                          shorebird::StartupResult startup,
+                         const shorebird::CheckedStartupAttempt& attempt,
                          bool development_fixture,
                          const std::function<bool(int)>& load_fd) {
   using shorebird::StartupResult;
@@ -123,12 +128,18 @@ bool LoadLinuxBundledAot(const char* original_aot_path,
   const auto identity = shorebird::ImageSourceIdentity('B', image) + ":" +
                         std::to_string(installed.st_dev) + ":" +
                         std::to_string(installed.st_ino);
+  auto& updater = shorebird::Updater::Instance();
+  const bool recovery = startup == StartupResult::kIntegrityRefused;
   if (!image.GetMapping() ||
-      !shorebird::Updater::Instance().CommitLoadSource(
-          true, identity, startup == StartupResult::kIntegrityRefused)) {
+      !(recovery ? updater.CommitBundledRecoverySource(identity)
+                 : updater.CommitStartupSource(attempt, true, identity))) {
     return false;
   }
-  return load_fd(fd.release());
+  const bool loaded = load_fd(fd.release());
+  if (!loaded && !recovery) {
+    updater.ReportLaunchFailure(attempt);
+  }
+  return loaded;
 }
 
 }  // namespace flutter

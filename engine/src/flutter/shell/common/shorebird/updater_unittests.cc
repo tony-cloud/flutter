@@ -5,9 +5,12 @@
 #include "flutter/shell/common/shorebird/updater.h"
 
 #include <algorithm>
+#include <condition_variable>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include "flutter/common/settings.h"
 #include "flutter/fml/build_config.h"
 #if !FML_OS_WIN
 #include <fcntl.h>
@@ -156,6 +159,7 @@ class PreparedUpdaterTest : public ::testing::Test {
     Updater::SetInstanceForTesting(std::move(updater));
     AppConfig config = {};
     config.max_native_image_bytes = 1024;
+    attempt_ = config.startup_attempt = Updater::NewStartupAttempt();
     ASSERT_TRUE(updater_->Init(config));
   }
   void TearDown() override {
@@ -164,6 +168,7 @@ class PreparedUpdaterTest : public ::testing::Test {
   }
   bool Load(bool patch_succeeds) {
     return updater_->LoadPreparedBootSource(
+        attempt_,
         [this, patch_succeeds](PreparedBootSource& source) {
           EXPECT_EQ(source.patch_number(), 7u);
           updater_->events.push_back("load:patch");
@@ -175,39 +180,40 @@ class PreparedUpdaterTest : public ::testing::Test {
         });
   }
   PreparedUpdater* updater_;
+  CheckedStartupAttempt attempt_;
 };
 
 TEST_F(PreparedUpdaterTest, KeyRefusalAbortsSameTokenAndAllowsFreshBase) {
-  ASSERT_TRUE(updater_->BeginBootSource(1));
-  EXPECT_TRUE(updater_->ReportLaunchDeferred("patch.so"));
+  ASSERT_TRUE(updater_->BeginBootSource(1, attempt_));
+  EXPECT_TRUE(updater_->ReportLaunchDeferred("patch.so", attempt_));
   EXPECT_EQ(updater_->launch_deferred_count(), 0);
   EXPECT_EQ(updater_->events,
             (std::vector<std::string>{"begin:1", "prepare", "abort:1"}));
-  auto base = updater_->PrepareBootSource();
+  auto base = updater_->PrepareStartupSource(attempt_);
   ASSERT_NE(base, nullptr);
   EXPECT_EQ(base->kind(), PreparedBootSource::Kind::kBase);
-  EXPECT_TRUE(updater_->BeginBootSource(base->selection_id()));
-  updater_->ReportLaunchFailure();
+  EXPECT_TRUE(updater_->BeginBootSource(base->selection_id(), attempt_));
+  updater_->ReportLaunchFailure(attempt_);
   EXPECT_EQ(updater_->launch_failure_count(), 0);
 }
 TEST_F(PreparedUpdaterTest, KeyRefusalCannotAbortAnotherSelectedPath) {
-  EXPECT_FALSE(updater_->ReportLaunchDeferred("another-patch.so"));
+  EXPECT_FALSE(updater_->ReportLaunchDeferred("another-patch.so", attempt_));
   EXPECT_TRUE(updater_->patch);
   EXPECT_EQ(updater_->events, (std::vector<std::string>{"prepare"}));
   updater_->set_should_auto_update(true);
-  updater_->ReportLaunchSuccess();
+  updater_->ReportLaunchSuccess(attempt_);
   EXPECT_EQ(updater_->start_update_thread_count(), 0);
 }
 TEST_F(PreparedUpdaterTest, FailedKeyAbortSuppressesFurtherUpdates) {
   updater_->abort_result = false;
-  EXPECT_FALSE(updater_->ReportLaunchDeferred("patch.so"));
+  EXPECT_FALSE(updater_->ReportLaunchDeferred("patch.so", attempt_));
   updater_->set_should_auto_update(true);
-  updater_->ReportLaunchSuccess();
+  updater_->ReportLaunchSuccess(attempt_);
   EXPECT_EQ(updater_->start_update_thread_count(), 0);
 }
 
 TEST_F(PreparedUpdaterTest, BeginsBeforeTheLoaderAndDoesNotStartLegacyBoot) {
-  updater_->ReportLaunchStart();
+  updater_->ReportLaunchStart(attempt_);
   EXPECT_EQ(updater_->launch_start_count(), 0);
   ASSERT_TRUE(Load(true));
   EXPECT_EQ(updater_->events,
@@ -245,7 +251,7 @@ TEST_F(PreparedUpdaterTest,
                                   "prepare", "begin:1", "load:patch", "abort:1",
                                   "prepare", "begin:2", "load:base"}));
   EXPECT_EQ(updater_->launch_failure_count(), 0);
-  updater_->ReportLaunchSuccess();
+  updater_->ReportLaunchSuccess(attempt_);
   EXPECT_EQ(updater_->launch_success_count(), 1);
 }
 
@@ -257,12 +263,47 @@ TEST_F(PreparedUpdaterTest, StaleSelectionNeverReachesTheCandidateLoader) {
                                       "begin:2", "load:base"}));
 }
 
-TEST_F(PreparedUpdaterTest, FailedRequiredConfigurationCannotStartImplicitly) {
-  updater_->RequirePreparedBootSource();
-  updater_->ReportLaunchStart();
+TEST_F(PreparedUpdaterTest, RequiredConfigurationCannotStartImplicitly) {
+  updater_->RequirePreparedBootSource(Updater::NewStartupAttempt());
+  updater_->ReportLaunchStart(attempt_);
   EXPECT_FALSE(Load(true));
   EXPECT_EQ(updater_->launch_start_count(), 0);
   EXPECT_TRUE(updater_->events.empty());
+}
+
+TEST_F(PreparedUpdaterTest, FailedRequiredConfigurationNeedsSuccessfulRetry) {
+  AppConfig config = {};
+  config.max_native_image_bytes = 1024;
+  ASSERT_EQ(
+      updater_->InitForStartup(config,
+                               [](const std::string&, uint8_t*) {
+                                 return HostReadiness::kConfigurationRefused;
+                               }),
+      StartupResult::kConfigurationRefused);
+  EXPECT_EQ(updater_->init_count(), 1);
+  EXPECT_FALSE(updater_->AllowsStartupWork(attempt_));
+  EXPECT_FALSE(Load(true));
+  EXPECT_FALSE(updater_->BeginBootSource(1, attempt_));
+  updater_->set_should_auto_update(true);
+  updater_->ReportLaunchStart(attempt_);
+  updater_->ReportLaunchSuccess(attempt_);
+  updater_->ReportLaunchFailure(attempt_);
+  EXPECT_EQ(updater_->launch_start_count(), 0);
+  EXPECT_EQ(updater_->launch_success_count(), 0);
+  EXPECT_EQ(updater_->launch_failure_count(), 0);
+  EXPECT_EQ(updater_->start_update_thread_count(), 0);
+  EXPECT_TRUE(updater_->events.empty());
+
+  attempt_ = config.startup_attempt = Updater::NewStartupAttempt();
+  ASSERT_EQ(updater_->InitForStartup(config,
+                                     [](const std::string&, uint8_t*) {
+                                       return HostReadiness::kReady;
+                                     }),
+            StartupResult::kAdmitted);
+  EXPECT_EQ(updater_->init_count(), 2);
+  ASSERT_TRUE(Load(true));
+  EXPECT_EQ(updater_->events,
+            (std::vector<std::string>{"prepare", "begin:1", "load:patch"}));
 }
 
 TEST_F(PreparedUpdaterTest,
@@ -278,13 +319,368 @@ TEST_F(PreparedUpdaterTest,
   updater_->abort_result = false;
   updater_->set_should_auto_update(true);
   ASSERT_TRUE(Load(false));
-  updater_->ReportLaunchSuccess();
+  updater_->ReportLaunchSuccess(attempt_);
   EXPECT_EQ(updater_->launch_success_count(), 0);
   EXPECT_EQ(updater_->start_update_thread_count(), 0);
   updater_->events.clear();
   // Even another engine cannot retry the source whose abort failed.
   ASSERT_TRUE(Load(true));
   EXPECT_EQ(updater_->events, std::vector<std::string>{"load:base"});
+}
+
+namespace {
+
+class StartupCheckpoint {
+ public:
+  void Pause() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    paused_ = true;
+    changed_.notify_all();
+    changed_.wait(lock, [&] { return released_; });
+  }
+
+  void WaitForPause() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    changed_.wait(lock, [&] { return paused_; });
+  }
+
+  void Release() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    released_ = true;
+    changed_.notify_all();
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  bool paused_ = false;
+  bool released_ = false;
+};
+
+class CheckedUpdater : public MockUpdater {
+ public:
+  bool EnforcesInstalledPolicy() const override { return true; }
+
+  StartupResult AdmitInstalledYaml(const std::string& yaml) override {
+    if (yaml == "changed installed bytes") {
+      sticky_ = true;
+    }
+    return sticky_ ? StartupResult::kIntegrityRefused
+                   : StartupResult::kAdmitted;
+  }
+
+  StartupResult AdmitInstalledMacOSYaml(
+      const std::string& yaml,
+      const MacOSPolicyResource& resource) override {
+    if (resource.owner_bundle == "/different-valid.app") {
+      return StartupResult::kIncompatible;
+    }
+    return AdmitInstalledYaml(yaml);
+  }
+
+  bool DynamicOperationAllowed() const override { return !sticky_; }
+
+  bool DoInitWithHost(const AppConfig& config,
+                      const EstablishShorebirdHost& after_init) override {
+    const bool result = config.release_scope_json == "accepted scope";
+    if (after_init) {
+      uint8_t fingerprint[32] = {};
+      after_init(config.release_scope_json, fingerprint);
+    }
+    return result;
+  }
+
+  std::unique_ptr<PreparedBootSource> PrepareBootSource() override {
+    ++preparations;
+    return std::make_unique<PreparedBootSource>(
+        PreparedBootSource::Kind::kMemory, selection_id, 7, 1, -1, "",
+        std::make_shared<const uint8_t>(0x62));
+  }
+
+  bool DoBeginBootSource(uint64_t id) override {
+    if (before_reservation) {
+      before_reservation->Pause();
+    }
+    return id == selection_id;
+  }
+
+  bool CommitLoadSource(bool bundled_base,
+                        const std::string& identity,
+                        bool independently_proven_base) override {
+    ++commits;
+    if (during_commit) {
+      during_commit->Pause();
+    }
+    if (sticky_ || !commit_result || bundled_base ||
+        independently_proven_base ||
+        identity != PreparedSourceIdentity(selection_id) ||
+        (!source_identity_.empty() && source_identity_ != identity)) {
+      return false;
+    }
+    source_identity_ = identity;
+    return true;
+  }
+
+  StartupCheckpoint* before_reservation = nullptr;
+  StartupCheckpoint* during_commit = nullptr;
+  bool commit_result = true;
+  uint64_t selection_id = 41;
+  std::atomic<int> preparations = 0;
+  std::atomic<int> commits = 0;
+
+ private:
+  std::atomic<bool> sticky_ = false;
+  std::string source_identity_;
+};
+
+class CheckedStartupAttemptTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    Updater::ResetLaunchStateForTesting();
+    auto updater = std::make_unique<CheckedUpdater>();
+    updater_ = updater.get();
+    updater_->set_should_auto_update(true);
+    Updater::SetInstanceForTesting(std::move(updater));
+  }
+
+  void TearDown() override {
+    Updater::ResetInstanceForTesting();
+    Updater::ResetLaunchStateForTesting();
+  }
+
+  static AppConfig Configuration(bool valid_scope = true) {
+    AppConfig config;
+    config.startup_attempt = Updater::NewStartupAttempt();
+    config.yaml_config = "selection_protocol: 2\n";
+    config.selection_protocol_v2 = true;
+    config.release_scope_json = valid_scope ? "accepted scope" : "bad scope";
+    return config;
+  }
+
+  static Settings BindSettings(const AppConfig& config) {
+    Settings settings;
+    settings.shorebird_startup_attempt = config.startup_attempt;
+    settings.shorebird_updater_configured = true;
+    Updater::BindLaunchCallbacks(settings);
+    return settings;
+  }
+
+  bool Load(const AppConfig& config, bool loader_result = true) {
+    return updater_->LoadPreparedBootSource(
+        config.startup_attempt,
+        [&](PreparedBootSource& source) {
+          // Exercise the native loader dispatch with the retained memory lease.
+          EXPECT_EQ(source.kind(), PreparedBootSource::Kind::kMemory);
+          EXPECT_EQ(source.image_size(), 1u);
+          EXPECT_EQ(*source.memory(), 0x62);
+          ++loads_;
+          return loader_result;
+        },
+        [] { return false; });
+  }
+
+  CheckedUpdater* updater_;
+  std::atomic<int> loads_ = 0;
+};
+
+}  // namespace
+
+TEST_F(CheckedStartupAttemptTest, StaleSuccessCannotReopenAnOrdinaryRefusal) {
+  const auto earlier = Configuration();
+  auto settings = BindSettings(earlier);
+  StartupCheckpoint checkpoint;
+  StartupResult earlier_result;
+  std::thread init([&] {
+    earlier_result =
+        updater_->InitForStartup(earlier, [&](const std::string&, uint8_t*) {
+          checkpoint.Pause();
+          return HostReadiness::kReady;
+        });
+  });
+  checkpoint.WaitForPause();
+  const auto refused = Configuration(false);
+  EXPECT_EQ(updater_->InitForStartup(refused),
+            StartupResult::kConfigurationRefused);
+  checkpoint.Release();
+  init.join();
+
+  EXPECT_EQ(earlier_result, StartupResult::kIncompatible);
+  EXPECT_FALSE(Load(earlier));
+  EXPECT_FALSE(Load(refused));
+  EXPECT_FALSE(settings.shorebird_checked_main_result_callback(true));
+  EXPECT_EQ(updater_->preparations.load(), 0);
+  EXPECT_EQ(updater_->start_update_thread_count(), 0);
+
+  const auto corrected = Configuration();
+  ASSERT_TRUE(updater_->Init(corrected));
+  EXPECT_FALSE(updater_->AllowsStartupWork({}));
+  EXPECT_FALSE(Load(earlier));
+  EXPECT_FALSE(Load(refused));
+  EXPECT_TRUE(Load(corrected));
+  EXPECT_EQ(loads_.load(), 1);
+}
+
+TEST_F(CheckedStartupAttemptTest, StaleFailureCannotCloseNewerAdmission) {
+  const auto refused = Configuration(false);
+  StartupCheckpoint checkpoint;
+  StartupResult refused_result;
+  std::thread init([&] {
+    refused_result =
+        updater_->InitForStartup(refused, [&](const std::string&, uint8_t*) {
+          checkpoint.Pause();
+          return HostReadiness::kConfigurationRefused;
+        });
+  });
+  checkpoint.WaitForPause();
+  const auto admitted = Configuration();
+  EXPECT_TRUE(updater_->Init(admitted));
+  checkpoint.Release();
+  init.join();
+
+  EXPECT_EQ(refused_result, StartupResult::kConfigurationRefused);
+  EXPECT_FALSE(Load(refused));
+  EXPECT_TRUE(Load(admitted));
+  EXPECT_EQ(updater_->commits.load(), 1);
+}
+
+TEST_F(CheckedStartupAttemptTest, RefusalBeforeReservationSkipsCommitAndLoad) {
+  const auto admitted = Configuration();
+  ASSERT_TRUE(updater_->Init(admitted));
+  StartupCheckpoint checkpoint;
+  updater_->before_reservation = &checkpoint;
+  bool loaded;
+  std::thread loader([&] { loaded = Load(admitted); });
+  checkpoint.WaitForPause();
+  EXPECT_EQ(updater_->InitForStartup(Configuration(false)),
+            StartupResult::kConfigurationRefused);
+  checkpoint.Release();
+  loader.join();
+
+  EXPECT_FALSE(loaded);
+  EXPECT_EQ(loads_.load(), 0);
+  EXPECT_EQ(updater_->commits.load(), 0);
+  EXPECT_FALSE(
+      BindSettings(admitted).shorebird_checked_main_result_callback(true));
+}
+
+TEST_F(CheckedStartupAttemptTest, RefusedCommitCannotCreateLaunchReceipt) {
+  const auto admitted = Configuration();
+  ASSERT_TRUE(updater_->Init(admitted));
+  StartupCheckpoint checkpoint;
+  updater_->during_commit = &checkpoint;
+  updater_->commit_result = false;
+  bool loaded;
+  std::thread loader([&] { loaded = Load(admitted); });
+  checkpoint.WaitForPause();
+  EXPECT_EQ(updater_->InitForStartup(Configuration(false)),
+            StartupResult::kConfigurationRefused);
+  checkpoint.Release();
+  loader.join();
+
+  EXPECT_FALSE(loaded);
+  EXPECT_EQ(updater_->commits.load(), 1);
+  EXPECT_EQ(loads_.load(), 0);
+  EXPECT_FALSE(
+      BindSettings(admitted).shorebird_checked_main_result_callback(false));
+  EXPECT_EQ(updater_->launch_failure_count(), 0);
+}
+
+TEST_F(CheckedStartupAttemptTest,
+       ReservedCommitSurvivesOrdinaryRefusalAndReportsItsOwnMain) {
+  const auto admitted = Configuration();
+  ASSERT_TRUE(updater_->Init(admitted));
+  auto running = BindSettings(admitted);
+  EXPECT_FALSE(running.shorebird_checked_main_result_callback(true));
+
+  StartupCheckpoint checkpoint;
+  updater_->during_commit = &checkpoint;
+  bool loaded;
+  std::thread loader([&] { loaded = Load(admitted); });
+  checkpoint.WaitForPause();
+  const auto refused = Configuration(false);
+  EXPECT_EQ(updater_->InitForStartup(refused),
+            StartupResult::kConfigurationRefused);
+  EXPECT_FALSE(running.shorebird_checked_main_result_callback(true));
+  checkpoint.Release();
+  loader.join();
+  updater_->during_commit = nullptr;
+
+  ASSERT_TRUE(loaded);
+  EXPECT_EQ(loads_.load(), 1);
+  EXPECT_FALSE(Load(admitted));
+  BindSettings(refused).shorebird_launch_failure_callback();
+  EXPECT_TRUE(running.shorebird_checked_main_result_callback(true));
+  running.shorebird_launch_success_callback();
+  running.shorebird_launch_failure_callback();
+  EXPECT_EQ(updater_->launch_success_count(), 1);
+  EXPECT_EQ(updater_->launch_failure_count(), 0);
+  EXPECT_EQ(updater_->start_update_thread_count(), 0);
+
+  const auto corrected = Configuration();
+  ASSERT_TRUE(updater_->Init(corrected));
+  auto repeat = BindSettings(corrected);
+  EXPECT_FALSE(repeat.shorebird_checked_main_result_callback(true));
+  EXPECT_TRUE(updater_->ReuseStartupSource(admitted.startup_attempt,
+                                           corrected.startup_attempt));
+  EXPECT_TRUE(Load(corrected));
+  EXPECT_FALSE(updater_->CommitStartupSource(corrected.startup_attempt, false,
+                                             PreparedSourceIdentity(42)));
+  EXPECT_TRUE(repeat.shorebird_checked_main_result_callback(true));
+  EXPECT_EQ(updater_->launch_success_count(), 1);
+  EXPECT_EQ(updater_->start_update_thread_count(), 1);
+}
+
+TEST_F(CheckedStartupAttemptTest, ActualLoaderFailureReportsWithoutAShell) {
+  const auto admitted = Configuration();
+  ASSERT_TRUE(updater_->Init(admitted));
+  EXPECT_FALSE(Load(admitted, false));
+  EXPECT_EQ(loads_.load(), 1);
+  EXPECT_EQ(updater_->launch_failure_count(), 1);
+  BindSettings(admitted).shorebird_launch_failure_callback();
+  EXPECT_EQ(updater_->launch_failure_count(), 1);
+  EXPECT_EQ(updater_->launch_success_count(), 0);
+}
+
+TEST_F(CheckedStartupAttemptTest,
+       DirectIncompatibleRawAdmissionClosesOnlyNewWork) {
+  const auto admitted = Configuration();
+  ASSERT_TRUE(updater_->Init(admitted));
+  ASSERT_TRUE(Load(admitted));
+  auto incompatible = Configuration();
+  incompatible.macos_resource = MacOSPolicyResource{
+      "/different-valid.app", "/different-valid.app/Contents/MacOS/App",
+      "/different-valid.app/Contents/Resources/shorebird.yaml"};
+
+  EXPECT_EQ(updater_->InitForStartup(incompatible),
+            StartupResult::kIncompatible);
+  EXPECT_TRUE(Updater::IsCheckedStartup(incompatible.startup_attempt));
+  EXPECT_FALSE(Load(incompatible));
+  EXPECT_FALSE(Load(admitted));
+  EXPECT_TRUE(
+      BindSettings(admitted).shorebird_checked_main_result_callback(true));
+  EXPECT_EQ(updater_->preparations.load(), 1);
+  EXPECT_EQ(updater_->launch_success_count(), 1);
+  EXPECT_EQ(updater_->start_update_thread_count(), 0);
+}
+
+TEST_F(CheckedStartupAttemptTest, StickyRefusalSuppressesNewWorkAndMainReport) {
+  const auto admitted = Configuration();
+  ASSERT_TRUE(updater_->Init(admitted));
+  ASSERT_TRUE(Load(admitted));
+  auto changed = Configuration();
+  changed.yaml_config = "changed installed bytes";
+  EXPECT_EQ(updater_->InitForStartup(changed),
+            StartupResult::kIntegrityRefused);
+  EXPECT_FALSE(updater_->AllowsStartupWork(admitted.startup_attempt));
+  EXPECT_FALSE(Load(admitted));
+  auto settings = BindSettings(admitted);
+  EXPECT_FALSE(settings.shorebird_checked_main_result_callback(true));
+  settings.shorebird_launch_failure_callback();
+  EXPECT_EQ(updater_->preparations.load(), 1);
+  EXPECT_EQ(updater_->commits.load(), 1);
+  EXPECT_EQ(updater_->launch_success_count(), 0);
+  EXPECT_EQ(updater_->launch_failure_count(), 0);
+  EXPECT_EQ(updater_->start_update_thread_count(), 0);
 }
 
 #if !FML_OS_WIN

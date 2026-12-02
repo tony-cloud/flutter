@@ -260,6 +260,7 @@ executable("flutter_windows_unittests") {
     "sequential_id_generator_unittests.cc",
     "settings_plugin_unittests.cc",
     "shorebird_flutter_windows_engine_unittests.cc",
+    "shorebird_flutter_windows_unittests.rc",
     "system_utils_unittests.cc",
     "task_runner_unittests.cc",
     "testing/egl/mock_context.h",
