@@ -57,6 +57,15 @@ TEST(UpdaterSecurityProfile, LinkedRustUpdaterMatchesTheEngineProfile) {
 }
 #endif
 
+#if SHOREBIRD_PLATFORM_SUPPORTED && SHOREBIRD_SECURITY_HARDENED && \
+    !SHOREBIRD_SECURITY_DIVERSIFIED
+TEST(UpdaterSecurityProfile, CanonicalHardenedEngineAndRustProfilesMatch) {
+  RealUpdater updater;
+  EXPECT_STREQ(EngineSecurityProfile(), "hardened");
+  EXPECT_EQ(updater.UpdaterSecurityProfile(), "hardened");
+}
+#endif
+
 TEST(UpdaterSecurityProfile, MismatchedUpdaterLibraryIsNeverInitialized) {
   Updater::ResetLaunchStateForTesting();
   const std::string engine = EngineSecurityProfile();
@@ -74,8 +83,16 @@ TEST(UpdaterSecurityProfile, MismatchedUpdaterLibraryIsNeverInitialized) {
     MockUpdater updater;
     updater.set_updater_security_profile(other.empty() ? "unknown" : other);
     AppConfig config;
-    EXPECT_FALSE(updater.Init(config)) << other;
-    // Refused before the Rust initializer runs: no config, no key requests.
+    int host_calls = 0;
+    const auto result =
+        updater.InitForStartup(config, [&](const std::string&, uint8_t*) {
+          ++host_calls;
+          return HostReadiness::kReady;
+        });
+    EXPECT_EQ(result, StartupResult::kIntegrityRefused) << other;
+    EXPECT_EQ(updater.last_init_integrity_failure(), "profile_mismatch")
+        << other;
+    EXPECT_EQ(host_calls, 0) << other;
     EXPECT_EQ(updater.init_count(), 0) << other;
   }
   MockUpdater matching;

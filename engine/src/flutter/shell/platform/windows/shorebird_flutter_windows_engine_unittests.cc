@@ -298,6 +298,7 @@ TEST_F(ShorebirdFlutterWindowsEngineTest,
   EXPECT_EQ(updater_->prepare_count, 0);
   EXPECT_TRUE(updater_->begun.empty());
   EXPECT_TRUE(path_loads_.empty());
+  EXPECT_FALSE(updater_->committed_base);
   EXPECT_FALSE(dart_entered_.IsSignaledForTest());
 }
 
@@ -311,6 +312,7 @@ TEST_F(ShorebirdFlutterWindowsEngineTest,
   EXPECT_EQ(updater_->prepare_count, 0);
   EXPECT_TRUE(updater_->begun.empty());
   EXPECT_TRUE(path_loads_.empty());
+  EXPECT_FALSE(updater_->committed_base);
   EXPECT_FALSE(dart_entered_.IsSignaledForTest());
 }
 
@@ -325,6 +327,7 @@ TEST_F(ShorebirdFlutterWindowsEngineTest,
   EXPECT_EQ(updater_->prepare_count, 0);
   EXPECT_TRUE(updater_->begun.empty());
   EXPECT_TRUE(path_loads_.empty());
+  EXPECT_FALSE(updater_->committed_base);
   EXPECT_FALSE(dart_entered_.IsSignaledForTest());
 }
 

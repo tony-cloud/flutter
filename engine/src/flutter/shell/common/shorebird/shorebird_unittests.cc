@@ -6,6 +6,7 @@
 #include <memory>
 
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include "flutter/fml/file.h"
@@ -14,6 +15,11 @@
 #include "flutter/runtime/shorebird/interpreter_patch.h"
 #include "flutter/shell/common/shorebird/updater.h"
 #include "gtest/gtest.h"
+
+#if SHOREBIRD_PLATFORM_SUPPORTED && SHOREBIRD_SECURITY_HARDENED && \
+    !SHOREBIRD_SECURITY_DIVERSIFIED && GTEST_HAS_DEATH_TEST
+#include "flutter/third_party/updater/library/include/updater_admission.h"
+#endif
 
 namespace flutter {
 namespace testing {
@@ -310,6 +316,35 @@ TEST(InstalledShorebirdPolicyDeathTest, RawFailurePrecedesBadScopeAndRoute) {
   }
 }
 #endif
+
+#if SHOREBIRD_PLATFORM_SUPPORTED && SHOREBIRD_SECURITY_HARDENED && \
+    !SHOREBIRD_SECURITY_DIVERSIFIED && GTEST_HAS_DEATH_TEST
+TEST(ShorebirdHardenedAdmissionDeathTest,
+     EngineProfileMismatchRefusesBeforePolicy) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  EXPECT_EXIT(
+      {
+        constexpr uint8_t malformed_policy = 0xff;
+        const auto result = shorebird_admit_installed_yaml(
+            &malformed_policy, sizeof(malformed_policy), "legacy", nullptr);
+        const char* status = shorebird_last_admission_status();
+        constexpr char source[] = "Bmismatched-profile-fixture";
+        const bool refused = result == ShorebirdAdmissionIntegrityRefused &&
+                             shorebird_last_admission_result() ==
+                                 ShorebirdAdmissionIntegrityRefused &&
+                             status &&
+                             std::string_view(status) == "profile_mismatch" &&
+                             !shorebird_admission_open() &&
+                             !shorebird_dynamic_operation_allowed() &&
+                             !shorebird_commit_load_source(
+                                 true, reinterpret_cast<const uint8_t*>(source),
+                                 sizeof(source) - 1, false);
+        std::_Exit(refused ? EXIT_SUCCESS : EXIT_FAILURE);
+      },
+      ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+}
+#endif
+
 #if FML_OS_MACOSX && !FML_OS_IOS && (FML_ARCH_CPU_ARM64 || FML_ARCH_CPU_X86_64)
 TEST_F(DesktopInterpreterConfigTest,
        BadCompiledScopeBlocksNewLoadsButPreservesPriorSettingsMainResult) {
