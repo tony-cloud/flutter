@@ -16,10 +16,10 @@
 using FlutterShorebirdPackagedPaths = flutter::shorebird::MacOSShorebirdPackagedPaths;
 
 #if SHOREBIRD_SECURITY_HARDENED
-FlutterShorebirdPackagedPaths FLTResolveShorebirdPackagedPaths(NSString* application,
-                                                               NSString* dartBundle,
-                                                               NSString* executable,
-                                                               NSString* assets);
+FlutterShorebirdPackagedPaths FLTResolveShorebirdPackagedPaths(NSString* _Nullable application,
+                                                               NSString* _Nullable dartBundle,
+                                                               NSString* _Nullable executable,
+                                                               NSString* _Nullable assets);
 #endif
 
 /**
