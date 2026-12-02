@@ -42,21 +42,19 @@ bool IsWithinMacOSDirectory(const std::string& path,
   return !directory.empty() && path.starts_with(directory + "/");
 }
 
-std::string CanonicalMacOSURL(CFURLRef url) {
+std::string MacOSURLPath(CFURLRef url) {
   uint8_t path[PATH_MAX];
   return url && CFURLGetFileSystemRepresentation(url, true, path, sizeof(path))
-             ? CanonicalMacOSPath(reinterpret_cast<const char*>(path))
+             ? reinterpret_cast<const char*>(path)
              : "";
 }
 
 bool ValidateSealedResource(SecStaticCodeRef owner,
-                            const std::string& base,
-                            const std::string& path,
+                            const std::filesystem::path& relative_path,
                             const std::string& bytes) {
-  if (bytes.empty() || !IsWithinMacOSDirectory(path, base)) {
+  if (bytes.empty()) {
     return false;
   }
-  const auto relative_path = path.substr(base.size() + 1);
   fml::CFRef<CFStringRef> relative(CFStringCreateWithFileSystemRepresentation(
       kCFAllocatorDefault, relative_path.c_str()));
   fml::CFRef<CFDataRef> contents(CFDataCreateWithBytesNoCopy(
@@ -242,7 +240,8 @@ HostReadiness VerifyMacOSShorebirdPackagedHost(
       CFGetTypeID(code_hash) != CFDataGetTypeID()) {
     return HostReadiness::kIdentityUnavailable;
   }
-  if (CanonicalMacOSURL(static_cast<CFURLRef>(main)) != paths.executable) {
+  if (CanonicalMacOSPath(MacOSURLPath(static_cast<CFURLRef>(main))) !=
+      paths.executable) {
     return HostReadiness::kIdentityMismatch;
   }
 
@@ -253,24 +252,44 @@ HostReadiness VerifyMacOSShorebirdPackagedHost(
   }
   fml::CFRef<CFURLRef> resource_base(
       CFBundleCopySupportFilesDirectoryURL(bundle));
-  const auto base = CanonicalMacOSURL(resource_base);
-  if (base.empty()) {
+  fml::CFRef<CFURLRef> resource_directory(
+      CFBundleCopyResourcesDirectoryURL(bundle));
+  const auto logical_base = MacOSURLPath(resource_base);
+  const auto logical_resources = MacOSURLPath(resource_directory);
+  const auto base = CanonicalMacOSPath(logical_base);
+  const auto resources = CanonicalMacOSPath(logical_resources);
+  if (base.empty() || resources.empty()) {
     return HostReadiness::kIdentityUnavailable;
   }
-  if (!ValidateSealedResource(owner, base, paths.yaml, policy.bytes())) {
+  const auto assets = std::filesystem::path(paths.assets);
+  if ((base != paths.owner && !IsWithinMacOSDirectory(base, paths.owner)) ||
+      !IsWithinMacOSDirectory(logical_resources, logical_base) ||
+      !IsWithinMacOSDirectory(resources, base) ||
+      !IsWithinMacOSDirectory(paths.assets, resources) ||
+      paths.yaml != (assets / "shorebird.yaml").string()) {
+    return HostReadiness::kIdentityMismatch;
+  }
+  // A versioned framework seals Resources/... even when the installed files
+  // resolve through that directory to Versions/Current/Resources/....
+  const auto sealed_assets =
+      std::filesystem::path(logical_resources.substr(logical_base.size() + 1)) /
+      paths.assets.substr(resources.size() + 1);
+  if (!ValidateSealedResource(owner, sealed_assets / "shorebird.yaml",
+                              policy.bytes())) {
     return HostReadiness::kIdentityMismatch;
   }
   if (!compiled_scope.empty()) {
     const auto scope_name = ReleaseScopeAssetName("macos", ShorebirdHostArch());
-    const auto scope_path = CanonicalMacOSPath(
-        (std::filesystem::path(paths.assets) / scope_name).string());
+    const auto scope = (assets / scope_name).string();
+    const auto scope_path = CanonicalMacOSPath(scope);
     if (scope_name.empty() || scope_path.empty()) {
       return HostReadiness::kConfigurationRefused;
     }
-    if (!IsWithinMacOSDirectory(scope_path, paths.assets)) {
+    if (scope_path != scope) {
       return HostReadiness::kIdentityMismatch;
     }
-    if (!ValidateSealedResource(owner, base, scope_path, compiled_scope)) {
+    if (!ValidateSealedResource(owner, sealed_assets / scope_name,
+                                compiled_scope)) {
       return HostReadiness::kConfigurationRefused;
     }
   }
