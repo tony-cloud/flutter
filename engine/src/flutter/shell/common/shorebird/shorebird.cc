@@ -660,7 +660,8 @@ shorebird::StartupResult ConfigureShorebird(
     return StartupResult::kUnconfigured;
   }
 #endif
-  const bool requires_v2 = RequireSelectionV2IfMarked(shorebird_yaml);
+  [[maybe_unused]] const bool requires_v2 =
+      RequireSelectionV2IfMarked(shorebird_yaml);
 #if FML_OS_ANDROID
   if (requires_v2 && !ValidateAndroidNativeReleaseLibraryPaths(
                          settings.application_library_paths)) {
