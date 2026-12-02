@@ -134,7 +134,10 @@ def main():
 
   cmd = [
       'cargo',
-      'build',
+      'rustc',
+      '--lib',
+      '--crate-type',
+      'staticlib',
       '--release',
       '--target',
       args.rust_target,
@@ -144,12 +147,15 @@ def main():
       target_dir,
       '-p',
       'updater',
+      '--',
+      '--cfg',
+      'shorebird_engine_static',
   ]
 
   print(f'Running: {" ".join(cmd)}', flush=True)
   result = subprocess.run(cmd, env=env)
   if result.returncode != 0:
-    print(f'ERROR: cargo build failed with exit code {result.returncode}', file=sys.stderr)
+    print(f'ERROR: cargo rustc failed with exit code {result.returncode}', file=sys.stderr)
     return result.returncode
 
   if not os.path.exists(output_lib):

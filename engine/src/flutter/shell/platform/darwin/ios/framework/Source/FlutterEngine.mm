@@ -890,7 +890,10 @@ static void SetEntryPoint(flutter::Settings* settings, NSString* entrypoint, NSS
 
   self.initialRoute = initialRoute;
 
-  auto settings = [self.dartProject settings];
+  auto settings = [self.dartProject settingsForLaunch];
+  if (settings.shorebird_boot_refused) {
+    return NO;
+  }
   if (initialRoute != nil) {
     self.initialRoute = initialRoute;
   } else if (settings.route.empty() == false) {
@@ -1573,6 +1576,12 @@ static void SetEntryPoint(flutter::Settings* settings, NSString* entrypoint, NSS
                          initialRoute:(/*nullable*/ NSString*)initialRoute
                        entrypointArgs:(/*nullable*/ NSArray<NSString*>*)entrypointArgs {
   NSAssert(_shell, @"Spawning from an engine without a shell (possibly not run).");
+#if SHOREBIRD_SECURITY_HARDENED
+  auto settings = [self.dartProject settingsForLaunch];
+  if (settings.shorebird_boot_refused) {
+    return nil;
+  }
+#endif
   FlutterEngine* result = [[FlutterEngine alloc] initWithName:self.labelPrefix
                                                       project:self.dartProject
                                        allowHeadlessExecution:self.allowHeadlessExecution];

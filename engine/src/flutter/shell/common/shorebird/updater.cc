@@ -15,6 +15,7 @@
 #endif
 
 #if SHOREBIRD_PLATFORM_SUPPORTED
+#include "third_party/updater/library/include/updater_admission.h"
 #include "third_party/updater/library/include/updater_engine.h"
 #endif
 
@@ -47,10 +48,95 @@ static_assert(SameProfile(kEngineSecurityProfile, "legacy") ||
                   SameProfile(kEngineSecurityProfile, "hardened") ||
                   SameProfile(kEngineSecurityProfile, "hardened-diversified"),
               "unknown compiled Shorebird security profile");
+
+thread_local std::string last_init_integrity_failure;
+
+#if SHOREBIRD_PLATFORM_SUPPORTED
+ShorebirdMacOSResourceLocator MacOSResourceLocator(
+    const MacOSPolicyResource& resource) {
+  const auto span = [](const std::string& path) {
+    return ShorebirdPathBytes{reinterpret_cast<const uint8_t*>(path.data()),
+                              path.size()};
+  };
+  return {span(resource.owner_bundle), span(resource.executable),
+          span(resource.yaml)};
+}
+
+StartupResult FromAdmissionResult(ShorebirdAdmissionResult result) {
+  switch (result) {
+    case ShorebirdAdmissionAdmitted:
+      return StartupResult::kAdmitted;
+    case ShorebirdAdmissionIntegrityRefused:
+      return StartupResult::kIntegrityRefused;
+    case ShorebirdAdmissionIncompatible:
+      return StartupResult::kIncompatible;
+    case ShorebirdAdmissionConfigurationRefused:
+      return StartupResult::kConfigurationRefused;
+  }
+  return StartupResult::kIntegrityRefused;
+}
+
+StartupResult ReadAdmissionResult(ShorebirdAdmissionResult result) {
+  auto converted = FromAdmissionResult(result);
+  if (converted == StartupResult::kIntegrityRefused) {
+    last_init_integrity_failure = shorebird_last_admission_status();
+    FML_LOG(ERROR) << "Shorebird installed policy refused ("
+                   << last_init_integrity_failure
+                   << "). Reinstall the app "
+                      "from its original source.";
+  }
+  return converted;
+}
+#endif
 }  // namespace
 
 const char* EngineSecurityProfile() {
   return kEngineSecurityProfile;
+}
+
+bool BindAndroidInstalledSigners(const uint8_t* digests, size_t signer_count) {
+#if SHOREBIRD_SECURITY_HARDENED && FML_OS_ANDROID && \
+    SHOREBIRD_PLATFORM_SUPPORTED
+  return shorebird_bind_android_signers(digests, signer_count);
+#else
+  return true;
+#endif
+}
+
+bool BindLinuxInstallPaths(const std::string& yaml,
+                           const std::string& original_aot,
+                           const std::string& scope) {
+#if SHOREBIRD_SECURITY_HARDENED && FML_OS_LINUX && SHOREBIRD_PLATFORM_SUPPORTED
+  return shorebird_bind_linux_install_paths(
+      yaml.c_str(), original_aot.c_str(),
+      scope.empty() ? nullptr : scope.c_str(), nullptr);
+#else
+  return true;
+#endif
+}
+
+int OpenLinuxBundledBase() {
+#if SHOREBIRD_SECURITY_HARDENED && FML_OS_LINUX && SHOREBIRD_PLATFORM_SUPPORTED
+  return shorebird_open_linux_bundled_base();
+#else
+  return -1;
+#endif
+}
+
+int OpenAdmittedLinuxBase() {
+#if SHOREBIRD_SECURITY_HARDENED && FML_OS_LINUX && SHOREBIRD_PLATFORM_SUPPORTED
+  return shorebird_open_admitted_linux_base();
+#else
+  return -1;
+#endif
+}
+
+std::string PreparedSourceIdentity(uint64_t selection_id) {
+  std::string identity(1, 'S');
+  for (int shift = 56; shift >= 0; shift -= 8) {
+    identity.push_back(static_cast<char>(selection_id >> shift));
+  }
+  return identity;
 }
 
 PreparedBootSource::PreparedBootSource(Kind kind,
@@ -92,6 +178,7 @@ std::atomic<uint64_t> Updater::loaded_selection_id_{0};
 std::atomic<bool> Updater::prepared_sources_{false};
 std::atomic<bool> Updater::selection_v2_required_{false};
 std::atomic<bool> Updater::prepared_configuration_failed_{false};
+std::atomic<bool> Updater::prepared_initialized_{false};
 std::atomic<bool> Updater::prepared_recovery_failed_{false};
 std::atomic<bool> Updater::launch_started_{false};
 std::atomic<bool> Updater::launch_completed_{false};
@@ -125,6 +212,7 @@ void Updater::ResetLaunchStateForTesting() {
   prepared_sources_.store(false);
   selection_v2_required_.store(false);
   prepared_configuration_failed_.store(false);
+  prepared_initialized_.store(false);
   prepared_recovery_failed_.store(false);
   launch_started_.store(false);
   launch_completed_.store(false);
@@ -132,16 +220,54 @@ void Updater::ResetLaunchStateForTesting() {
   update_thread_started_.store(false);
 }
 
+const std::string& Updater::last_init_integrity_failure() const {
+  return ::flutter::shorebird::last_init_integrity_failure;
+}
+
+StartupResult Updater::AdmitInstalledYaml(const std::string& yaml) {
+  ::flutter::shorebird::last_init_integrity_failure.clear();
+  if (UpdaterSecurityProfile() != EngineSecurityProfile()) {
+    ::flutter::shorebird::last_init_integrity_failure = "profile_mismatch";
+    return StartupResult::kIntegrityRefused;
+  }
+  return StartupResult::kAdmitted;
+}
+
+StartupResult Updater::InitFailureResult() const {
+#if SHOREBIRD_SECURITY_HARDENED
+  auto status = IntegrityStatus();
+  if (status != "ok" && status != "not_checked") {
+    ::flutter::shorebird::last_init_integrity_failure = std::move(status);
+    return StartupResult::kIntegrityRefused;
+  }
+#endif
+  return StartupResult::kConfigurationRefused;
+}
+
 bool Updater::Init(const AppConfig& config) {
-  // The engine and its updater are built from the same GN args. A different
-  // profile means a stale or substituted updater library; never initialize
-  // it (the app then runs its bundled base without patches).
-  const std::string updater_profile = UpdaterSecurityProfile();
-  if (updater_profile != EngineSecurityProfile()) {
-    FML_LOG(ERROR) << "Shorebird updater security profile " << updater_profile
-                   << " differs from the engine's " << EngineSecurityProfile()
-                   << "; not initializing";
+  return InitForStartup(config) == StartupResult::kAdmitted;
+}
+
+bool Updater::DoInitWithHost(const AppConfig& config,
+                             const EstablishShorebirdHost& establish_host) {
+  uint8_t fingerprint[32];
+  if (establish_host && establish_host(config.release_scope_json,
+                                       fingerprint) != HostReadiness::kReady) {
+    RecordConfigurationRefusal();
     return false;
+  }
+  return DoInit(config);
+}
+
+StartupResult Updater::InitForStartup(
+    const AppConfig& config,
+    const EstablishShorebirdHost& establish_host) {
+  const auto admission =
+      config.macos_resource
+          ? AdmitInstalledMacOSYaml(config.yaml_config, *config.macos_resource)
+          : AdmitInstalledYaml(config.yaml_config);
+  if (admission != StartupResult::kAdmitted) {
+    return admission;
   }
   // A compiled protocol marker cannot be ignored by an older initializer or
   // by a later independently created engine after failed v2 configuration.
@@ -163,36 +289,24 @@ bool Updater::Init(const AppConfig& config) {
     RequireSelectionV2();
   if (config.selection_protocol_v2)
     RequireSelectionV2();
-  if (selection_v2_required_.load() && !config.selection_protocol_v2)
-    return false;
+  if (selection_v2_required_.load() && !config.selection_protocol_v2) {
+    RecordConfigurationRefusal();
+    return StartupResult::kConfigurationRefused;
+  }
   if (config.max_native_image_bytes != 0 || config.selection_protocol_v2) {
     RequirePreparedBootSource();
   }
-  bool result = DoInit(config);
-#if SHOREBIRD_SECURITY_HARDENED
-  if (!result) {
-    // Hardening P3: record why a hardened install refused to initialize
-    // (repacked, replaced engine/updater, tampered configuration). No key
-    // provider is called, no patch is activated and nothing is deleted; the
-    // bundled release runs.
-    const std::string status = IntegrityStatus();
-    if (status != "ok" && status != "not_checked") {
-      last_init_integrity_failure_ = status;
-      FML_LOG(ERROR) << "Shorebird integrity check failed (" << status
-                     << "); running the bundled release without patches. "
-                        "Reinstall the app from its original source.";
-    }
+  if (!DoInitWithHost(config, establish_host)) {
+    return InitFailureResult();
   }
-#endif
   // Latch rather than assign: add-to-app calls Init once per engine, and a
   // later failure must not forget that the process already configured.
-  if (result) {
-    initialized_.store(true);
-    if (config.max_native_image_bytes != 0 || config.selection_protocol_v2) {
-      prepared_configuration_failed_.store(false);
-    }
+  initialized_.store(true);
+  if (config.max_native_image_bytes != 0 || config.selection_protocol_v2) {
+    prepared_initialized_.store(true);
+    prepared_configuration_failed_.store(false);
   }
-  return result;
+  return StartupResult::kAdmitted;
 }
 
 bool Updater::RequiresSelectionV2() const {
@@ -206,7 +320,9 @@ void Updater::RequireSelectionV2() {
 
 void Updater::RequirePreparedBootSource() {
   prepared_sources_.store(true);
-  prepared_configuration_failed_.store(true);
+  if (!prepared_initialized_.load()) {
+    prepared_configuration_failed_.store(true);
+  }
 }
 
 bool Updater::UsesPreparedBootSource() const {
@@ -218,7 +334,7 @@ std::unique_ptr<PreparedBootSource> Updater::PrepareBootSource() {
 }
 
 bool Updater::BeginBootSource(uint64_t selection_id) {
-  if (!DoBeginBootSource(selection_id)) {
+  if (!DynamicOperationAllowed() || !DoBeginBootSource(selection_id)) {
     return false;
   }
   launch_started_.store(true);
@@ -226,6 +342,9 @@ bool Updater::BeginBootSource(uint64_t selection_id) {
 }
 
 bool Updater::AbortBootSource(uint64_t selection_id) {
+  if (!DynamicOperationAllowed()) {
+    return false;
+  }
   if (DoAbortBootSource(selection_id)) {
     return true;
   }
@@ -236,10 +355,14 @@ bool Updater::AbortBootSource(uint64_t selection_id) {
   return false;
 }
 
+bool Updater::AbortInvalidBootSource(uint64_t selection_id) {
+  return DynamicOperationAllowed() && DoAbortInvalidBootSource(selection_id);
+}
+
 bool Updater::LoadPreparedBootSource(
     const std::function<bool(PreparedBootSource&)>& load_patch,
     const std::function<bool()>& load_base) {
-  if (prepared_configuration_failed_.load()) {
+  if (prepared_configuration_failed_.load() || !DynamicOperationAllowed()) {
     return false;
   }
   if (prepared_recovery_failed_.load()) {
@@ -252,17 +375,27 @@ bool Updater::LoadPreparedBootSource(
     return false;
   }
   std::unique_lock<std::mutex> lock(prepared_load_mutex_);
-  if (prepared_configuration_failed_.load()) {
+  if (prepared_configuration_failed_.load() || !DynamicOperationAllowed()) {
     return false;
   }
   const auto loaded_id = loaded_selection_id_.load();
+  const auto run_patch = [&] {
+    if (EnforcesInstalledPolicy() &&
+        source->kind() == PreparedBootSource::Kind::kPath) {
+      // The PATH consumer commits the digest of its owned bytes.
+      return DynamicOperationAllowed() && load_patch(*source);
+    }
+    return CommitLoadSource(false,
+                            PreparedSourceIdentity(source->selection_id())) &&
+           load_patch(*source);
+  };
   if (loaded_id != 0) {
     // A running process cannot switch images when a later engine fails to
     // consume its frozen PATH/FD. Refuse that engine without aborting the
     // selection or executing bundled instructions alongside the loaded patch.
     return source->kind() != PreparedBootSource::Kind::kBase &&
            source->selection_id() == loaded_id && BeginBootSource(loaded_id) &&
-           load_patch(*source);
+           run_patch();
   }
   if (prepared_recovery_failed_.load()) {
     return load_base();
@@ -271,10 +404,17 @@ bool Updater::LoadPreparedBootSource(
     if (source->kind() == PreparedBootSource::Kind::kBase) {
       return load_base();
     }
-    if (load_patch(*source)) {
+    if (run_patch()) {
       loaded_selection_id_.store(source->selection_id());
       return true;
     }
+#if SHOREBIRD_SECURITY_HARDENED
+    // The native loader was granted a process source. Its failure is terminal
+    // for this boot attempt, even if a legacy loader could try another image.
+    if (EnforcesInstalledPolicy()) {
+      return false;
+    }
+#endif
     if (!AbortBootSource(source->selection_id())) {
       return load_base();
     }
@@ -282,6 +422,9 @@ bool Updater::LoadPreparedBootSource(
   // A stale token or returned loader failure invalidates the old selection.
   // Never retry it, ask for a different patch, or fall through to legacy APIs.
   lock.unlock();
+  if (!DynamicOperationAllowed()) {
+    return false;
+  }
   source = PrepareBootSource();
   lock.lock();
   return !prepared_configuration_failed_.load() && source &&
@@ -290,7 +433,7 @@ bool Updater::LoadPreparedBootSource(
 }
 
 void Updater::ReportLaunchStart() {
-  if (UsesPreparedBootSource()) {
+  if (UsesPreparedBootSource() || !DynamicOperationAllowed()) {
     // Only the checked loader-bound begin may start this selection.
     return;
   }
@@ -304,6 +447,9 @@ void Updater::ReportLaunchStart() {
 }
 
 void Updater::ReportLaunchSuccess() {
+  if (!DynamicOperationAllowed()) {
+    return;
+  }
   // Guard: only report success once per process. Subsequent engines reuse
   // the same patch and don't need to re-confirm the boot. A boot already
   // reported as failed keeps that outcome, so the success is not forwarded.
@@ -334,7 +480,8 @@ void Updater::MaybeStartUpdateThread() {
   // no shorebird.yaml. Also covers an Init that failed.
   // Checked before the guard below so an engine that never configured cannot
   // claim it on behalf of one that did.
-  if (prepared_recovery_failed_.load() || !initialized_.load()) {
+  if (prepared_recovery_failed_.load() || !initialized_.load() ||
+      !DynamicOperationAllowed()) {
     FML_LOG(INFO) << "Shorebird updater not configured, not checking for "
                      "updates.";
     return;
@@ -346,7 +493,9 @@ void Updater::MaybeStartUpdateThread() {
   }
   if (ShouldAutoUpdate()) {
     FML_LOG(INFO) << "Starting Shorebird update";
-    StartUpdateThread();
+    if (DynamicOperationAllowed()) {
+      StartUpdateThread();
+    }
   } else {
     FML_LOG(INFO)
         << "Shorebird auto_update disabled, not checking for updates.";
@@ -354,6 +503,9 @@ void Updater::MaybeStartUpdateThread() {
 }
 
 void Updater::ReportLaunchFailure() {
+  if (!DynamicOperationAllowed()) {
+    return;
+  }
   // Guard: only report failure once per process.
   bool expected = false;
   if (!launch_completed_.compare_exchange_strong(expected, true)) {
@@ -363,6 +515,9 @@ void Updater::ReportLaunchFailure() {
 }
 
 bool Updater::ReportLaunchDeferred(const std::string& expected_patch_path) {
+  if (!DynamicOperationAllowed()) {
+    return false;
+  }
   bool expected = false;
   if (!launch_completed_.compare_exchange_strong(expected, true)) {
     return !prepared_recovery_failed_.load();
@@ -391,7 +546,9 @@ bool Updater::ReportLaunchDeferred(const std::string& expected_patch_path) {
 // RealUpdater implementation - wraps the Rust C API
 
 bool RealUpdater::SupportsPreparedBootSources() const {
-#if FML_OS_LINUX || FML_OS_WIN || (FML_OS_ANDROID && !SHOREBIRD_USE_INTERPRETER)
+#if FML_OS_LINUX || FML_OS_WIN ||                     \
+    (FML_OS_ANDROID && !SHOREBIRD_USE_INTERPRETER) || \
+    (FML_OS_MACOSX && !FML_OS_IOS && SHOREBIRD_SECURITY_HARDENED)
   return true;
 #else
   return false;
@@ -408,7 +565,80 @@ std::string RealUpdater::IntegrityStatus() const {
   return status == nullptr ? std::string() : std::string(status);
 }
 
+StartupResult RealUpdater::AdmitInstalledYaml(const std::string& yaml) {
+  ::flutter::shorebird::last_init_integrity_failure.clear();
+#if !SHOREBIRD_SECURITY_HARDENED
+  if (yaml.empty() && UpdaterSecurityProfile() == EngineSecurityProfile()) {
+    return StartupResult::kUnconfigured;
+  }
+#endif
+  return ReadAdmissionResult(shorebird_admit_installed_yaml(
+      reinterpret_cast<const uint8_t*>(yaml.data()), yaml.size(),
+      EngineSecurityProfile(), nullptr));
+}
+
+StartupResult RealUpdater::AdmitInstalledMacOSYaml(
+    const std::string& yaml,
+    const MacOSPolicyResource& resource) {
+  ::flutter::shorebird::last_init_integrity_failure.clear();
+  const auto locator = MacOSResourceLocator(resource);
+  return ReadAdmissionResult(shorebird_admit_installed_yaml(
+      reinterpret_cast<const uint8_t*>(yaml.data()), yaml.size(),
+      EngineSecurityProfile(), &locator));
+}
+
+StartupResult RealUpdater::InitFailureResult() const {
+  const auto failure = ReadAdmissionResult(shorebird_last_admission_result());
+  return failure == StartupResult::kAdmitted
+             ? StartupResult::kConfigurationRefused
+             : failure;
+}
+
+bool RealUpdater::DynamicOperationAllowed() const {
+  return shorebird_dynamic_operation_allowed();
+}
+
+bool RealUpdater::ValidatePatchSource(const std::string& identity) const {
+  return shorebird_validate_patch_source(
+      reinterpret_cast<const uint8_t*>(identity.data()), identity.size());
+}
+
+bool RealUpdater::RejectStagedPatch(const std::string& identity) {
+  return shorebird_reject_staged_patch(
+      reinterpret_cast<const uint8_t*>(identity.data()), identity.size());
+}
+
+bool RealUpdater::CommitLoadSource(bool bundled_base,
+                                   const std::string& identity,
+                                   bool independently_proven_base) {
+#if SHOREBIRD_SECURITY_HARDENED
+  const auto* bytes = reinterpret_cast<const uint8_t*>(identity.data());
+  if (independently_proven_base &&
+      !shorebird_bind_bundled_base(bytes, identity.size())) {
+    return false;
+  }
+  return shorebird_commit_load_source(bundled_base, bytes, identity.size(),
+                                      independently_proven_base);
+#else
+  return true;
+#endif
+}
+
+void RealUpdater::RecordConfigurationRefusal() {
+  shorebird_record_configuration_refusal();
+}
+
 bool RealUpdater::DoInit(const AppConfig& config) {
+  return DoInitWithHost(config, {});
+}
+
+bool RealUpdater::DoInitWithHost(const AppConfig& config,
+                                 const EstablishShorebirdHost& establish_host) {
+#if !SHOREBIRD_SECURITY_HARDENED
+  if (establish_host) {
+    return Updater::DoInitWithHost(config, establish_host);
+  }
+#endif
   // Convert paths to C strings
   std::vector<const char*> c_paths;
   c_paths.reserve(config.original_libapp_paths.size());
@@ -430,6 +660,41 @@ bool RealUpdater::DoInit(const AppConfig& config) {
   rust_callbacks.seek = config.file_callbacks.seek;
   rust_callbacks.close = config.file_callbacks.close;
 
+  if (establish_host) {
+    const ::FileCallbacks baseline =
+        config.selection_protocol_v2
+            ? ::FileCallbacks{config.release_baseline_callbacks.open,
+                              config.release_baseline_callbacks.read,
+                              config.release_baseline_callbacks.seek,
+                              config.release_baseline_callbacks.close}
+            : rust_callbacks;
+    ShorebirdEngineOptions options = {};
+    options.struct_size = sizeof(options);
+    options.max_native_image_bytes = config.max_native_image_bytes;
+    struct ReadinessAttempt {
+      const EstablishShorebirdHost* pending;
+      const std::string& scope;
+    } attempt{&establish_host, config.release_scope_json};
+    const auto locator =
+        config.macos_resource
+            ? std::optional(MacOSResourceLocator(*config.macos_resource))
+            : std::nullopt;
+    return shorebird_init_with_host(
+        &params, rust_callbacks, config.yaml_config.c_str(), &options,
+        config.selection_protocol_v2 ? config.release_scope_json.c_str()
+                                     : nullptr,
+        baseline,
+        [](void* context, uint8_t* fingerprint) {
+          auto& attempt = *static_cast<ReadinessAttempt*>(context);
+          const auto* establish = std::exchange(attempt.pending, nullptr);
+          return static_cast<int32_t>(
+              establish && fingerprint
+                  ? (*establish)(attempt.scope, fingerprint)
+                  : HostReadiness::kConfigurationRefused);
+        },
+        &attempt, locator ? &*locator : nullptr);
+  }
+
   if (config.selection_protocol_v2) {
     ::FileCallbacks baseline = {config.release_baseline_callbacks.open,
                                 config.release_baseline_callbacks.read,
@@ -449,12 +714,14 @@ bool RealUpdater::DoInit(const AppConfig& config) {
   }
 
   if (config.max_native_image_bytes != 0) {
-#if FML_OS_LINUX || FML_OS_WIN || (FML_OS_ANDROID && !SHOREBIRD_USE_INTERPRETER)
+#if FML_OS_LINUX || FML_OS_WIN ||                     \
+    (FML_OS_ANDROID && !SHOREBIRD_USE_INTERPRETER) || \
+    (FML_OS_MACOSX && !FML_OS_IOS && SHOREBIRD_SECURITY_HARDENED)
     ShorebirdEngineOptions options = {};
     options.struct_size = sizeof(options);
 #if FML_OS_WIN
     options.native_source_capability = 2;  // VERIFIED_MEMORY_V1
-#else
+#elif FML_OS_LINUX || FML_OS_ANDROID
     options.native_source_capability = 1;  // SEALED_FD_V1
 #endif
     options.max_native_image_bytes = config.max_native_image_bytes;
@@ -470,6 +737,9 @@ bool RealUpdater::DoInit(const AppConfig& config) {
 }
 
 std::unique_ptr<PreparedBootSource> RealUpdater::PrepareBootSource() {
+  if (!DynamicOperationAllowed()) {
+    return nullptr;
+  }
   ShorebirdBootSource source = {};
   source.struct_size = sizeof(source);
   source.fd = -1;
@@ -519,7 +789,7 @@ std::unique_ptr<PreparedBootSource> RealUpdater::PrepareBootSource() {
       std::move(verified_context));
   source.fd = -1;  // Ownership transferred to the C++ source.
   shorebird_release_boot_source(&source);
-  return result;
+  return DynamicOperationAllowed() ? std::move(result) : nullptr;
 }
 
 bool RealUpdater::DoBeginBootSource(uint64_t selection_id) {
@@ -527,7 +797,13 @@ bool RealUpdater::DoBeginBootSource(uint64_t selection_id) {
 }
 
 bool RealUpdater::DoAbortBootSource(uint64_t selection_id) {
-  return shorebird_abort_boot_source(selection_id, 0);  // RETRYABLE
+  return shorebird_abort_boot_source(selection_id,
+                                     SHOREBIRD_BOOT_SOURCE_RETRYABLE);
+}
+
+bool RealUpdater::DoAbortInvalidBootSource(uint64_t selection_id) {
+  return shorebird_abort_boot_source(selection_id,
+                                     SHOREBIRD_BOOT_SOURCE_INVALID_IMAGE);
 }
 
 void RealUpdater::ValidateNextBootPatch() {

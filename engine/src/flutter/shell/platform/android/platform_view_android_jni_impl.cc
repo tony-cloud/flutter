@@ -183,12 +183,15 @@ static jfieldID g_path_fill_type_even_odd_field = nullptr;
 
 // Called By Java
 static jlong AttachJNI(JNIEnv* env, jclass clazz, jobject flutterJNI) {
+  const auto settings = FlutterMain::Get().GetSettingsForLaunch();
+  if (settings.shorebird_boot_refused) {
+    return 0;
+  }
   fml::jni::JavaObjectWeakGlobalRef java_object(env, flutterJNI);
   std::shared_ptr<PlatformViewAndroidJNI> jni_facade =
       std::make_shared<PlatformViewAndroidJNIImpl>(java_object);
   auto shell_holder = std::make_unique<AndroidShellHolder>(
-      FlutterMain::Get().GetSettings(), jni_facade,
-      FlutterMain::Get().GetAndroidRenderingAPI());
+      settings, jni_facade, FlutterMain::Get().GetAndroidRenderingAPI());
   if (shell_holder->IsValid()) {
     return reinterpret_cast<jlong>(shell_holder.release());
   } else {
@@ -218,6 +221,9 @@ static jobject SpawnJNI(JNIEnv* env,
                         jstring jInitialRoute,
                         jobject jEntrypointArgs,
                         jlong engineId) {
+  if (FlutterMain::Get().GetSettingsForLaunch().shorebird_boot_refused) {
+    return nullptr;
+  }
   jobject jni = env->NewObject(g_flutter_jni_class->obj(), g_jni_constructor);
   if (jni == nullptr) {
     FML_LOG(ERROR) << "Could not create a FlutterJNI instance";

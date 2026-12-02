@@ -67,6 +67,14 @@ class PreparedBootSource {
   const std::string verified_selection_json_;
 };
 
+struct MacOSPolicyResource {
+  std::string owner_bundle;
+  std::string executable;
+  std::string yaml;
+
+  bool operator==(const MacOSPolicyResource&) const = default;
+};
+
 /// Configuration for initializing the Shorebird updater.
 struct AppConfig {
   /// Version string for this release (e.g., "1.0.0+1").
@@ -87,12 +95,14 @@ struct AppConfig {
 
   /// YAML configuration from shorebird.yaml.
   std::string yaml_config;
+  std::optional<MacOSPolicyResource> macos_resource;
 
   // Compiled release scope plus an independent stream over the ORIGINAL
   // interpreter bytecode. Native Mach-O snapshot callbacks are not bytecode.
   bool selection_protocol_v2 = false;
   std::string release_scope_json;
   FileCallbacks release_baseline_callbacks = {};
+  std::shared_ptr<const std::vector<uint8_t>> release_baseline;
 
   /// Release-owned decoded-image budget. Zero preserves the legacy route.
   /// Linux/Android advertise sealed FDs; Windows advertises verified memory.
@@ -156,6 +166,33 @@ struct AppConfig {
 /// "hardened-diversified"). docs/HARDENING_CONTRACTS.md (workspace) §2/§7/§11.
 const char* EngineSecurityProfile();
 
+enum class StartupResult {
+  kAdmitted,
+  kIntegrityRefused,
+  kConfigurationRefused,
+  kIncompatible,
+  kUnconfigured,
+};
+
+enum class HostReadiness : int32_t {
+  kIdentityUnavailable = -2,
+  kIdentityMismatch = -1,
+  kConfigurationRefused = 0,
+  kReady = 1,
+};
+
+using EstablishShorebirdHost =
+    std::function<HostReadiness(const std::string& compiled_scope,
+                                uint8_t* fingerprint)>;
+
+bool BindAndroidInstalledSigners(const uint8_t* digests, size_t signer_count);
+bool BindLinuxInstallPaths(const std::string& yaml,
+                           const std::string& original_aot,
+                           const std::string& scope);
+int OpenLinuxBundledBase();
+int OpenAdmittedLinuxBase();
+std::string PreparedSourceIdentity(uint64_t selection_id);
+
 class Updater {
  public:
   virtual ~Updater() = default;
@@ -176,9 +213,29 @@ class Updater {
   /// The integrity status observed when the last `Init` call failed in a
   /// hardened engine (empty otherwise). Recorded for support/diagnostics; a
   /// failure never deletes data and the engine runs the bundled base.
-  const std::string& last_init_integrity_failure() const {
-    return last_init_integrity_failure_;
+  const std::string& last_init_integrity_failure() const;
+
+  virtual StartupResult AdmitInstalledYaml(const std::string& yaml);
+  virtual StartupResult AdmitInstalledMacOSYaml(
+      const std::string& yaml,
+      const MacOSPolicyResource& resource) {
+    return AdmitInstalledYaml(yaml);
   }
+  virtual bool DynamicOperationAllowed() const { return true; }
+  virtual bool ValidatePatchSource(const std::string& identity) const {
+    return true;
+  }
+  virtual bool RejectStagedPatch(const std::string& identity) { return false; }
+  virtual bool EnforcesInstalledPolicy() const { return false; }
+  virtual bool CommitLoadSource(bool bundled_base,
+                                const std::string& identity,
+                                bool independently_proven_base = false) {
+    return true;
+  }
+  virtual void RecordConfigurationRefusal() {}
+  StartupResult InitForStartup(
+      const AppConfig& config,
+      const EstablishShorebirdHost& establish_host = {});
 
   /// Initialize the updater with configuration. Remembers a success so
   /// `ReportLaunchSuccess` knows whether it may start the update thread; a
@@ -206,6 +263,7 @@ class Updater {
   bool BeginBootSource(uint64_t selection_id);
   // Opaque loader failures are retryable; they never condemn signed bytes.
   bool AbortBootSource(uint64_t selection_id);
+  bool AbortInvalidBootSource(uint64_t selection_id);
   /// Loads only a begun selection. A returned loader failure freezes BASE;
   /// successful bookkeeping begins the new BASE token before its loader.
   /// Failed bookkeeping permits bundled code only and suppresses success.
@@ -245,8 +303,12 @@ class Updater {
 
   // Subclass hooks — called by the public guarded methods above.
   virtual bool DoInit(const AppConfig& config) = 0;
+  virtual bool DoInitWithHost(const AppConfig& config,
+                              const EstablishShorebirdHost& establish_host);
+  virtual StartupResult InitFailureResult() const;
   virtual bool DoBeginBootSource(uint64_t selection_id) { return false; }
   virtual bool DoAbortBootSource(uint64_t selection_id) { return false; }
+  virtual bool DoAbortInvalidBootSource(uint64_t selection_id) { return false; }
   virtual void DoReportLaunchStart() = 0;
   virtual void DoReportLaunchSuccess() = 0;
   virtual void DoReportLaunchFailure() = 0;
@@ -255,8 +317,6 @@ class Updater {
   }
 
  private:
-  std::string last_init_integrity_failure_;
-
   // Starts the update thread at most once per process, if the updater is
   // configured and auto-update is on. Called from `ReportLaunchSuccess`.
   void MaybeStartUpdateThread();
@@ -270,6 +330,7 @@ class Updater {
   static std::atomic<bool> prepared_sources_;
   static std::atomic<bool> selection_v2_required_;
   static std::atomic<bool> prepared_configuration_failed_;
+  static std::atomic<bool> prepared_initialized_;
   static std::atomic<bool> prepared_recovery_failed_;
   static std::atomic<bool> launch_started_;
   static std::atomic<bool> launch_completed_;
@@ -311,10 +372,28 @@ class RealUpdater : public Updater {
   bool SupportsPreparedBootSources() const override;
   std::string UpdaterSecurityProfile() const override;
   std::string IntegrityStatus() const override;
+  StartupResult AdmitInstalledYaml(const std::string& yaml) override;
+  StartupResult AdmitInstalledMacOSYaml(
+      const std::string& yaml,
+      const MacOSPolicyResource& resource) override;
+  bool DynamicOperationAllowed() const override;
+  bool ValidatePatchSource(const std::string& identity) const override;
+  bool RejectStagedPatch(const std::string& identity) override;
+#if SHOREBIRD_SECURITY_HARDENED
+  bool EnforcesInstalledPolicy() const override { return true; }
+#endif
+  bool CommitLoadSource(bool bundled_base,
+                        const std::string& identity,
+                        bool independently_proven_base = false) override;
+  void RecordConfigurationRefusal() override;
+  StartupResult InitFailureResult() const override;
   bool DoInit(const AppConfig& config) override;
+  bool DoInitWithHost(const AppConfig& config,
+                      const EstablishShorebirdHost& establish_host) override;
   std::unique_ptr<PreparedBootSource> PrepareBootSource() override;
   bool DoBeginBootSource(uint64_t selection_id) override;
   bool DoAbortBootSource(uint64_t selection_id) override;
+  bool DoAbortInvalidBootSource(uint64_t selection_id) override;
   void ValidateNextBootPatch() override;
   std::string NextBootPatchPath() override;
   void DoReportLaunchStart() override;

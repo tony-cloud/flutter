@@ -9,11 +9,19 @@
 #import <Metal/Metal.h>
 #import <UIKit/UIKit.h>
 
+#include <dlfcn.h>
+#include <limits.h>
+#include <stdlib.h>
+
+#include <mutex>
 #include <sstream>
 
 #include "flutter/common/constants.h"
 #include "flutter/fml/build_config.h"
+#include "flutter/fml/file.h"
+#include "flutter/fml/native_library.h"
 #include "flutter/fml/paths.h"
+#include "flutter/runtime/dart_snapshot.h"
 #include "flutter/runtime/shorebird/interpreter_patch.h"
 #include "flutter/shell/common/shorebird/shorebird.h"
 #include "flutter/shell/common/switches.h"
@@ -31,6 +39,84 @@ extern const intptr_t kPlatformStrongDillSize;
 }
 
 static const char* kApplicationKernelSnapshotFileName = "kernel_blob.bin";
+
+#if SHOREBIRD_SECURITY_HARDENED
+static std::string CanonicalPath(NSString* path) {
+  const char* requested = path.fileSystemRepresentation;
+  char resolved[PATH_MAX];
+  return requested && requested[0] == '/' && realpath(requested, resolved) ? std::string(resolved)
+                                                                           : std::string();
+}
+
+static std::string PackagedPath(NSString* path, NSString* applicationPath) {
+  const auto application = CanonicalPath(applicationPath);
+  const auto candidate = CanonicalPath(path);
+  if (application.empty() || candidate.compare(0, application.size() + 1, application + "/") != 0) {
+    return {};
+  }
+  return candidate;
+}
+
+bool FLTPrepareShorebirdPackagedHost(flutter::Settings& settings,
+                                     NSString* applicationPath,
+                                     NSString* executablePath) {
+  if (settings.vm_snapshot_data || settings.vm_snapshot_instr || settings.isolate_snapshot_data ||
+      settings.isolate_snapshot_instr || !settings.vm_snapshot_data_path.empty() ||
+      !settings.vm_snapshot_instr_path.empty() || !settings.isolate_snapshot_data_path.empty() ||
+      !settings.isolate_snapshot_instr_path.empty() ||
+      settings.application_library_paths.size() > 1) {
+    return false;
+  }
+  const auto executable = PackagedPath(executablePath, applicationPath);
+  if (executable.empty() || !fml::IsFile(executable)) {
+    return false;
+  }
+  if (!settings.application_library_paths.empty() &&
+      CanonicalPath(@(settings.application_library_paths.front().c_str())) != executable) {
+    return false;
+  }
+
+  struct PackagedSnapshot {
+    std::once_flag resolved;
+    fml::RefPtr<fml::NativeLibrary> library;
+    const uint8_t* data = nullptr;
+    const uint8_t* instructions = nullptr;
+  };
+  auto snapshot = std::make_shared<PackagedSnapshot>();
+  auto mapping = [snapshot, executable](bool instructions) {
+    return [snapshot, executable, instructions]() -> std::unique_ptr<fml::Mapping> {
+      std::call_once(snapshot->resolved, [&] {
+        auto library = fml::NativeLibrary::Create(executable.c_str());
+        if (!library) {
+          return;
+        }
+        const auto* data = library->ResolveSymbol(flutter::DartSnapshot::kVMDataSymbol);
+        const auto* text = library->ResolveSymbol(flutter::DartSnapshot::kVMInstructionsSymbol);
+        Dl_info dataImage = {};
+        Dl_info textImage = {};
+        char imagePath[PATH_MAX];
+        if (!data || !text || !dladdr(data, &dataImage) || !dladdr(text, &textImage) ||
+            dataImage.dli_fbase != textImage.dli_fbase || !dataImage.dli_fname ||
+            !realpath(dataImage.dli_fname, imagePath) || executable != imagePath) {
+          return;
+        }
+        snapshot->library = std::move(library);
+        snapshot->data = data;
+        snapshot->instructions = text;
+      });
+      const auto* bytes = instructions ? snapshot->instructions : snapshot->data;
+      return bytes ? std::make_unique<fml::NonOwnedMapping>(bytes, 0,
+                                                            [snapshot](const uint8_t*, size_t) {})
+                   : nullptr;
+    };
+  };
+  settings.shorebird_strict_snapshot_callbacks = true;
+  settings.application_library_paths = {executable};
+  settings.vm_snapshot_data = mapping(false);
+  settings.vm_snapshot_instr = mapping(true);
+  return true;
+}
+#endif  // SHOREBIRD_SECURITY_HARDENED
 
 static BOOL DoesHardwareSupportWideGamut() {
   static BOOL result = NO;
@@ -168,45 +254,6 @@ flutter::Settings FLTDefaultSettingsForBundle(NSBundle* bundle, NSProcessInfo* p
     }
   }
 
-  NSString* assetsPath = [NSString stringWithUTF8String:settings.assets_path.c_str()];
-  NSLog(@"ASSET PATH %@", assetsPath);
-
-  // FIXME: This may not be the correct path (e.g., should it include the organization id?)
-  // See
-  // https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/FileSystemProgrammingGuide/FileSystemOverview/FileSystemOverview.html#//apple_ref/doc/uid/TP40010672-CH2-SW13
-  // /private/var/mobile/Containers/Data/Application/264477BF-6E38-47C9-AAD9-532BB842F197/Library/Application
-  // Support/shorebird/shorebird_updater
-  std::string cache_path =
-      fml::paths::JoinPaths({getenv("HOME"), "Library/Application Support/shorebird"});
-  NSURL* shorebirdYamlPath = [NSURL URLWithString:@"shorebird.yaml"
-                                    relativeToURL:[NSURL fileURLWithPath:assetsPath]];
-  NSString* appVersion = [mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-  NSString* appBuildNumber = [mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"];
-  NSString* shorebirdYamlContents = [NSString stringWithContentsOfURL:shorebirdYamlPath
-                                                             encoding:NSUTF8StringEncoding
-                                                                error:nil];
-  if (shorebirdYamlContents != nil) {
-    // Note: we intentionally pass cache_path twice. We provide two different directories
-    //   to ConfigureShorebird because Android differentiates between data that persists
-    //   between releases and data that does not. iOS does not make this distinction.
-    flutter::ConfigureShorebird(cache_path, cache_path, settings, shorebirdYamlContents.UTF8String,
-                                appVersion.UTF8String, appBuildNumber.UTF8String);
-  } else {
-    NSLog(@"Failed to find shorebird.yaml, not starting updater.");
-  }
-#if SHOREBIRD_MIXED_DEV_PATCH
-  // Test engines only (GN shorebird_mixed_dev_patch): a mixed-mode patch put
-  // into the app container by hand, bypassing the updater.
-  if (settings.shorebird_mixed_patch_path.empty()) {
-    std::string dev_patch = fml::paths::JoinPaths({cache_path, "mixed_dev_patch.vmcode"});
-    if ([[NSFileManager defaultManager]
-            fileExistsAtPath:[NSString stringWithUTF8String:dev_patch.c_str()]]) {
-      NSLog(@"Shorebird mixed mode: using the development patch %s", dev_patch.c_str());
-      settings.shorebird_mixed_patch_path = dev_patch;
-    }
-  }
-#endif
-
   // Domain network configuration
   // Disabled in https://github.com/flutter/flutter/issues/72723.
   // Re-enable in https://github.com/flutter/flutter/issues/54448.
@@ -325,6 +372,9 @@ flutter::Settings FLTDefaultSettingsForBundle(NSBundle* bundle, NSProcessInfo* p
 
 @implementation FlutterDartProject {
   flutter::Settings _settings;
+#if SHOREBIRD_SECURITY_HARDENED
+  NSBundle* _shorebirdDartBundle;
+#endif
 }
 
 // This property is marked unavailable on iOS in the common header.
@@ -387,8 +437,9 @@ flutter::Settings FLTDefaultSettingsForBundle(NSBundle* bundle, NSProcessInfo* p
 
   if (self) {
     _settings = FLTDefaultSettingsForBundle(bundle);
-    _settings.shorebird_interpreter_patch =
-        flutter::shorebird::SelectInterpreterPatchForProcess(_settings.shorebird_interpreter_patch);
+#if SHOREBIRD_SECURITY_HARDENED
+    _shorebirdDartBundle = bundle;
+#endif
     flutter::shorebird::SealInterpreterKeyProvider();
   }
 
@@ -417,6 +468,62 @@ flutter::Settings FLTDefaultSettingsForBundle(NSBundle* bundle, NSProcessInfo* p
 
 - (const flutter::Settings&)settings {
   return _settings;
+}
+
+- (flutter::Settings)settingsForLaunch {
+  flutter::Settings settings = _settings;
+#if SHOREBIRD_SECURITY_HARDENED
+  NSBundle* application = FLTGetApplicationBundle();
+  NSBundle* dartBundle =
+      _shorebirdDartBundle
+          ?: FLTFrameworkBundleWithIdentifier([FlutterDartProject defaultBundleIdentifier]);
+  if (!dartBundle) {
+    dartBundle = [NSBundle bundleWithURL:[application.privateFrameworksURL
+                                             URLByAppendingPathComponent:@"App.framework"]];
+  }
+  const auto bundledAssets =
+      PackagedPath(FLTAssetsPathFromBundle(dartBundle), application.bundlePath);
+  const auto yamlPath = bundledAssets.empty()
+                            ? std::string()
+                            : PackagedPath([@(bundledAssets.c_str())
+                                               stringByAppendingPathComponent:@"shorebird.yaml"],
+                                           application.bundlePath);
+#else
+  const auto yamlPath = settings.assets_path.empty()
+                            ? std::string()
+                            : fml::paths::JoinPaths({settings.assets_path, "shorebird.yaml"});
+#endif
+  const flutter::InstalledShorebirdPolicy policy(flutter::ReadInstalledShorebirdYaml(yamlPath));
+#if SHOREBIRD_SECURITY_HARDENED
+  settings.shorebird_boot_refused = true;
+  if (!policy.admitted()) {
+    return settings;
+  }
+  flutter::RequireSelectionV2IfMarked(policy.bytes());
+  if (CanonicalPath(@(settings.assets_path.c_str())) != bundledAssets ||
+      !FLTPrepareShorebirdPackagedHost(settings, application.bundlePath,
+                                       dartBundle.executablePath)) {
+    flutter::RefuseShorebirdConfiguration();
+    return settings;
+  }
+  settings.assets_path = bundledAssets;
+#endif
+  const auto cachePath = fml::paths::JoinPaths(
+      {NSHomeDirectory().UTF8String, "Library/Application Support/shorebird"});
+  NSBundle* bundle = NSBundle.mainBundle;
+  NSString* version = [bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"";
+  NSString* build = [bundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"";
+  flutter::ConfigureShorebird(cachePath, cachePath, settings, policy, version.UTF8String,
+                              build.UTF8String);
+#if SHOREBIRD_MIXED_DEV_PATCH
+  if (!settings.shorebird_boot_refused && settings.shorebird_mixed_patch_path.empty()) {
+    const auto devPatch = fml::paths::JoinPaths({cachePath, "mixed_dev_patch.vmcode"});
+    if (fml::IsFile(devPatch)) {
+      settings.shorebird_mixed_patch_path = devPatch;
+    }
+  }
+#endif
+  return settings;
 }
 
 - (flutter::RunConfiguration)runConfiguration {

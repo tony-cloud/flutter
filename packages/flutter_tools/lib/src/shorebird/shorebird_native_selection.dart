@@ -9,6 +9,7 @@ import 'package:crypto/crypto.dart';
 
 import '../base/file_system.dart';
 import '../build_info.dart';
+import 'shorebird_json.dart';
 
 /// Private CLI input. Only the seven-field scopes are packaged in the app.
 const kShorebirdNativeSelectionManifest = 'SHOREBIRD_NATIVE_SELECTION_MANIFEST';
@@ -26,7 +27,7 @@ class ShorebirdNativeSelectionInputs {
     }
     final File manifest = fs.file(path);
     final Map<String, dynamic> config = _object(
-      _decodeJson(manifest.readAsStringSync()),
+      decodeShorebirdJson(manifest.readAsStringSync(), document: 'native selection'),
       const <String>{
         'version',
         'mode',
@@ -213,65 +214,6 @@ void _validateMachine(Uint8List bytes, String arch) {
           <String, int>{'arm': 40, 'aarch64': 183, 'x86_64': 62}[arch]) {
     throw const FormatException('Original native baseline has the wrong ELF architecture');
   }
-}
-
-/// JSON's standard decoder accepts duplicate keys. Reject them before using
-/// that decoded object, including keys spelled with different Unicode escapes.
-Object? _decodeJson(String source) {
-  final Object? decoded = jsonDecode(source);
-  var offset = 0;
-  void whitespace() {
-    while (offset < source.length && ' \r\n\t'.contains(source[offset])) {
-      offset++;
-    }
-  }
-
-  String string() {
-    final int start = offset++;
-    while (source[offset] != '"') {
-      if (source[offset++] == r'\') {
-        offset++;
-      }
-    }
-    offset++;
-    return jsonDecode(source.substring(start, offset)) as String;
-  }
-
-  void value() {
-    whitespace();
-    final String token = source[offset];
-    if (token == '{' || token == '[') {
-      offset++;
-      whitespace();
-      final keys = <String>{};
-      final end = token == '{' ? '}' : ']';
-      while (source[offset] != end) {
-        if (token == '{') {
-          if (!keys.add(string())) {
-            throw const FormatException('Duplicate native selection JSON key');
-          }
-          whitespace();
-          offset++;
-        }
-        value();
-        whitespace();
-        if (source[offset] == ',') {
-          offset++;
-          whitespace();
-        }
-      }
-      offset++;
-    } else if (token == '"') {
-      string();
-    } else {
-      while (offset < source.length && !',]} \r\n\t'.contains(source[offset])) {
-        offset++;
-      }
-    }
-  }
-
-  value();
-  return decoded;
 }
 
 /// Digests in generated CMake commands invalidate outer native build caching.

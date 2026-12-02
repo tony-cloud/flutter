@@ -16,6 +16,12 @@ NS_ASSUME_NONNULL_BEGIN
 flutter::Settings FLTDefaultSettingsForBundle(NSBundle* _Nullable bundle = nil,
                                               NSProcessInfo* _Nullable processInfoOrNil = nil);
 
+#if SHOREBIRD_SECURITY_HARDENED
+bool FLTPrepareShorebirdPackagedHost(flutter::Settings& settings,
+                                     NSString* applicationPath,
+                                     NSString* _Nullable executablePath);
+#endif
+
 /// Returns the value of the FLTEnableWideGamut key from the given bundle,
 /// falling back to the main bundle if not found in the first. If both bundles
 /// are the same object, the value is read once.
@@ -31,6 +37,7 @@ NSNumber* _Nullable FLTEnableWideGamutFromBundle(NSBundle* _Nullable bundle,
  */
 - (instancetype)initWithSettings:(const flutter::Settings&)settings;
 - (const flutter::Settings&)settings;
+- (flutter::Settings)settingsForLaunch;
 - (const flutter::PlatformData)defaultPlatformData;
 
 - (flutter::RunConfiguration)runConfiguration;

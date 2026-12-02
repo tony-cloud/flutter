@@ -8,24 +8,47 @@ import static io.flutter.Build.API_LEVELS;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.Signature;
 import android.content.res.AssetManager;
 import android.graphics.Bitmap;
 import android.graphics.SurfaceTexture;
 import android.os.Build;
 import android.os.Looper;
+import android.os.Process;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Surface;
 import android.view.SurfaceControl;
 import android.view.SurfaceHolder;
+
 import androidx.annotation.Keep;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.UiThread;
 import androidx.annotation.VisibleForTesting;
+
 import com.getkeepsafe.relinker.ReLinker;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.lang.ref.WeakReference;
+import java.nio.ByteBuffer;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
+
 import io.flutter.Log;
 import io.flutter.embedding.engine.FlutterEngine.EngineLifecycleListener;
 import io.flutter.embedding.engine.dart.PlatformMessageHandler;
@@ -44,18 +67,6 @@ import io.flutter.util.Preconditions;
 import io.flutter.view.AccessibilityBridge;
 import io.flutter.view.FlutterCallbackInformation;
 import io.flutter.view.TextureRegistry;
-import java.io.BufferedReader;
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.lang.ref.WeakReference;
-import java.nio.ByteBuffer;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Locale;
-import java.util.Set;
-import java.util.concurrent.CopyOnWriteArraySet;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * Interface between Flutter embedding's Java code and Flutter engine's C/C++ code.
@@ -178,17 +189,12 @@ public class FlutterJNI {
 
   private static boolean prefetchDefaultFontManagerCalled = false;
 
-  private static native void nativeInit(
-      @NonNull Context context,
-      @NonNull String[] args,
-      @Nullable String bundlePath,
-      @NonNull String appStoragePath,
-      @NonNull String engineCachesPath,
-      @Nullable String shorebirdYaml,
-      @Nullable String version,
-      @Nullable String versionCode,
-      long initTimeMillis,
-      int apiLevel);
+  private static native void nativeInit(@NonNull Context context, @NonNull String[] args,
+          @Nullable String bundlePath, @NonNull String appStoragePath,
+          @NonNull String engineCachesPath, @Nullable byte[] shorebirdYaml,
+          @Nullable byte[] shorebirdSignerDigests, @Nullable String installedAotPath,
+          @Nullable String installedNativeLibraryDir, @Nullable String version,
+          @Nullable String versionCode, long initTimeMillis, int apiLevel);
 
   /**
    * Perform one time initialization of the Dart VM and Flutter engine.
@@ -215,48 +221,149 @@ public class FlutterJNI {
       Log.w(TAG, "FlutterJNI.init called more than once");
     }
 
+    Context applicationContext = context.getApplicationContext();
     String version = null;
     String versionCode = null;
+    String installedAotPath = null;
+    String installedNativeLibraryDir = null;
+    byte[] signerDigests = null;
+    byte[] shorebirdYaml = null;
+    if (applicationContext != null) {
+        shorebirdYaml = readInstalledShorebirdYaml(applicationContext);
+    }
     try {
-      PackageInfo packageInfo =
-          context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
-      version = packageInfo.versionName;
-      if (Build.VERSION.SDK_INT >= API_LEVELS.API_28) {
-        versionCode = String.valueOf(packageInfo.getLongVersionCode());
-      } else {
-        versionCode = String.valueOf(packageInfo.versionCode);
-      }
-    } catch (PackageManager.NameNotFoundException e) {
-      Log.e(TAG, "Failed to read app version.  Shorebird updater can't run.", e);
+        PackageInfo packageInfo = installedShorebirdPackage(applicationContext);
+        if (packageInfo != null) {
+            installedAotPath = installedShorebirdAotPath(packageInfo.applicationInfo);
+            installedNativeLibraryDir = packageInfo.applicationInfo.nativeLibraryDir;
+            signerDigests = currentShorebirdSignerDigests(packageInfo);
+            version = packageInfo.versionName;
+            if (Build.VERSION.SDK_INT >= API_LEVELS.API_28) {
+                versionCode = String.valueOf(packageInfo.getLongVersionCode());
+            } else {
+                versionCode = String.valueOf(packageInfo.versionCode);
+            }
+        }
+    } catch (PackageManager.NameNotFoundException | SecurityException e) {
+        Log.w(TAG, "Installed package metadata is unavailable");
     }
 
-    String shorebirdYaml = null;
-    try {
-      InputStream yaml = context.getAssets().open("flutter_assets/shorebird.yaml");
-      BufferedReader r = new BufferedReader(new InputStreamReader(yaml));
-      StringBuilder total = new StringBuilder();
-      for (String line; (line = r.readLine()) != null; ) {
-        total.append(line).append('\n');
-      }
-      shorebirdYaml = total.toString();
-      Log.d(TAG, "shorebird.yaml: " + shorebirdYaml);
-    } catch (IOException e) {
-      Log.e(TAG, "Failed to load shorebird.yaml", e);
-      Log.e(TAG, "Did you remember to include shorebird.yaml in your pubspec.yaml's assets?");
-    }
-
-    FlutterJNI.nativeInit(
-        context,
-        args,
-        bundlePath,
-        appStoragePath,
-        engineCachesPath,
-        shorebirdYaml,
-        version,
-        versionCode,
-        initTimeMillis,
-        apiLevel);
+    FlutterJNI.nativeInit(context, args, bundlePath, appStoragePath, engineCachesPath,
+            shorebirdYaml, signerDigests, installedAotPath, installedNativeLibraryDir, version,
+            versionCode, initTimeMillis, apiLevel);
     FlutterJNI.initCalled = true;
+  }
+
+  @VisibleForTesting
+  @Nullable
+  static byte[] readInstalledShorebirdYaml(@NonNull Context applicationContext) {
+      final int limit = 1024 * 1024;
+      try (InputStream input = applicationContext.getAssets().open("flutter_assets/shorebird.yaml");
+              ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+          byte[] buffer = new byte[8192];
+          for (int count; (count = input.read(buffer)) != -1;) {
+              if (count > limit - output.size()) {
+                  return null;
+              }
+              output.write(buffer, 0, count);
+          }
+          return output.toByteArray();
+      } catch (IOException | SecurityException e) {
+          return null;
+      }
+  }
+
+  @SuppressWarnings("deprecation")
+  @Nullable
+  private static PackageInfo installedShorebirdPackage(@Nullable Context applicationContext)
+          throws PackageManager.NameNotFoundException {
+      if (applicationContext == null) {
+          return null;
+      }
+      int flags = Build.VERSION.SDK_INT >= API_LEVELS.API_28
+              ? PackageManager.GET_SIGNING_CERTIFICATES
+              : PackageManager.GET_SIGNATURES;
+      PackageInfo info = applicationContext.getPackageManager().getPackageInfo(
+              applicationContext.getPackageName(), flags);
+      ApplicationInfo app = info.applicationInfo;
+      return app != null && app.uid == Process.myUid() ? info : null;
+  }
+
+  @Nullable
+  private static String installedShorebirdAotPath(@NonNull ApplicationInfo app) {
+      if (app.nativeLibraryDir != null) {
+          File library = new File(app.nativeLibraryDir, "libapp.so");
+          if (library.isFile()) {
+              return library.getAbsolutePath();
+          }
+      }
+      if (Build.VERSION.SDK_INT < 23) {
+          return null;
+      }
+      String[] abis = Process.is64Bit() ? Build.SUPPORTED_64_BIT_ABIS : Build.SUPPORTED_32_BIT_ABIS;
+      if (abis.length == 0) {
+          return null;
+      }
+      String member = "lib/" + abis[0] + "/libapp.so";
+      List<String> apkPaths = new ArrayList<>();
+      apkPaths.add(app.sourceDir);
+      if (app.splitSourceDirs != null) {
+          for (String split : app.splitSourceDirs) {
+              apkPaths.add(split);
+          }
+      }
+      String library = null;
+      for (String apkPath : apkPaths) {
+          if (apkPath == null) {
+              return null;
+          }
+          try (ZipFile apk = new ZipFile(apkPath)) {
+              ZipEntry entry = apk.getEntry(member);
+              if (entry != null) {
+                  if (library != null || entry.getMethod() != ZipEntry.STORED
+                          || entry.getSize() <= 0) {
+                      return null;
+                  }
+                  library = apkPath + "!/" + member;
+              }
+          } catch (IOException | SecurityException e) {
+              return null;
+          }
+      }
+      return library;
+  }
+
+  @VisibleForTesting
+  @SuppressWarnings("deprecation")
+  @Nullable
+  static byte[] currentShorebirdSignerDigests(@NonNull PackageInfo info) {
+      Signature[] signers;
+      if (Build.VERSION.SDK_INT >= API_LEVELS.API_28) {
+          signers = info.signingInfo != null ? info.signingInfo.getApkContentsSigners() : null;
+      } else {
+          signers = info.signatures;
+      }
+      if (signers == null || signers.length == 0 || signers.length > 32) {
+          return null;
+      }
+      try {
+          MessageDigest digester = MessageDigest.getInstance("SHA-256");
+          byte[] result = new byte[signers.length * 32];
+          for (int index = 0; index < signers.length; index++) {
+              if (signers[index] == null) {
+                  return null;
+              }
+              byte[] der = signers[index].toByteArray();
+              if (der.length == 0) {
+                  return null;
+              }
+              byte[] digest = digester.digest(der);
+              System.arraycopy(digest, 0, result, index * 32, 32);
+          }
+          return result;
+      } catch (NoSuchAlgorithmException e) {
+          return null;
+      }
   }
 
   private static boolean initCalled = false;

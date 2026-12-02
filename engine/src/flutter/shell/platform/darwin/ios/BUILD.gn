@@ -397,7 +397,14 @@ shared_library("create_flutter_framework_dylib") {
 
   output_name = "Flutter"
 
-  ldflags = [ "-Wl,-install_name,@rpath/Flutter.framework/Flutter" ]
+  _private_admission_exports =
+      "//flutter/shell/common/shorebird/private_admission_darwin.lst"
+  inputs = [ _private_admission_exports ]
+  ldflags = [
+    "-Wl,-install_name,@rpath/Flutter.framework/Flutter",
+    "-Wl,-unexported_symbols_list," +
+        rebase_path(_private_admission_exports, root_build_dir),
+  ]
 
   public = _flutter_framework_headers
 

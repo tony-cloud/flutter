@@ -65,6 +65,19 @@ TEST(Shorebird, V2OriginalBytecodeStreamIsIndependentOwnedAndFreshOnEveryOpen) {
   ASSERT_NE(callbacks.open, nullptr);
   // Changes to the asset path after configuration cannot alter these streams.
   write(shorebird::kInterpreterBaseAsset, "another-file-at-the-same-path");
+  EXPECT_EQ(callbacks.open(), nullptr);
+  auto updater = std::make_unique<shorebird::MockUpdater>();
+  updater->set_init_result(false);
+  shorebird::Updater::SetInstanceForTesting(std::move(updater));
+  const auto refusal = InitializeWithReleaseBaseline(config);
+  shorebird::Updater::ResetInstanceForTesting();
+  EXPECT_EQ(refusal, shorebird::StartupResult::kConfigurationRefused);
+  EXPECT_EQ(callbacks.open(), nullptr);
+  shorebird::Updater::SetInstanceForTesting(
+      std::make_unique<shorebird::MockUpdater>());
+  const auto admitted = InitializeWithReleaseBaseline(config);
+  shorebird::Updater::ResetInstanceForTesting();
+  ASSERT_EQ(admitted, shorebird::StartupResult::kAdmitted);
   void* first = callbacks.open();
   void* second = callbacks.open();
   ASSERT_NE(first, nullptr);

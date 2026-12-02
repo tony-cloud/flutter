@@ -7,15 +7,19 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 #include "flutter/shell/platform/embedder/embedder.h"
 
 namespace flutter {
+class InstalledShorebirdPolicy;
 struct ShorebirdConfigArgs;
 struct Settings;
 }  // namespace flutter
 
 namespace flutter::shorebird {
+
+enum class HostReadiness : int32_t;
 
 // First-party signed-host initializer. Copies settings synchronously before
 // returning; neither args pointer is retained. No public embedder ABI changes.
@@ -32,6 +36,30 @@ FlutterEngineResult InitializeWithShorebirdInterpreter(
 // occurs.
 bool ConfigureSignedInterpreterHost(const ShorebirdConfigArgs& args,
                                     Settings& settings);
+bool ConfigureSignedNativeHost(const std::string& path, Settings& settings);
+
+struct MacOSShorebirdPackagedPaths {
+  std::string executable;
+  std::string assets;
+  std::string yaml;
+  std::string owner;
+};
+
+MacOSShorebirdPackagedPaths ResolveMacOSShorebirdPackagedPaths(
+    const std::string& application,
+    const std::string& dart_bundle,
+    const std::string& executable,
+    const std::string& assets);
+
+MacOSShorebirdPackagedPaths ResolveMacOSInterpreterPaths(
+    const std::string& executable,
+    const std::string& assets);
+
+HostReadiness VerifyMacOSShorebirdPackagedHost(
+    const MacOSShorebirdPackagedPaths& paths,
+    const InstalledShorebirdPolicy& policy,
+    const std::string& compiled_scope,
+    std::string& identity);
 
 // Engine-internal Linux hook; does not extend the public AOT source ABI.
 // Takes ownership of fd on every path. Result ownership matches CreateAOTData.
@@ -39,9 +67,9 @@ FlutterEngineResult CreateAOTDataFromFD(int fd,
                                         uint64_t selection_id,
                                         FlutterEngineAOTData* data_out);
 
-// Engine-internal Windows memory source (also exercised by Linux tests).
-// Borrows authenticated immutable bytes for this call only. Loaded mappings
-// and Windows unwind tables are retained across engine destruction/recreation.
+// Engine-internal native memory source for macOS, Windows, and Linux tests.
+// Borrows authenticated immutable bytes for this call. Loaded mappings and
+// Windows unwind tables are retained across engine lifetimes.
 FlutterEngineResult CreateAOTDataFromMemory(const uint8_t* bytes,
                                             uint64_t length,
                                             uint64_t selection_id,

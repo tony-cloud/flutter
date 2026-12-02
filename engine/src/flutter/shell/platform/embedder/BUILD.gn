@@ -99,6 +99,9 @@ template("embedder_source_set") {
     ]
 
     public_deps = [ ":embedder_headers" ]
+    if (is_mac) {
+      frameworks = [ "Security.framework" ]
+    }
     deps = [
       ":embedder_gpu_configuration",
       ":shorebird_aot_data_headers",
@@ -475,6 +478,13 @@ shared_library("flutter_engine_library") {
   ldflags = []
   if (is_mac && !embedder_for_target) {
     ldflags += [ "-Wl,-install_name,@rpath/FlutterEmbedder.framework/$_framework_binary_subpath" ]
+  }
+  if (is_mac) {
+    _private_admission_exports =
+        "//flutter/shell/common/shorebird/private_admission_darwin.lst"
+    inputs = [ _private_admission_exports ]
+    ldflags += [ "-Wl,-unexported_symbols_list," +
+                 rebase_path(_private_admission_exports, root_build_dir) ]
   }
   if (is_linux) {
     ldflags += [ "-Wl,--version-script=" +

@@ -184,9 +184,14 @@ shared_library("flutter_framework_dylib") {
   visibility = [ ":*" ]
   output_name = "$_flutter_framework_name"
 
+  _private_admission_exports =
+      "//flutter/shell/common/shorebird/private_admission_darwin.lst"
+  inputs = [ _private_admission_exports ]
   ldflags = [
     "-Wl,-install_name,@rpath/$_flutter_framework_filename/$_framework_binary_subpath",
     "-fapplication-extension",
+    "-Wl,-unexported_symbols_list," +
+        rebase_path(_private_admission_exports, root_build_dir),
   ]
 
   deps = [ ":flutter_framework_source" ]
@@ -265,6 +270,7 @@ executable("flutter_desktop_darwin_unittests") {
     "//flutter/shell/platform/darwin/graphics",
     "//flutter/shell/platform/embedder:embedder_as_internal_library",
     "//flutter/shell/platform/embedder:embedder_test_utils",
+    "//flutter/shell/platform/embedder:shorebird_aot_data_headers",
     "//flutter/testing",
     "//flutter/testing:autoreleasepool_test",
     "//flutter/testing:dart",

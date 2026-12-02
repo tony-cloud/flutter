@@ -12,9 +12,16 @@
 #include <thread>
 #include <vector>
 
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include "flutter/fml/synchronization/waitable_event.h"
 #include "flutter/lib/ui/window/platform_message.h"
 #include "flutter/runtime/shorebird/interpreter_patch.h"
+
+#include "flutter/fml/file.h"
+#include "flutter/fml/paths.h"
+#include "flutter/runtime/dart_vm.h"
 #include "flutter/shell/common/shorebird/shorebird.h"
 #include "flutter/shell/platform/common/accessibility_bridge.h"
 #import "flutter/shell/platform/darwin/common/framework/Headers/FlutterChannels.h"
@@ -30,6 +37,7 @@
 #import "flutter/shell/platform/darwin/macos/framework/Source/FlutterViewControllerTestUtils.h"
 #include "flutter/shell/platform/embedder/embedder.h"
 #include "flutter/shell/platform/embedder/embedder_engine.h"
+#include "flutter/shell/platform/embedder/shorebird_aot_data.h"
 #include "flutter/shell/platform/embedder/test_utils/proc_table_replacement.h"
 #include "flutter/testing/stream_capture.h"
 #include "flutter/testing/test_dart_native_resolver.h"
@@ -39,8 +47,11 @@
 // NOLINTBEGIN(clang-analyzer-core.StackAddressEscape)
 
 @interface FlutterEngine (Test)
-- (NSString*)shorebirdYamlContents;
-- (BOOL)configureShorebird:(NSString**)patchPath;
+- (std::string)readShorebirdYamlAtPath:(const std::string&)path;
+- (flutter::shorebird::StartupResult)
+    configureShorebird:(std::string*)patchPath
+                policy:(const flutter::InstalledShorebirdPolicy&)policy
+                 paths:(const FlutterShorebirdPackagedPaths&)paths;
 - (void)loadAOTData:(NSString*)elfPath;
 - (FlutterEngineResult)initializeShorebirdInterpreter:(const flutter::ShorebirdConfigArgs*)args
                                        rendererConfig:(const FlutterRendererConfig*)rendererConfig
@@ -56,27 +67,44 @@
 @end
 
 @interface ShorebirdCustomProject : FlutterDartProject
+@property(nonatomic, copy) NSString* nativeHostPath;
+@property(nonatomic, copy) NSString* dartBundlePath;
 @end
 @implementation ShorebirdCustomProject
 - (NSString*)shorebirdDartExecutablePath {
-  return @"/signed/Custom.framework/Versions/A/Custom";
+  return self.nativeHostPath ?: @"/signed/Custom.framework/Versions/A/Custom";
+}
+- (NSString*)shorebirdDartBundlePath {
+  return self.dartBundlePath;
 }
 @end
 
 @interface ShorebirdRoutingEngine : FlutterEngine
 @property(nonatomic, copy) NSString* profile;
+@property(nonatomic, copy) NSString* sourceOverride;
 @property(nonatomic) BOOL usedPrivateInitializer;
 @property(nonatomic) BOOL usedNativeConfiguration;
+@property(nonatomic) BOOL usesRealNativeConfiguration;
 @property(nonatomic) BOOL usedElfLoader;
 @property(nonatomic, copy) NSString* selectedHost;
 @end
 @implementation ShorebirdRoutingEngine
-- (NSString*)shorebirdYamlContents {
-  return self.profile;
+- (std::vector<std::string>)switches {
+  return self.sourceOverride ? std::vector<std::string>{self.sourceOverride.UTF8String}
+                             : [super switches];
 }
-- (BOOL)configureShorebird:(NSString**)patchPath {
+- (std::string)readShorebirdYamlAtPath:(const std::string&)path {
+  return self.profile ? self.profile.UTF8String : [super readShorebirdYamlAtPath:path];
+}
+- (flutter::shorebird::StartupResult)
+    configureShorebird:(std::string*)patchPath
+                policy:(const flutter::InstalledShorebirdPolicy&)policy
+                 paths:(const FlutterShorebirdPackagedPaths&)paths {
   self.usedNativeConfiguration = YES;
-  return NO;
+  if (self.usesRealNativeConfiguration) {
+    return [super configureShorebird:patchPath policy:policy paths:paths];
+  }
+  return flutter::shorebird::StartupResult::kUnconfigured;
 }
 - (void)loadAOTData:(NSString*)elfPath {
   self.usedElfLoader = YES;
@@ -197,10 +225,12 @@ TEST_F(FlutterEngineTest, CanLaunch) {
   ASSERT_TRUE(engine.running);
 }
 
+#if !SHOREBIRD_SECURITY_HARDENED
 TEST_F(FlutterEngineTest, FullInterpreterNeverUsesNativeOrElfRoute) {
   for (NSString* profile in @[
-         @"aot_patch_full_replacement: true\n", @"aot_patch_full_replacement: invalid\n",
-         @"selection_protocol: 2\naot_patch_full_replacement: true\n"
+         @"app_id: fixture\naot_patch_full_replacement: true\n",
+         @"app_id: fixture\naot_patch_full_replacement: invalid\n",
+         @"app_id: fixture\nselection_protocol: 2\naot_patch_full_replacement: true\n"
        ]) {
     ShorebirdCustomProject* project =
         [[ShorebirdCustomProject alloc] initWithAssetsPath:@"/signed/custom/flutter_assets"
@@ -238,7 +268,7 @@ TEST_F(FlutterEngineTest, LegacyProfileKeepsPublicInitializerAndElfRoute) {
       [[ShorebirdRoutingEngine alloc] initWithName:@"native-test"
                                            project:GetFlutterEngine().project
                             allowHeadlessExecution:YES];
-  engine.profile = @"aot_patch_full_replacement: false\n";
+  engine.profile = @"app_id: fixture\naot_patch_full_replacement: false\n";
   bool usedPublicInitializer = false;
   engine.embedderAPI.RunsAOTCompiledDartCode =
       MOCK_ENGINE_PROC(RunsAOTCompiledDartCode, ([] { return true; }));
@@ -253,6 +283,376 @@ TEST_F(FlutterEngineTest, LegacyProfileKeepsPublicInitializerAndElfRoute) {
   EXPECT_TRUE(engine.usedElfLoader);
   EXPECT_FALSE(engine.usedPrivateInitializer);
 }
+
+#endif
+
+#if SHOREBIRD_SECURITY_HARDENED
+namespace {
+constexpr char kAcceptedMacTestPolicy[] =
+    "app_id: fixture\nselection_protocol: 1\ndeployment_trust: development-fixture\n";
+
+class RecordingNativeHostUpdater : public flutter::shorebird::MockUpdater {
+ public:
+  bool SupportsPreparedBootSources() const override { return true; }
+  bool EnforcesInstalledPolicy() const override { return true; }
+  flutter::shorebird::StartupResult AdmitInstalledYaml(const std::string& yaml) override {
+    return yaml == admitted_yaml && !refused ? flutter::shorebird::StartupResult::kAdmitted
+                                             : flutter::shorebird::StartupResult::kIntegrityRefused;
+  }
+  bool DynamicOperationAllowed() const override { return !refused; }
+  std::unique_ptr<flutter::shorebird::PreparedBootSource> PrepareBootSource() override {
+    ++preparations;
+    using Kind = flutter::shorebird::PreparedBootSource::Kind;
+    return std::make_unique<flutter::shorebird::PreparedBootSource>(
+        patch.empty() ? Kind::kBase : Kind::kPath, 23, patch.empty() ? 0 : 7, 0, -1, patch);
+  }
+  bool DoBeginBootSource(uint64_t id) override { return id == 23; }
+  bool CommitLoadSource(bool base, const std::string& identity, bool independent) override {
+    if (refused || base != patch.empty() || independent || identity.empty()) {
+      return false;
+    }
+    if (source.empty()) {
+      source = identity;
+    }
+    if (source != identity) {
+      return false;
+    }
+    ++commitments;
+    return true;
+  }
+  int preparations = 0;
+  int commitments = 0;
+  bool refused = false;
+  std::string admitted_yaml = kAcceptedMacTestPolicy;
+  std::string source;
+  std::string patch;
+};
+
+class ScopedNativeHostUpdater {
+ public:
+  ScopedNativeHostUpdater() {
+    flutter::shorebird::Updater::ResetLaunchStateForTesting();
+    auto owned = std::make_unique<RecordingNativeHostUpdater>();
+    updater = owned.get();
+    flutter::shorebird::Updater::SetInstanceForTesting(std::move(owned));
+  }
+  ~ScopedNativeHostUpdater() {
+    flutter::shorebird::Updater::ResetInstanceForTesting();
+    flutter::shorebird::Updater::ResetLaunchStateForTesting();
+  }
+  RecordingNativeHostUpdater* updater;
+};
+
+class ScopedMacOSShorebirdBundle {
+ public:
+  explicit ScopedMacOSShorebirdBundle(const std::string& directory)
+      : app_path(fml::paths::JoinPaths({directory, "Runner.app"})),
+        framework_path(
+            fml::paths::JoinPaths({app_path, "Contents", "Frameworks", "App.framework"})),
+        executable_path(fml::paths::JoinPaths({framework_path, "App"})),
+        assets_path(fml::paths::JoinPaths({framework_path, "Resources", "flutter_assets"})),
+        yaml_path(fml::paths::JoinPaths({assets_path, "shorebird.yaml"})) {
+    std::filesystem::create_directories(assets_path);
+    std::ofstream yaml(yaml_path);
+    yaml << kAcceptedMacTestPolicy;
+    bundle_mock_ = OCMPartialMock(NSBundle.mainBundle);
+    OCMStub([bundle_mock_ bundlePath]).andReturn(@(app_path.c_str()));
+  }
+  ~ScopedMacOSShorebirdBundle() { [bundle_mock_ stopMocking]; }
+
+  ShorebirdCustomProject* Project(NSString* icuPath) const {
+    ShorebirdCustomProject* project =
+        [[ShorebirdCustomProject alloc] initWithAssetsPath:@(assets_path.c_str())
+                                               ICUDataPath:icuPath];
+    project.nativeHostPath = @(executable_path.c_str());
+    project.dartBundlePath = @(framework_path.c_str());
+    return project;
+  }
+
+  const std::string app_path;
+  const std::string framework_path;
+  const std::string executable_path;
+  const std::string assets_path;
+  const std::string yaml_path;
+
+ private:
+  id bundle_mock_;
+};
+}  // namespace
+
+TEST_F(FlutterEngineTest, HardenedRefusalStopsCocoaBeforeAnyLoader) {
+  ScopedNativeHostUpdater scope;
+  for (NSString* yaml in
+       @[ @"", @"selection_protocol: 2\n", @"aot_patch_full_replacement: false\n" ]) {
+    ShorebirdRoutingEngine* engine =
+        [[ShorebirdRoutingEngine alloc] initWithName:@"hardened-refusal"
+                                             project:GetFlutterEngine().project
+                              allowHeadlessExecution:YES];
+    engine.profile = yaml;
+    int initializers = 0;
+    engine.embedderAPI.Initialize =
+        MOCK_ENGINE_PROC(Initialize, ([&initializers](auto, auto, auto, auto, auto) {
+                           ++initializers;
+                           return kInvalidArguments;
+                         }));
+    engine.embedderAPI.RunsAOTCompiledDartCode =
+        MOCK_ENGINE_PROC(RunsAOTCompiledDartCode, ([] { return true; }));
+    EXPECT_FALSE([engine runWithEntrypoint:@"main"]);
+    EXPECT_EQ(initializers, 0);
+    EXPECT_FALSE(engine.usedNativeConfiguration);
+    EXPECT_FALSE(engine.usedElfLoader);
+    EXPECT_FALSE(engine.usedPrivateInitializer);
+  }
+  EXPECT_EQ(scope.updater->preparations, 0);
+}
+
+TEST_F(FlutterEngineTest, HardenedNativeRepeatRetainsActualLoadedSnapshot) {
+  // Supply a test build's native App.framework executable. This must be a
+  // Mach-O snapshot from gen_snapshot, as used by the macOS packaged loader.
+  const char* fixture = std::getenv("SHOREBIRD_TEST_MACOS_APP_EXECUTABLE");
+  if (!fixture || !flutter::DartVM::IsRunningPrecompiledCode()) {
+    GTEST_SKIP() << "Requires an AOT test engine and a native App.framework executable";
+  }
+  ScopedNativeHostUpdater scope;
+  fml::ScopedTemporaryDirectory directory;
+  ASSERT_TRUE(directory.fd().is_valid());
+  ScopedMacOSShorebirdBundle bundle(directory.path());
+  const auto alternate = fml::paths::JoinPaths({directory.path(), "Alternate"});
+  std::error_code error;
+  ASSERT_TRUE(std::filesystem::copy_file(fixture, bundle.executable_path, error))
+      << error.message();
+  ASSERT_TRUE(std::filesystem::copy_file(fixture, alternate, error)) << error.message();
+
+  ShorebirdCustomProject* project = bundle.Project(GetFlutterEngine().project.ICUDataPath);
+  int initializers = 0;
+  const uint8_t* selected_address = nullptr;
+  auto run = [&]() {
+    ShorebirdRoutingEngine* engine = [[ShorebirdRoutingEngine alloc] initWithName:@"hardened-native"
+                                                                          project:project
+                                                           allowHeadlessExecution:YES];
+    engine.usesRealNativeConfiguration = YES;
+    engine.embedderAPI.Initialize =
+        MOCK_ENGINE_PROC(Initialize, ([&](auto, auto, auto, auto, auto) {
+                           ++initializers;
+                           flutter::Settings settings;
+                           flutter::ScopedShorebirdLaunch::Apply(settings);
+                           if (settings.vm_snapshot_data) {
+                             auto mapping = settings.vm_snapshot_data();
+                             const auto* address = mapping->GetMapping();
+                             if (selected_address) {
+                               EXPECT_EQ(address, selected_address);
+                             }
+                             selected_address = address;
+                           }
+                           // Inspect the loaded source without launching Dart.
+                           return kInvalidArguments;
+                         }));
+    EXPECT_FALSE([engine runWithEntrypoint:@"main"]);
+    EXPECT_FALSE(engine.usedElfLoader);
+    EXPECT_FALSE(engine.usedPrivateInitializer);
+  };
+  run();
+  ASSERT_NE(selected_address, nullptr);
+  ASSERT_EQ(initializers, 1);
+  ASSERT_EQ(scope.updater->preparations, 1);
+  scope.updater->set_next_boot_patch_path(alternate);
+
+  run();
+  EXPECT_EQ(initializers, 2);
+  EXPECT_EQ(scope.updater->preparations, 2);
+  EXPECT_EQ(scope.updater->validate_count(), 0);
+  flutter::Settings different;
+  EXPECT_FALSE(flutter::shorebird::ConfigureSignedNativeHost(alternate, different));
+
+  scope.updater->refused = true;
+  run();
+  EXPECT_EQ(initializers, 2);
+  EXPECT_EQ(scope.updater->preparations, 2);
+}
+
+TEST_F(FlutterEngineTest, HardenedPatchRepeatUsesOwnedAotDataAfterRollback) {
+  if (!flutter::DartVM::IsRunningPrecompiledCode()) {
+    GTEST_SKIP() << "Requires an AOT test engine";
+  }
+  const auto fixture = fml::paths::JoinPaths(
+      {GetFlutterEngine().project.assetsPath.UTF8String, "app_elf_snapshot.so"});
+  ScopedNativeHostUpdater scope;
+  fml::ScopedTemporaryDirectory directory;
+  ASSERT_TRUE(directory.fd().is_valid());
+  ScopedMacOSShorebirdBundle bundle(directory.path());
+  // This boot selects the ELF patch. The packaged executable should never
+  // reach dyld, even when a later candidate is refused.
+  std::ofstream(bundle.executable_path) << "unused packaged executable";
+  const auto patch = fml::paths::JoinPaths({directory.path(), "patch-a.elf"});
+  const auto other = fml::paths::JoinPaths({directory.path(), "patch-b.elf"});
+  std::error_code error;
+  ASSERT_TRUE(std::filesystem::copy_file(fixture, patch, error)) << error.message();
+  ASSERT_TRUE(std::filesystem::copy_file(fixture, other, error)) << error.message();
+  scope.updater->patch = patch;
+  ShorebirdCustomProject* project = bundle.Project(GetFlutterEngine().project.ICUDataPath);
+  int initializers = 0;
+  FlutterEngineAOTData original = nullptr;
+  auto startEngine = [&] {
+    ShorebirdRoutingEngine* engine = [[ShorebirdRoutingEngine alloc] initWithName:@"owned-patch"
+                                                                          project:project
+                                                           allowHeadlessExecution:YES];
+    engine.usesRealNativeConfiguration = YES;
+    engine.embedderAPI.Initialize =
+        MOCK_ENGINE_PROC(Initialize, ([&](auto, auto, const FlutterProjectArgs* args, auto, auto) {
+                           ++initializers;
+                           EXPECT_NE(args->aot_data, nullptr);
+                           if (original) {
+                             EXPECT_EQ(args->aot_data, original);
+                           } else {
+                             original = args->aot_data;
+                           }
+                           return kInvalidArguments;
+                         }));
+    EXPECT_FALSE([engine runWithEntrypoint:@"main"]);
+    EXPECT_FALSE(engine.usedElfLoader);
+    EXPECT_FALSE(engine.usedPrivateInitializer);
+  };
+  startEngine();
+  ASSERT_NE(original, nullptr);
+  ASSERT_EQ(scope.updater->commitments, 1);
+  ASSERT_TRUE(std::filesystem::remove(patch, error)) << error.message();
+  scope.updater->set_next_boot_patch_path(other);
+
+  startEngine();
+  EXPECT_EQ(initializers, 2);
+  EXPECT_EQ(scope.updater->commitments, 2);
+  EXPECT_EQ(scope.updater->validate_count(), 0);
+
+  scope.updater->patch = other;
+  startEngine();
+  EXPECT_EQ(initializers, 2);
+  EXPECT_EQ(scope.updater->commitments, 2);
+}
+
+TEST_F(FlutterEngineTest, HardenedPackagedPathsRejectExternalFrameworkAndYaml) {
+  fml::ScopedTemporaryDirectory directory;
+  ASSERT_TRUE(directory.fd().is_valid());
+  ScopedMacOSShorebirdBundle bundle(directory.path());
+  std::ofstream(bundle.executable_path) << "packaged executable";
+  ShorebirdCustomProject* project = bundle.Project(GetFlutterEngine().project.ICUDataPath);
+  auto paths = [&] {
+    return FLTResolveShorebirdPackagedPaths(
+        @(bundle.app_path.c_str()), project.shorebirdDartBundlePath,
+        project.shorebirdDartExecutablePath, project.assetsPath);
+  };
+  ASSERT_FALSE(paths().yaml.empty());
+  ASSERT_FALSE(paths().executable.empty());
+
+  ScopedNativeHostUpdater scope;
+  ShorebirdRoutingEngine* engine = [[ShorebirdRoutingEngine alloc] initWithName:@"foreign-host"
+                                                                        project:project
+                                                         allowHeadlessExecution:YES];
+  for (NSString* option in @[
+         @"--aot-shared-library-name=/tmp/alternate",
+         @"--snapshot-asset-path=/tmp",
+         @"--flutter-assets-dir=/tmp",
+       ]) {
+    engine.sourceOverride = option;
+    EXPECT_FALSE([engine runWithEntrypoint:@"main"]);
+    EXPECT_FALSE(engine.usedNativeConfiguration);
+    EXPECT_FALSE(engine.usedPrivateInitializer);
+  }
+  engine.sourceOverride = nil;
+
+  // A sibling whose name shares the app's prefix is still outside the bundle.
+  const auto outside =
+      fml::paths::JoinPaths({directory.path(), "Runner.app-side", "App.framework"});
+  std::filesystem::create_directories(outside);
+  const auto executable = fml::paths::JoinPaths({outside, "App"});
+  const auto yaml = fml::paths::JoinPaths({outside, "shorebird.yaml"});
+  std::ofstream(executable) << "external executable";
+  std::ofstream(yaml) << "app_id: fixture\nselection_protocol: 1\n";
+  project.dartBundlePath = @(outside.c_str());
+  EXPECT_TRUE(paths().yaml.empty());
+  EXPECT_TRUE(paths().executable.empty());
+  project.dartBundlePath = @(bundle.framework_path.c_str());
+
+  std::error_code error;
+  ASSERT_TRUE(std::filesystem::remove(bundle.executable_path, error)) << error.message();
+  std::filesystem::create_symlink(executable, bundle.executable_path, error);
+  ASSERT_FALSE(error) << error.message();
+  EXPECT_TRUE(paths().executable.empty());
+  ASSERT_TRUE(std::filesystem::remove(bundle.yaml_path, error)) << error.message();
+  std::filesystem::create_symlink(yaml, bundle.yaml_path, error);
+  ASSERT_FALSE(error) << error.message();
+  EXPECT_TRUE(paths().yaml.empty());
+
+  EXPECT_FALSE([engine runWithEntrypoint:@"main"]);
+  EXPECT_FALSE(engine.usedNativeConfiguration);
+  EXPECT_FALSE(engine.usedPrivateInitializer);
+  EXPECT_EQ(scope.updater->preparations, 0);
+}
+
+TEST_F(FlutterEngineTest, HardenedDirectInterpreterRefusesForeignHost) {
+  if (!flutter::DartVM::IsRunningPrecompiledCode()) {
+    GTEST_SKIP() << "Requires an AOT test engine";
+  }
+  ScopedNativeHostUpdater scope;
+  fml::ScopedTemporaryDirectory directory;
+  ASSERT_TRUE(directory.fd().is_valid());
+  const auto host = fml::paths::JoinPaths({directory.path(), "App"});
+  std::ofstream(host) << "an external host must never reach the loader";
+  scope.updater->admitted_yaml += "aot_patch_full_replacement: true\n";
+  std::ofstream(fml::paths::JoinPaths({directory.path(), "shorebird.yaml"}))
+      << scope.updater->admitted_yaml;
+  flutter::ShorebirdConfigArgs args(directory.path(), directory.path(), host,
+                                    scope.updater->admitted_yaml, {"1.0", "1"});
+  flutter::Settings settings;
+  settings.assets_path = directory.path();
+  EXPECT_FALSE(flutter::shorebird::ConfigureSignedInterpreterHost(args, settings));
+  EXPECT_FALSE(settings.vm_snapshot_data);
+  EXPECT_EQ(scope.updater->init_count(), 0);
+  EXPECT_EQ(scope.updater->preparations, 0);
+}
+
+TEST_F(FlutterEngineTest, HardenedMacOSHostVerifiesOwnedSealedResources) {
+  const char* fixture = std::getenv("SHOREBIRD_TEST_MACOS_SIGNED_FRAMEWORK");
+  if (!fixture) {
+    GTEST_SKIP() << "Requires a signed App.framework with sealed YAML and native scope fixtures";
+  }
+  NSBundle* framework = [NSBundle bundleWithPath:@(fixture)];
+  ASSERT_NE(framework, nil);
+  const auto app = std::filesystem::path(fixture).parent_path().parent_path().parent_path();
+  NSString* assets = [framework pathForResource:@"flutter_assets" ofType:nil];
+  const auto paths = FLTResolveShorebirdPackagedPaths(@(app.c_str()), framework.bundlePath,
+                                                      framework.executablePath, assets);
+  ASSERT_FALSE(paths.yaml.empty());
+  const auto scopePath = fml::paths::JoinPaths(
+      {paths.assets, flutter::ReleaseScopeAssetName("macos", flutter::ShorebirdHostArch())});
+  const auto scopeBytes = flutter::ReadInstalledShorebirdYaml(scopePath);
+  ASSERT_FALSE(scopeBytes.empty());
+
+  using flutter::shorebird::HostReadiness;
+  ScopedNativeHostUpdater fixtureUpdater;
+  fixtureUpdater.updater->admitted_yaml = flutter::ReadInstalledShorebirdYaml(paths.yaml);
+  const flutter::InstalledShorebirdPolicy installed(fixtureUpdater.updater->admitted_yaml);
+  std::string identity;
+  EXPECT_EQ(
+      flutter::shorebird::VerifyMacOSShorebirdPackagedHost(paths, installed, scopeBytes, identity),
+      HostReadiness::kReady);
+  EXPECT_FALSE(identity.empty());
+  EXPECT_EQ(flutter::shorebird::VerifyMacOSShorebirdPackagedHost(paths, installed,
+                                                                 scopeBytes + "\n", identity),
+            HostReadiness::kConfigurationRefused);
+
+  fixtureUpdater.updater->admitted_yaml += "\n";
+  const flutter::InstalledShorebirdPolicy changedPolicy(fixtureUpdater.updater->admitted_yaml);
+  EXPECT_EQ(flutter::shorebird::VerifyMacOSShorebirdPackagedHost(paths, changedPolicy, scopeBytes,
+                                                                 identity),
+            HostReadiness::kIdentityMismatch);
+  auto alternate = paths;
+  alternate.executable = paths.yaml;
+  EXPECT_EQ(flutter::shorebird::VerifyMacOSShorebirdPackagedHost(alternate, installed, scopeBytes,
+                                                                 identity),
+            HostReadiness::kIdentityMismatch);
+}
+
+#endif
 
 TEST(FlutterDartProjectShorebirdTest, ActualLoadedCustomBundleProvidesHostPath) {
   flutter::shorebird::ResetInterpreterKeyProviderForTesting();

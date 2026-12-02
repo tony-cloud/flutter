@@ -27,22 +27,29 @@ bool committed_source_failed = false;
 std::shared_ptr<const InterpreterPatchConfig> process_patch;
 thread_local const std::string* expected_key_id = nullptr;
 thread_local const std::string* verified_key_context = nullptr;
+thread_local const std::function<bool()>* allow_key_invocation = nullptr;
 class ScopedKeyContext {
  public:
-  ScopedKeyContext(const std::string& key, const std::string* context)
+  ScopedKeyContext(const std::string& key,
+                   const std::string* context,
+                   const std::function<bool()>& allow)
       : previous_key_(expected_key_id),
-        previous_context_(verified_key_context) {
+        previous_context_(verified_key_context),
+        previous_allow_(allow_key_invocation) {
     expected_key_id = &key;
     verified_key_context = context;
+    allow_key_invocation = &allow;
   }
   ~ScopedKeyContext() {
     expected_key_id = previous_key_;
     verified_key_context = previous_context_;
+    allow_key_invocation = previous_allow_;
   }
 
  private:
   const std::string* previous_key_;
   const std::string* previous_context_;
+  const std::function<bool()>* previous_allow_;
 };
 
 bool ResolveKey(const char* key_id,
@@ -61,12 +68,19 @@ bool ResolveKey(const char* key_id,
     provider_v2 = key_provider_v2;
   }
   *length = 0;
+  const auto allowed = [] {
+    return !allow_key_invocation || !*allow_key_invocation ||
+           (*allow_key_invocation)();
+  };
+  if (!allowed()) {
+    return false;
+  }
   const bool provided =
       verified_key_context
           ? provider_v2 && provider_v2(key_id, *verified_key_context, buffer,
                                        capacity, length)
           : provider && provider(key_id, buffer, capacity, length);
-  if (!provided || *length != 32) {
+  if (!provided || *length != 32 || !allowed()) {
     std::memset(buffer, 0, capacity);
     *length = 0;
     return false;
@@ -367,9 +381,13 @@ std::shared_ptr<const InterpreterPatchConfig> SelectInterpreterPatchForProcess(
   return process_patch;
 }
 
-bool CommitInterpreterSourceForProcess(const InterpreterPatchConfig* expected) {
+bool CommitInterpreterSourceForProcess(const InterpreterPatchConfig* expected,
+                                       const std::function<bool()>& commit) {
   std::lock_guard<std::mutex> lock(provider_mutex);
   if (committed_source_failed || process_patch.get() != expected) {
+    return false;
+  }
+  if (commit && !commit()) {
     return false;
   }
   // A BASE-only interpreter host may not have configured an updater. It still
@@ -439,7 +457,8 @@ bool ApplyInterpreterPatch(const InterpreterPatchConfig& config,
                            const fml::Mapping& artifact,
                            InterpreterPatchApi& api,
                            std::string* error,
-                           Dart_AotPatchInstallStatus* status) {
+                           Dart_AotPatchInstallStatus* status,
+                           bool* rejected_authenticated_image) {
   if (status) {
     *status = kDartAotPatchInstallRejected;
   }
@@ -532,6 +551,12 @@ bool ApplyInterpreterPatch(const InterpreterPatchConfig& config,
     }
     config.boot_source_begun->store(true);
   }
+  const auto allowed = [&] {
+    return !config.allow_operation || config.allow_operation();
+  };
+  if (!allowed()) {
+    return reject("Shorebird startup integrity refused");
+  }
   api.SetKeyCallback(ResolveKey);
   uint8_t* payload = nullptr;
   intptr_t length = 0;
@@ -541,7 +566,8 @@ bool ApplyInterpreterPatch(const InterpreterPatchConfig& config,
     ScopedKeyContext key_context(selected_key,
                                  config.selection_protocol_v2
                                      ? &config.verified_selection_json
-                                     : nullptr);
+                                     : nullptr,
+                                 config.allow_operation);
     installed = api.Install(artifact, options, &payload, &length, error,
                             &install_status);
   }
@@ -549,18 +575,18 @@ bool ApplyInterpreterPatch(const InterpreterPatchConfig& config,
     *status = install_status;
   }
   bool reloaded = false;
-  if (installed && payload && length > 0) {
+  if (installed && payload && length > 0 && allowed()) {
     // Decryption/authentication stays unchanged. Reject profile mixing before
     // asking the VM to stage any declarations; it owns final descriptor checks.
     if (config.full_replacement) {
       if (ValidateReplacementWrapper(payload, length, config.host_abi, false,
                                      error)) {
-        reloaded = api.Reload(payload, length, error);
+        reloaded = allowed() && api.Reload(payload, length, error);
       }
     } else if (IsReplacementWrapper(payload, length)) {
       *error = "Full replacement update requires a full replacement release";
     } else {
-      reloaded = api.Reload(payload, length, error);
+      reloaded = allowed() && api.Reload(payload, length, error);
     }
   } else if (installed) {
     *error = "Interpreter patch decrypted to an empty payload";
@@ -571,6 +597,9 @@ bool ApplyInterpreterPatch(const InterpreterPatchConfig& config,
   }
   if (installed && reloaded && status) {
     *status = kDartAotPatchInstallSuccess;
+  }
+  if (rejected_authenticated_image) {
+    *rejected_authenticated_image = installed && !reloaded && allowed();
   }
   return installed && reloaded;
 }
@@ -661,5 +690,15 @@ bool ApplyInterpreterReplacementBase(
     std::string* error) {
   return ValidateInterpreterReplacementBase(config, artifact, error) &&
          api.Reload(artifact.GetMapping(), artifact.GetSize(), error);
+}
+
+std::string ImageSourceIdentity(char kind, const fml::Mapping& image) {
+  if (!image.GetMapping() || image.GetSize() == 0) {
+    return {};
+  }
+  uint8_t digest[SHA256_DIGEST_LENGTH];
+  SHA256(image.GetMapping(), image.GetSize(), digest);
+  return std::string(1, kind) +
+         std::string(reinterpret_cast<const char*>(digest), sizeof(digest));
 }
 }  // namespace flutter::shorebird

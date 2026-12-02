@@ -36,6 +36,7 @@ import 'package:crypto/crypto.dart' show sha256;
 import '../artifacts.dart';
 import '../base/file_system.dart';
 import '../build_info.dart';
+import 'shorebird_deployment_trust.dart';
 import 'shorebird_ed25519.dart';
 import 'shorebird_release_trust.dart';
 
@@ -305,27 +306,33 @@ String? _machOArch(int cputype) => switch (cputype) {
 Map<String, String> measureShorebirdMachOArchitectures(Uint8List image) {
   final r = _Reader(image);
   final int magic = image.length >= 4 ? r.u32(0, Endian.big) : 0;
-  final slices = <Uint8List>[];
+  final slices = <(int?, Uint8List)>[];
   if (magic == 0xcafebabe || magic == 0xcafebabf) {
     final fat64 = magic == 0xcafebabf;
+    final stride = fat64 ? 32 : 20;
     final int count = r.u32(4, Endian.big);
+    r.slice(8, count * stride);
     for (var i = 0; i < count; i++) {
-      final int at = 8 + i * (fat64 ? 32 : 20);
-      final data = ByteData.sublistView(r.slice(at, fat64 ? 32 : 20));
+      final int at = 8 + i * stride;
+      final data = ByteData.sublistView(r.slice(at, stride));
       final int offset = fat64 ? data.getUint64(8) : data.getUint32(8);
       final int size = fat64 ? data.getUint64(16) : data.getUint32(12);
-      slices.add(r.slice(offset, size));
+      slices.add((data.getUint32(0), r.slice(offset, size)));
     }
   } else {
-    slices.add(image);
+    slices.add((null, image));
   }
   final measurements = <String, String>{};
-  for (final slice in slices) {
-    final (int cputype, String measurement) = _measureMachO(slice);
-    final String? arch = _machOArch(cputype);
-    if (arch != null) {
-      measurements[arch] = measurement;
+  for (final (int? declaredCpu, Uint8List slice) in slices) {
+    final (int cpu, String measurement) = _measureMachO(slice);
+    final String? arch = _machOArch(cpu);
+    if (arch == null || (declaredCpu != null && declaredCpu != cpu)) {
+      throw const FormatException('Invalid Mach-O architecture');
     }
+    if (measurements.containsKey(arch)) {
+      throw FormatException('Duplicate Mach-O architecture $arch');
+    }
+    measurements[arch] = measurement;
   }
   if (measurements.isEmpty) {
     throw const FormatException('No supported Mach-O architecture');
@@ -333,13 +340,112 @@ Map<String, String> measureShorebirdMachOArchitectures(Uint8List image) {
   return measurements;
 }
 
+/// Reads the platform load command from a measured ARM64 iOS engine.
+bool shorebirdIsIosDeviceEngine(Uint8List image) {
+  var reader = _Reader(image);
+  final int container = reader.u32(0, Endian.big);
+  if (container == 0xcafebabe || container == 0xcafebabf) {
+    if (reader.u32(4, Endian.big) != 1) {
+      return false;
+    }
+    final entry = ByteData.sublistView(reader.slice(8, container == 0xcafebabf ? 32 : 20));
+    reader = _Reader(
+      container == 0xcafebabf
+          ? reader.slice(entry.getUint64(8), entry.getUint64(16))
+          : reader.slice(entry.getUint32(8), entry.getUint32(12)),
+    );
+  }
+  if (reader.u32(0) != _kMhMagic64 || reader.u32(4) != 0x0100000c) {
+    return false;
+  }
+  final int count = reader.u32(16);
+  final int end = 32 + reader.u32(20);
+  var device = false;
+  var offset = 32;
+  for (var index = 0; index < count; index++) {
+    final int command = reader.u32(offset);
+    final int length = reader.u32(offset + 4);
+    if (length < 8 || offset + length > end) {
+      return false;
+    }
+    if (command == 0x32) {
+      // LC_BUILD_VERSION
+      if (length < 24 || reader.u32(offset + 8) != 2) {
+        // PLATFORM_IOS
+        return false;
+      }
+      device = true;
+    } else if (command == 0x25) {
+      // LC_VERSION_MIN_IPHONEOS
+      if (length != 16) {
+        return false;
+      }
+      device = true;
+    } else if (command == 0x24 || command == 0x2f || command == 0x30) {
+      return false; // Legacy macOS, tvOS and watchOS platform commands.
+    }
+    offset += length;
+  }
+  return device;
+}
+
 /// Updater arch name of an Android ABI directory.
-const _kAndroidAbiArches = <String, String>{
+const kShorebirdAndroidAbiArches = <String, String>{
   'arm64-v8a': 'aarch64',
   'armeabi-v7a': 'arm',
   'x86_64': 'x86_64',
   'x86': 'x86',
 };
+
+/// The platform and architecture that can load this ELF or PE engine.
+String shorebirdEngineHeaderArch(String platform, Uint8List image) {
+  final r = _Reader(image);
+  final String? arch;
+  if (platform == 'windows' && r.u16(0) == 0x5a4d) {
+    final int pe = r.u32(0x3c);
+    if (r.u32(pe) != 0x00004550 || r.u16(pe + 24) != 0x020b) {
+      throw const FormatException('Expected a PE32+ engine');
+    }
+    arch = switch (r.u16(pe + 4)) {
+      0x8664 => 'x86_64',
+      0xaa64 => 'aarch64',
+      _ => null,
+    };
+  } else if (platform != 'windows' &&
+      r.u32(0) == 0x464c457f &&
+      image[5] == 1 &&
+      image[6] == 1 &&
+      r.u16(0x10) == 3) {
+    arch = switch ((image[4], r.u16(0x12))) {
+      (1, 40) when platform == 'android' => 'arm',
+      (1, 3) when platform == 'android' => 'x86',
+      (2, 62) => 'x86_64',
+      (2, 183) => 'aarch64',
+      _ => null,
+    };
+  } else {
+    arch = null;
+  }
+  if (arch == null) {
+    throw FormatException('Unsupported $platform engine header');
+  }
+  return arch;
+}
+
+/// A build target's installed deployment platform.
+String shorebirdDeploymentPlatform(TargetPlatform target) {
+  final String name = target.getName();
+  if (name.startsWith('android')) {
+    return 'android';
+  }
+  return switch (target) {
+    TargetPlatform.ios => 'ios',
+    TargetPlatform.darwin => 'macos',
+    TargetPlatform.windows_x64 || TargetPlatform.windows_arm64 => 'windows',
+    TargetPlatform.linux_x64 || TargetPlatform.linux_arm64 => 'linux',
+    _ => throw FormatException('Unsupported hardened deployment target $name'),
+  };
+}
 
 final _kAndroidEngineLibrary = RegExp(r'^lib/([^/]+)/libflutter\.so$');
 
@@ -375,26 +481,36 @@ List<ShorebirdModuleMeasurement> shorebirdAndroidEngineModuleMeasurements(
     if (!jar.existsSync()) {
       throw FormatException('Hardened build cannot measure the engine module: $path is missing');
     }
+    final decoder = ZipDecoder();
     final libraries = <ArchiveFile>[
-      for (final ArchiveFile entry in ZipDecoder().decodeBytes(jar.readAsBytesSync()).files)
+      for (final ArchiveFile entry in decoder.decodeBytes(jar.readAsBytesSync()).files)
         if (entry.isFile && _kAndroidEngineLibrary.hasMatch(entry.name)) entry,
     ];
+    final names = <String>{};
+    if (<String>[
+      for (final header in decoder.directory.fileHeaders)
+        if (!names.add(header.filename)) header.filename,
+    ].isNotEmpty) {
+      throw FormatException('$path contains duplicate ZIP member names');
+    }
     if (libraries.length != 1) {
       throw FormatException(
         '$path must carry exactly one lib/<abi>/libflutter.so, not ${libraries.length}',
       );
     }
     final String abi = _kAndroidEngineLibrary.firstMatch(libraries.single.name)!.group(1)!;
-    final String? arch = _kAndroidAbiArches[abi];
+    final String? arch = kShorebirdAndroidAbiArches[abi];
     if (arch == null) {
       throw FormatException('$path carries an engine for the unsupported ABI $abi');
     }
     if (measurements.containsKey(arch)) {
       throw FormatException('Two engine jars carry a libflutter.so for $abi');
     }
-    measurements[arch] = measureShorebirdModuleImage(
-      Uint8List.fromList(libraries.single.content as List<int>),
-    );
+    final image = Uint8List.fromList(libraries.single.content as List<int>);
+    if (shorebirdEngineHeaderArch('android', image) != arch) {
+      throw FormatException('$path carries an engine with the wrong ELF header for $abi');
+    }
+    measurements[arch] = measureShorebirdModuleImage(image);
   }
   return <ShorebirdModuleMeasurement>[
     for (final String arch in measurements.keys.toList()..sort())
@@ -453,16 +569,25 @@ List<ShorebirdModuleMeasurement> shorebirdEngineModuleMeasurements({
     relative,
   );
 
+  List<ShorebirdModuleMeasurement> desktop(String platform, String arch, Uint8List image) {
+    if (shorebirdEngineHeaderArch(platform, image) != arch) {
+      throw FormatException('The $platform engine is not for $arch');
+    }
+    return <ShorebirdModuleMeasurement>[
+      ShorebirdModuleMeasurement(platform, arch, measureShorebirdModuleImage(image)),
+    ];
+  }
+
   switch (targetPlatform) {
     case TargetPlatform.ios:
+      final Map<String, String> slices = measureShorebirdMachOArchitectures(
+        read(path(Artifact.flutterXcframework, 'ios-arm64/Flutter.framework/Flutter')),
+      );
+      if (slices.length != 1 || !slices.containsKey('aarch64')) {
+        throw const FormatException('The iOS device engine must be ARM64');
+      }
       return <ShorebirdModuleMeasurement>[
-        ShorebirdModuleMeasurement(
-          'ios',
-          'aarch64',
-          measureShorebirdModuleImage(
-            read(path(Artifact.flutterXcframework, 'ios-arm64/Flutter.framework/Flutter')),
-          ),
-        ),
+        ShorebirdModuleMeasurement('ios', 'aarch64', slices['aarch64']!),
       ];
     case TargetPlatform.darwin:
       final Map<String, String> slices = measureShorebirdMachOArchitectures(
@@ -483,26 +608,18 @@ List<ShorebirdModuleMeasurement> shorebirdEngineModuleMeasurements({
       ];
     case TargetPlatform.windows_x64:
     case TargetPlatform.windows_arm64:
-      return <ShorebirdModuleMeasurement>[
-        ShorebirdModuleMeasurement(
-          'windows',
-          targetPlatform == TargetPlatform.windows_x64 ? 'x86_64' : 'aarch64',
-          measureShorebirdModuleImage(
-            read(path(Artifact.windowsDesktopPath, 'flutter_windows.dll')),
-          ),
-        ),
-      ];
+      return desktop(
+        'windows',
+        targetPlatform == TargetPlatform.windows_x64 ? 'x86_64' : 'aarch64',
+        read(path(Artifact.windowsDesktopPath, 'flutter_windows.dll')),
+      );
     case TargetPlatform.linux_x64:
     case TargetPlatform.linux_arm64:
-      return <ShorebirdModuleMeasurement>[
-        ShorebirdModuleMeasurement(
-          'linux',
-          targetPlatform == TargetPlatform.linux_x64 ? 'x86_64' : 'aarch64',
-          measureShorebirdModuleImage(
-            read(path(Artifact.linuxDesktopPath, 'libflutter_linux_gtk.so')),
-          ),
-        ),
-      ];
+      return desktop(
+        'linux',
+        targetPlatform == TargetPlatform.linux_x64 ? 'x86_64' : 'aarch64',
+        read(path(Artifact.linuxDesktopPath, 'libflutter_linux_gtk.so')),
+      );
     case TargetPlatform.android:
     case TargetPlatform.android_arm:
     case TargetPlatform.android_arm64:
@@ -704,30 +821,43 @@ String appendShorebirdBuildManifest(
   }
   if (!config.endsWith('\n') ||
       config.contains('\r') ||
-      config.contains(kShorebirdBuildManifestKey)) {
-    throw const FormatException('Hardened shorebird.yaml cannot carry a build manifest');
+      config.contains('\u0000') ||
+      config.contains(kShorebirdBuildManifestKey) ||
+      config.contains(kShorebirdDeploymentTrustKey)) {
+    throw const FormatException('Hardened shorebird.yaml contains invalid manifest input');
   }
-  final bool android = targetPlatform.getName().startsWith('android');
-  if (androidSigningCerts.isNotEmpty && !android) {
-    throw FormatException(
-      '$kShorebirdAndroidSigningCertEnvVar applies only to Android builds, not '
-      '${targetPlatform.getName()}',
-    );
+  if (!shorebirdSha256Id.hasMatch(toolchainId)) {
+    throw const FormatException('toolchain_id must be sha256:<64 lowercase hex>');
   }
-  // The updater verifies a team identifier only on macOS; iOS has no public
-  // API for it and would fail closed, so a build never declares one there.
-  if (appleTeamIds.isNotEmpty && targetPlatform != TargetPlatform.darwin) {
-    throw FormatException(
-      '$kShorebirdAppleTeamIdsEnvVar applies only to macOS builds, not ${targetPlatform.getName()}',
-    );
+  final String platform = shorebirdDeploymentPlatform(targetPlatform);
+  List<String> sorted(List<String> pins) => pins.toSet().toList()..sort();
+  final identity = ShorebirdPackageIdentity.fromJson(<String, List<String>>{
+    kShorebirdAndroidIdentityKey: sorted(androidSigningCerts),
+    kShorebirdAppleIdentityKey: sorted(appleTeamIds),
+    if (windowsSigningCerts.isNotEmpty) kShorebirdWindowsIdentityKey: sorted(windowsSigningCerts),
+  });
+  final String declaration = developmentExceptions && !identity.hasSigners
+      ? kShorebirdDevelopmentFixture
+      : kShorebirdDeploymentTrust[platform]!;
+  final String? problem = identity.deploymentProblem(
+    platform,
+    declaration,
+    development: developmentExceptions,
+  );
+  if (problem != null) {
+    throw FormatException(problem);
   }
-  if (windowsSigningCerts.isNotEmpty &&
-      targetPlatform != TargetPlatform.windows_x64 &&
-      targetPlatform != TargetPlatform.windows_arm64) {
-    throw FormatException(
-      '$kShorebirdWindowsSigningCertEnvVar applies only to Windows builds, not '
-      '${targetPlatform.getName()}',
-    );
+  final signedConfig = '$config$kShorebirdDeploymentTrustKey: $declaration\n';
+  final arches = <String>{};
+  if (modules.isEmpty ||
+      modules.any(
+        (ShorebirdModuleMeasurement module) =>
+            module.platform != platform ||
+            !kShorebirdSupportedArches[platform]!.contains(module.arch) ||
+            !shorebirdSha256Id.hasMatch(module.measurement) ||
+            !arches.add(module.arch),
+      )) {
+    throw FormatException('Invalid or duplicate $platform engine module binding');
   }
   final List<int> publicKey = trust.roleKey(ShorebirdSigningRole.buildManifest, signer.keyId);
   // Field order is fixed for reproducible output; the signature covers the
@@ -741,17 +871,11 @@ String appendShorebirdBuildManifest(
     if (diversified) 'diversification_profile_id': diversificationProfileId,
     'signer_key_id': signer.keyId,
     'delegations_sha256': trust.delegationsSha256,
-    'config_sha256': sha256.convert(utf8.encode(config)).toString(),
+    'config_sha256': sha256.convert(utf8.encode(signedConfig)).toString(),
     'modules': <Map<String, String>>[
       for (final ShorebirdModuleMeasurement module in modules) module.toJson(),
     ],
-    'package_identity': <String, List<String>>{
-      'android_signing_cert_sha256': androidSigningCerts,
-      'apple_team_ids': appleTeamIds,
-      // Contract §12 (P6): written only when declared, so every manifest
-      // without a Windows identity keeps its pre-P6 bytes.
-      if (windowsSigningCerts.isNotEmpty) 'windows_signing_cert_sha256': windowsSigningCerts,
-    },
+    'package_identity': identity.toJson(),
   });
   final List<int> manifestBytes = utf8.encode(manifest);
   final List<int> message = utf8.encode(
@@ -764,7 +888,7 @@ String appendShorebirdBuildManifest(
     );
   }
   final String prefix = diversified ? _kDiversifiedTokenPrefix : _kTokenPrefix;
-  return '$config$kShorebirdBuildManifestKey: '
+  return '$signedConfig$kShorebirdBuildManifestKey: '
       '$prefix${_b64url(manifestBytes)}.${_b64url(signature)}.'
       '${_b64url(utf8.encode(trust.compactBundle))}\n';
 }

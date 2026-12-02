@@ -11,6 +11,7 @@ import '../base/io.dart';
 import '../build_info.dart';
 import '../globals.dart' as globals;
 import 'shorebird_build_manifest.dart';
+import 'shorebird_deployment_trust.dart';
 import 'shorebird_interpreter.dart';
 import 'shorebird_native_selection.dart';
 import 'shorebird_release_trust.dart';
@@ -302,6 +303,7 @@ const _kShorebirdReservedSecurityKeys = <String>[
   kShorebirdSecurityDevelopmentExceptionsKey,
   kShorebirdDiversificationProfileIdKey,
   kShorebirdBuildManifestKey,
+  kShorebirdDeploymentTrustKey,
 ];
 
 Map<String, dynamic> compileShorebirdYaml(
@@ -410,6 +412,12 @@ Map<String, dynamic> _applyHardenedProfile(
         '($kShorebirdSecurityDevelopmentExceptionsEnvVar=true) may use it',
       );
     }
+  }
+  if (source.containsKey('auto_update') && source['auto_update'] is! bool) {
+    throw const FormatException('auto_update must be true or false');
+  }
+  if (source.containsKey('selection_protocol') && source['selection_protocol'] is! int) {
+    throw const FormatException('selection_protocol must be a supported integer');
   }
   final Object? publicKey = compiled['patch_public_key'];
   if (publicKey is! String || publicKey.trim().isEmpty) {

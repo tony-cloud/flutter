@@ -117,6 +117,8 @@ if (_shorebird_security_diversified) {
 }
 
 if (_shorebird_security_hardened) {
+  assert(!shorebird_mixed_mode && !shorebird_mixed_dev_patch,
+         "Hardened engines cannot enable mixed-mode fixture sources")
   assert(shorebird_toolchain_id != "",
          "A hardened engine requires shorebird_toolchain_id")
   assert(shorebird_release_root != "",

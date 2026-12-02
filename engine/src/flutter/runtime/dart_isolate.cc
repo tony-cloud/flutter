@@ -120,6 +120,11 @@ std::weak_ptr<DartIsolate> DartIsolate::CreateRunningRootIsolate(
     FML_LOG(ERROR) << "Invalid isolate snapshot.";
     return {};
   }
+  if (settings.shorebird_boot_refused ||
+      (settings.shorebird_allow_interpreter_operations &&
+       !settings.shorebird_allow_interpreter_operations())) {
+    return {};
+  }
 
   if (!isolate_configuration) {
     FML_LOG(ERROR) << "Invalid isolate configuration.";
@@ -199,16 +204,22 @@ std::weak_ptr<DartIsolate> DartIsolate::CreateRunningRootIsolate(
   if (!spawning_isolate && (selected_patch || bundled_base)) {
     std::string error;
     Dart_AotPatchInstallStatus install_status = kDartAotPatchInstallRejected;
+    bool rejected_authenticated_image = false;
     bool installed;
     {
       tonic::DartState::Scope scope(isolate.get());
       installed = shorebird::InstallInterpreterCodeForFreshGroup(
           selected_patch.get(), bundled_base.get(),
           [&] {
-            return shorebird::ApplyInterpreterPatch(*selected_patch, &error,
-                                                    &install_status);
+            return shorebird::ApplyInterpreterPatch(
+                *selected_patch, &error, &install_status,
+                &rejected_authenticated_image);
           },
           [&] {
+            if (settings.shorebird_allow_interpreter_operations &&
+                !settings.shorebird_allow_interpreter_operations()) {
+              return false;
+            }
             return shorebird::ApplyInterpreterReplacementBase(*bundled_base,
                                                               &error);
           },
@@ -219,9 +230,11 @@ std::weak_ptr<DartIsolate> DartIsolate::CreateRunningRootIsolate(
                      << error;
       if (selected_patch) {
         shorebird::RejectInterpreterPatchForProcess([&] {
-          if (shorebird::IsInterpreterPatchRetryableFailure(*selected_patch,
-                                                            install_status) &&
-              settings.shorebird_launch_deferred_callback) {
+          if (selected_patch->abort_boot_source) {
+            selected_patch->abort_boot_source(rejected_authenticated_image);
+          } else if (shorebird::IsInterpreterPatchRetryableFailure(
+                         *selected_patch, install_status) &&
+                     settings.shorebird_launch_deferred_callback) {
             // Finalize the outcome before BASE becomes visible to any engine,
             // including engines on independent UI task runners.
             if (!settings.shorebird_launch_deferred_callback(
@@ -243,7 +256,12 @@ std::weak_ptr<DartIsolate> DartIsolate::CreateRunningRootIsolate(
   // commitment arbitrates any concurrent refusal before making this group
   // runnable: a stale installed group is destroyed and can retry only BASE.
   if (interpreter_source &&
-      !shorebird::CommitInterpreterSourceForProcess(selected_patch.get())) {
+      !shorebird::CommitInterpreterSourceForProcess(selected_patch.get(), [&] {
+        return !settings.shorebird_commit_interpreter_source ||
+               settings.shorebird_commit_interpreter_source(
+                   selected_patch.get(),
+                   settings.shorebird_interpreter_base_identity);
+      })) {
     FML_LOG(ERROR) << "Interpreter process source changed during installation";
     return {};
   }

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "flutter/common/constants.h"
+#include "flutter/fml/command_line.h"
 #include "flutter/fml/logging.h"
 #include "flutter/fml/paths.h"
 #include "flutter/shell/common/shorebird/shorebird.h"
@@ -47,6 +48,78 @@ NSString* const kFlutterSettingsChannel = @"flutter/settings";
 NSString* const kFlutterLifecycleChannel = @"flutter/lifecycle";
 
 using flutter::kFlutterImplicitViewId;
+
+#if SHOREBIRD_SECURITY_HARDENED
+namespace {
+
+bool HasExternalShorebirdSource(const std::vector<std::string>& switches) {
+  std::vector<std::string> arguments = {"flutter"};
+  arguments.insert(arguments.end(), switches.begin(), switches.end());
+  const auto commandLine = fml::CommandLineFromIterators(arguments.begin(), arguments.end());
+  for (const auto* option : {
+           "aot-shared-library-name",
+           "aot-vmservice-shared-library-name",
+           "snapshot-asset-path",
+           "vm-snapshot-data",
+           "vm-snapshot-instr",
+           "isolate-snapshot-data",
+           "isolate-snapshot-instr",
+           "flutter-assets-dir",
+       }) {
+    if (commandLine.HasOption(option)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+FlutterEngineAOTData LoadPreparedMacOSPatch(const flutter::shorebird::PreparedBootSource& source,
+                                            FlutterEngineCollectAOTDataFnPtr collect) {
+  using flutter::shorebird::PreparedBootSource;
+  auto& updater = flutter::shorebird::Updater::Instance();
+  if (source.kind() != PreparedBootSource::Kind::kPath || !collect ||
+      !updater.DynamicOperationAllowed()) {
+    return nullptr;
+  }
+
+  struct LoadedPatch {
+    uint64_t selection_id;
+    std::string path;
+    std::string identity;
+    std::unique_ptr<_FlutterEngineAOTData, FlutterEngineCollectAOTDataFnPtr> data;
+  };
+  // Updater::LoadPreparedBootSource serializes every call to this loader.
+  static std::optional<LoadedPatch> loaded;
+  if (loaded) {
+    return source.selection_id() == loaded->selection_id && source.path() == loaded->path &&
+                   updater.CommitLoadSource(false, loaded->identity)
+               ? loaded->data.get()
+               : nullptr;
+  }
+
+  auto image = flutter::shorebird::LoadOwnedInterpreterArtifact(source.path());
+  if (!image) {
+    return nullptr;
+  }
+  const auto digest = flutter::shorebird::ImageSourceIdentity('P', *image);
+  if (digest.empty()) {
+    return nullptr;
+  }
+  auto identity =
+      flutter::shorebird::PreparedSourceIdentity(source.selection_id()) + digest.substr(1);
+  FlutterEngineAOTData data = nullptr;
+  if (!updater.CommitLoadSource(false, identity) ||
+      flutter::shorebird::CreateAOTDataFromMemory(image->GetMapping(), image->GetSize(),
+                                                  source.selection_id(), &data) != kSuccess) {
+    return nullptr;
+  }
+  loaded.emplace(
+      LoadedPatch{source.selection_id(), source.path(), std::move(identity), {data, collect}});
+  return updater.DynamicOperationAllowed() ? loaded->data.get() : nullptr;
+}
+
+}  // namespace
+#endif
 
 /**
  * Constructs and returns a FlutterLocale struct corresponding to |locale|, which must outlive
@@ -669,47 +742,42 @@ static void SetThreadPriority(FlutterThreadPriority priority) {
       FLUTTER_ENGINE_VERSION, rendererConfig, projectArgs, (__bridge void*)self, &_engine, args);
 }
 
-- (NSString*)shorebirdYamlContents {
-  NSString* path = [_project.assetsPath stringByAppendingPathComponent:@"shorebird.yaml"];
-  return [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] ?: @"";
+- (std::string)readShorebirdYamlAtPath:(const std::string&)path {
+  return flutter::ReadInstalledShorebirdYaml(path);
 }
 
-- (BOOL)configureShorebird:(NSString**)patchPath {
-  NSLog(@"[shorebird] setting up non-linker shorebird");
-  NSString* bundlePath =
-      [[NSBundle bundleWithURL:[NSBundle.mainBundle.privateFrameworksURL
-                                   URLByAppendingPathComponent:@"App.framework"]] bundlePath];
-  bundlePath = [bundlePath stringByAppendingString:@"/App"];
-  NSString* assetsPath = _project.assetsPath;
-  NSURL* shorebirdYamlPath = [NSURL URLWithString:@"shorebird.yaml"
-                                    relativeToURL:[NSURL fileURLWithPath:assetsPath]];
-  NSString* shorebirdYamlContents = [NSString stringWithContentsOfURL:shorebirdYamlPath
-                                                             encoding:NSUTF8StringEncoding
-                                                                error:nil];
-  NSString* appVersion =
-      [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-  NSString* appBuildNumber = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"];
-  std::string cache_path =
-      fml::paths::JoinPaths({getenv("HOME"), "Library", "Application Support", "shorebird"});
-  flutter::ReleaseVersion release_version = {appVersion.UTF8String, appBuildNumber.UTF8String};
-  flutter::ShorebirdConfigArgs shorebird_args(cache_path, cache_path, bundlePath.UTF8String,
-                                              shorebirdYamlContents.UTF8String, release_version);
-  shorebird_args.assets_path = assetsPath.UTF8String ?: "";
-  NSLog(@"[shorebird] calling ConfigureShorebird");
-  std::string patch_path;
-  auto res = flutter::ConfigureShorebird(shorebird_args, patch_path);
-  if (!res) {
-    NSLog(@"[shorebird] ConfigureShorebird failed");
-    return NO;
-  }
-
-  NSLog(@"[shorebird] ConfigureShorebird success!");
-  if (patch_path.empty()) {
-    return NO;
-  }
-  *patchPath = [NSString stringWithUTF8String:patch_path.c_str()];
-  NSLog(@"[shorebird] patchPath: %@", *patchPath);
-  return YES;
+- (flutter::shorebird::StartupResult)
+    configureShorebird:(std::string*)patchPath
+                policy:(const flutter::InstalledShorebirdPolicy&)policy
+                 paths:(const FlutterShorebirdPackagedPaths&)paths {
+  NSString* version =
+      [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"";
+  NSString* build = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"";
+  const auto cachePath = fml::paths::JoinPaths(
+      {NSHomeDirectory().UTF8String, "Library", "Application Support", "shorebird"});
+  flutter::ShorebirdConfigArgs args(cachePath, cachePath, paths.executable, "",
+                                    {version.UTF8String, build.UTF8String});
+  args.assets_path = paths.assets;
+#if SHOREBIRD_SECURITY_HARDENED
+  const auto establish = [&](const std::string& scope, uint8_t* fingerprint) {
+    using flutter::shorebird::HostReadiness;
+    std::string identity;
+    const auto readiness =
+        flutter::shorebird::VerifyMacOSShorebirdPackagedHost(paths, policy, scope, identity);
+    if (readiness != HostReadiness::kReady) {
+      return readiness;
+    }
+    const auto digest = flutter::shorebird::ImageSourceIdentity('M', fml::DataMapping(identity));
+    if (digest.size() != 33) {
+      return HostReadiness::kConfigurationRefused;
+    }
+    std::copy_n(digest.data() + 1, 32, fingerprint);
+    return HostReadiness::kReady;
+  };
+  return flutter::ConfigureShorebird(args, policy, *patchPath, true, establish);
+#else
+  return flutter::ConfigureShorebird(args, policy, *patchPath);
+#endif
 }
 
 - (BOOL)runWithEntrypoint:(NSString*)entrypoint {
@@ -722,11 +790,40 @@ static void SetThreadPriority(FlutterThreadPriority priority) {
     return NO;
   }
 
-  [self addInternalPlugins];
+#if SHOREBIRD_SECURITY_HARDENED
+  const auto paths = FLTResolveShorebirdPackagedPaths(
+      NSBundle.mainBundle.bundlePath, _project.shorebirdDartBundlePath,
+      _project.shorebirdDartExecutablePath, _project.assetsPath);
+  const flutter::InstalledShorebirdPolicy installedPolicy(
+      [self readShorebirdYamlAtPath : paths.yaml],
+      flutter::shorebird::MacOSPolicyResource { paths.owner, paths.executable, paths.yaml });
+#else
+  const FlutterShorebirdPackagedPaths paths = {
+      _project.shorebirdDartExecutablePath.UTF8String ?: "",
+      _project.assetsPath.UTF8String ?: "",
+      [_project.assetsPath stringByAppendingPathComponent:@"shorebird.yaml"].UTF8String ?: "",
+      "",
+  };
+  const flutter::InstalledShorebirdPolicy installedPolicy(
+      [self readShorebirdYamlAtPath:paths.yaml]);
+#endif
+  if (!installedPolicy.admitted() &&
+      installedPolicy.result() != flutter::shorebird::StartupResult::kUnconfigured) {
+    return NO;
+  }
 
+  std::vector<std::string> switches = self.switches;
+#if SHOREBIRD_SECURITY_HARDENED
+  flutter::RequireSelectionV2IfMarked(installedPolicy.bytes());
+  if (paths.executable.empty() || paths.yaml.empty() || HasExternalShorebirdSource(switches)) {
+    flutter::RefuseShorebirdConfiguration();
+    return NO;
+  }
+#endif
+
+  [self addInternalPlugins];
   // The first argument of argv is required to be the executable name.
   std::vector<const char*> argv = {[self.executableName UTF8String]};
-  std::vector<std::string> switches = self.switches;
 
   // Enable Impeller only if specifically asked for from the project or cmdline arguments.
   if (std::find(switches.begin(), switches.end(), "--enable-impeller=false") != switches.end()) {
@@ -760,7 +857,7 @@ static void SetThreadPriority(FlutterThreadPriority priority) {
 
   FlutterProjectArgs flutterArguments = {};
   flutterArguments.struct_size = sizeof(FlutterProjectArgs);
-  flutterArguments.assets_path = _project.assetsPath.UTF8String;
+  flutterArguments.assets_path = paths.assets.c_str();
   flutterArguments.icu_data_path = _project.ICUDataPath.UTF8String;
   flutterArguments.command_line_argc = static_cast<int>(argv.size());
   flutterArguments.command_line_argv = argv.empty() ? nullptr : argv.data();
@@ -834,32 +931,53 @@ static void SetThreadPriority(FlutterThreadPriority priority) {
   };
   flutterArguments.custom_task_runners = &custom_task_runners;
 
-  NSString* interpreterYaml = [self shorebirdYamlContents];
-  // An invalid full-profile declaration is still a full profile. It must reach
-  // the private initializer and fail closed without touching the native path.
-  const bool fullInterpreter =
-      flutter::LoadInterpreterReplacementBaseConfig(
-          interpreterYaml.UTF8String, _project.assetsPath.UTF8String ?: "") != nullptr;
+  const bool fullInterpreter = flutter::LoadInterpreterReplacementBaseConfig(
+                                   installedPolicy.bytes(), paths.assets) != nullptr;
+  bool updaterConfigured = false;
+  flutter::Settings nativeSnapshot;
   if (!fullInterpreter) {
-    NSString* patchPath = nil;
-    if (![self configureShorebird:&patchPath]) {
-      // No patch exists, or we failed to configure shorebird.
-      patchPath = nil;
+    std::string patchPath;
+    const auto startup = [self configureShorebird:&patchPath policy:installedPolicy paths:paths];
+    updaterConfigured = startup == flutter::shorebird::StartupResult::kAdmitted;
+#if SHOREBIRD_SECURITY_HARDENED
+    if (!updaterConfigured) {
+      return NO;
     }
-    // Test fixtures may use ELF; normal native applications resolve their
-    // snapshot from the linked App.framework when this asset is absent.
-    NSString* baseElfPath =
-        [NSString pathWithComponents:@[ _project.assetsPath, @"app_elf_snapshot.so" ]];
+    FlutterEngineAOTData preparedPatch = nullptr;
     if (_embedderAPI.RunsAOTCompiledDartCode()) {
-      flutter::LoadPatchOrBase(patchPath ? patchPath.UTF8String : "", baseElfPath.UTF8String,
+      auto& updater = flutter::shorebird::Updater::Instance();
+      auto loadBase = [&]() {
+        return flutter::shorebird::ConfigureSignedNativeHost(paths.executable, nativeSnapshot);
+      };
+      const bool loaded = updater.UsesPreparedBootSource() &&
+                          updater.LoadPreparedBootSource(
+                              [&](flutter::shorebird::PreparedBootSource& source) {
+                                preparedPatch =
+                                    LoadPreparedMacOSPatch(source, _embedderAPI.CollectAOTData);
+                                return preparedPatch != nullptr;
+                              },
+                              loadBase);
+      if (!loaded) {
+        flutter::RefuseShorebirdConfiguration();
+        return NO;
+      }
+    }
+    flutterArguments.aot_data = preparedPatch;
+#else
+    if (!updaterConfigured && flutter::shorebird::Updater::Instance().RequiresSelectionV2()) {
+      return NO;
+    }
+    if (_embedderAPI.RunsAOTCompiledDartCode()) {
+      NSString* baseElfPath =
+          [NSString pathWithComponents:@[ _project.assetsPath, @"app_elf_snapshot.so" ]];
+      flutter::LoadPatchOrBase(patchPath, baseElfPath.UTF8String ?: "",
                                [self](const std::string& path) {
                                  [self loadAOTData:@(path.c_str())];
                                  return self->_aotData != nullptr;
                                });
     }
-    if (_aotData) {
-      flutterArguments.aot_data = _aotData;
-    }
+    flutterArguments.aot_data = _aotData;
+#endif
   }
 
   flutterArguments.compositor = [self createFlutterCompositor];
@@ -889,13 +1007,22 @@ static void SetThreadPriority(FlutterThreadPriority priority) {
     NSString* build = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"";
     const std::string cachePath = fml::paths::JoinPaths(
         {NSHomeDirectory().UTF8String, "Library", "Application Support", "shorebird"});
-    flutter::ShorebirdConfigArgs args(
-        cachePath, cachePath, _project.shorebirdDartExecutablePath.UTF8String ?: "",
-        interpreterYaml.UTF8String, {version.UTF8String, build.UTF8String});
+    flutter::ShorebirdConfigArgs args(cachePath, cachePath, paths.executable, "",
+                                      {version.UTF8String, build.UTF8String});
+    args.assets_path = paths.assets;
+    args.installed_policy = &installedPolicy;
     result = [self initializeShorebirdInterpreter:&args
                                    rendererConfig:&rendererConfig
                                       projectArgs:&flutterArguments];
   } else {
+#if SHOREBIRD_SECURITY_HARDENED
+    if (!flutter::shorebird::Updater::Instance().DynamicOperationAllowed()) {
+      flutter::RefuseShorebirdConfiguration();
+      return NO;
+    }
+#endif
+    flutter::ScopedShorebirdLaunch launch(
+        updaterConfigured, nativeSnapshot.vm_snapshot_data ? &nativeSnapshot : nullptr);
     result = _embedderAPI.Initialize(FLUTTER_ENGINE_VERSION, &rendererConfig, &flutterArguments,
                                      (__bridge void*)(self), &_engine);
   }

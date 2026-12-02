@@ -56,6 +56,7 @@ extern const intptr_t kPlatformStrongDillSize;
 #include "flutter/fml/paths.h"
 #include "flutter/fml/trace_event.h"
 #include "flutter/shell/common/rasterizer.h"
+#include "flutter/shell/common/shorebird/shorebird.h"
 #include "flutter/shell/common/switches.h"
 #include "flutter/shell/platform/embedder/embedder.h"
 #include "flutter/shell/platform/embedder/embedder_engine.h"
@@ -1834,7 +1835,7 @@ FlutterEngineResult flutter::shorebird::CreateAOTDataFromFD(
 }
 #endif  // FML_OS_LINUX
 
-#if FML_OS_WIN || FML_OS_LINUX
+#if FML_OS_WIN || FML_OS_LINUX || (FML_OS_MACOSX && !FML_OS_IOS)
 FlutterEngineResult flutter::shorebird::CreateAOTDataFromMemory(
     const uint8_t* bytes,
     uint64_t length,
@@ -1890,7 +1891,7 @@ FlutterEngineResult flutter::shorebird::CreateAOTDataFromMemory(
   *data_out = data.release();
   return kSuccess;
 }
-#endif  // FML_OS_WIN || FML_OS_LINUX
+#endif
 
 FlutterEngineResult FlutterEngineCollectAOTData(FlutterEngineAOTData data) {
   if (!data) {
@@ -2217,6 +2218,14 @@ FlutterEngineResult InitializeEngine(
   }
 
   flutter::Settings settings = flutter::SettingsFromCommandLine(command_line);
+#if FML_OS_MACOSX && !FML_OS_IOS && SHOREBIRD_SECURITY_HARDENED
+  if (shorebird_args && !settings.assets_path.empty()) {
+    flutter::RefuseShorebirdConfiguration();
+    return LOG_EMBEDDER_ERROR(
+        kInvalidArguments,
+        "Signed interpreter assets must come from the application bundle.");
+  }
+#endif
 
   if (SAFE_ACCESS(args, aot_data, nullptr)) {
     if (SAFE_ACCESS(args, vm_snapshot_data, nullptr) ||
@@ -2235,6 +2244,7 @@ FlutterEngineResult InitializeEngine(
   } else {
     PopulateJITSnapshotMappingCallbacks(args, settings);
   }
+  flutter::ScopedShorebirdLaunch::Apply(settings);
 
   settings.icu_data_path = icu_data_path;
   settings.assets_path = args->assets_path;
@@ -2650,8 +2660,31 @@ FlutterEngineResult flutter::shorebird::InitializeWithShorebirdInterpreter(
     FLUTTER_API_SYMBOL(FlutterEngine) * engine_out,
     const ShorebirdConfigArgs* shorebird_args) {
   if (!shorebird_args) {
+    (void)InstalledShorebirdPolicy(std::string{});
     return LOG_EMBEDDER_ERROR(kInvalidArguments,
                               "Signed interpreter configuration was missing.");
+  }
+  if (!shorebird_args->installed_policy) {
+#if FML_OS_MACOSX && !FML_OS_IOS && SHOREBIRD_SECURITY_HARDENED
+    const char* assets = project_args
+                             ? SAFE_ACCESS(project_args, assets_path, nullptr)
+                             : nullptr;
+    const auto paths = ResolveMacOSInterpreterPaths(
+        shorebird_args->release_app_library_path, assets ? assets : "");
+    const InstalledShorebirdPolicy policy(
+        shorebird_args->shorebird_yaml,
+        MacOSPolicyResource{paths.owner, paths.executable, paths.yaml});
+#else
+    const InstalledShorebirdPolicy policy(shorebird_args->shorebird_yaml);
+#endif
+    auto args = *shorebird_args;
+    args.installed_policy = &policy;
+    return InitializeWithShorebirdInterpreter(
+        version, renderer_config, project_args, user_data, engine_out, &args);
+  }
+  if (!shorebird_args->installed_policy->admitted()) {
+    return LOG_EMBEDDER_ERROR(kInvalidArguments,
+                              "Installed interpreter policy was refused.");
   }
   return InitializeEngine(version, renderer_config, project_args, user_data,
                           engine_out, shorebird_args);

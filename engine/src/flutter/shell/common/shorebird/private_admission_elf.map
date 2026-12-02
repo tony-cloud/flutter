@@ -1,0 +1,15 @@
+{
+  local:
+    shorebird_admit_installed_yaml;
+    shorebird_admission_open;
+    shorebird_bind_*;
+    shorebird_commit_load_source;
+    shorebird_dynamic_operation_allowed;
+    shorebird_init_with_host;
+    shorebird_last_admission_*;
+    shorebird_open_admitted_linux_base;
+    shorebird_open_linux_bundled_base;
+    shorebird_record_configuration_refusal;
+    shorebird_reject_staged_patch;
+    shorebird_validate_patch_source;
+};

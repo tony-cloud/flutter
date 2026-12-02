@@ -23,6 +23,52 @@ FLUTTER_ASSERT_ARC
 - (void)tearDown {
 }
 
+#if SHOREBIRD_SECURITY_HARDENED
+- (void)testShorebirdHostRejectsOverridesAndBundleEscapesBeforeLoading {
+  NSFileManager* files = NSFileManager.defaultManager;
+  NSString* temporary =
+      [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+  NSString* app = [temporary stringByAppendingPathComponent:@"Runner.app"];
+  NSString* packaged = [app stringByAppendingPathComponent:@"Frameworks/App.framework/App"];
+  NSString* foreign =
+      [temporary stringByAppendingPathComponent:@"Runner.app-other/Frameworks/App.framework/App"];
+  for (NSString* fixture in @[ packaged, foreign ]) {
+    XCTAssertTrue([files createDirectoryAtPath:fixture.stringByDeletingLastPathComponent
+                   withIntermediateDirectories:YES
+                                    attributes:nil
+                                         error:nil]);
+    XCTAssertTrue([files createFileAtPath:fixture contents:[NSData data] attributes:nil]);
+  }
+  NSString* escape = [app stringByAppendingPathComponent:@"Frameworks/Outside"];
+  XCTAssertTrue([files createSymbolicLinkAtPath:escape withDestinationPath:foreign error:nil]);
+
+  flutter::Settings original;
+  original.application_library_paths = {packaged.UTF8String};
+  XCTAssertTrue(FLTPrepareShorebirdPackagedHost(original, app, packaged));
+  XCTAssertTrue(original.shorebird_strict_snapshot_callbacks);
+  XCTAssertTrue(static_cast<bool>(original.vm_snapshot_data));
+
+  flutter::Settings outside;
+  XCTAssertFalse(FLTPrepareShorebirdPackagedHost(outside, app, foreign));
+  XCTAssertFalse(FLTPrepareShorebirdPackagedHost(outside, app, escape));
+  outside.application_library_paths = {foreign.UTF8String};
+  XCTAssertFalse(FLTPrepareShorebirdPackagedHost(outside, app, packaged));
+
+  flutter::Settings overridePath;
+  overridePath.vm_snapshot_data_path = foreign.UTF8String;
+  XCTAssertFalse(FLTPrepareShorebirdPackagedHost(overridePath, app, packaged));
+  flutter::Settings overrideCallback;
+  int invoked = 0;
+  overrideCallback.vm_snapshot_data = [&]() -> std::unique_ptr<fml::Mapping> {
+    ++invoked;
+    return nullptr;
+  };
+  XCTAssertFalse(FLTPrepareShorebirdPackagedHost(overrideCallback, app, packaged));
+  XCTAssertEqual(invoked, 0);
+  [files removeItemAtPath:temporary error:nil];
+}
+#endif
+
 - (void)testInterpreterKeyProviderMustBeRegisteredBeforeProjectStartup {
   flutter::shorebird::ResetInterpreterKeyProviderForTesting();
   XCTAssertTrue([FlutterDartProject setShorebirdAotPatchKeyProvider:^NSData*(NSString* keyId) {

@@ -45,7 +45,9 @@ struct InterpreterPatchConfig {
   uint64_t patch_number = 0;
   std::shared_ptr<const fml::Mapping> owned_artifact;
   bool owned_artifact_read_failed = false;
+  std::function<bool()> allow_operation;
   std::function<bool()> begin_boot_source;
+  std::function<bool(bool)> abort_boot_source;
   // Authorization is checked at cold process begin. Later engines reuse the
   // same begun authority; envelope content expiry remains a VM requirement.
   std::shared_ptr<std::atomic<bool>> boot_source_begun =
@@ -62,6 +64,7 @@ struct InterpreterReplacementBaseConfig {
   std::string snapshot_hash;
   std::string host_abi;
   std::string validation_error;
+  std::shared_ptr<const fml::Mapping> owned_artifact;
 };
 
 inline constexpr char kInterpreterBaseAsset[] =
@@ -86,7 +89,9 @@ std::shared_ptr<const InterpreterPatchConfig> SelectInterpreterPatchForProcess(
 // application callbacks. A racing BASE rejection invalidates a stale patch;
 // once PATCH commits, later engine failures cannot switch this process to BASE.
 // No provider or VM callback runs under this operation's lock.
-bool CommitInterpreterSourceForProcess(const InterpreterPatchConfig* expected);
+bool CommitInterpreterSourceForProcess(
+    const InterpreterPatchConfig* expected,
+    const std::function<bool()>& commit = {});
 
 // Outcome reporting and process selection are one ordered operation. These
 // synchronous callbacks run under the selection lock and must not re-enter
@@ -120,6 +125,7 @@ class InterpreterPatchApi {
 // consume these same immutable bytes, independent of future path mutations.
 std::shared_ptr<const fml::Mapping> LoadOwnedInterpreterArtifact(
     const std::string& path);
+std::string ImageSourceIdentity(char kind, const fml::Mapping& image);
 
 // Called inside the base root isolate's Dart scope, after libraries exist and
 // before making it runnable. Failure requires destroying that isolate group.
@@ -127,10 +133,12 @@ bool ApplyInterpreterPatch(const InterpreterPatchConfig& config,
                            const fml::Mapping& artifact,
                            InterpreterPatchApi& api,
                            std::string* error,
-                           Dart_AotPatchInstallStatus* status = nullptr);
+                           Dart_AotPatchInstallStatus* status = nullptr,
+                           bool* rejected_authenticated_image = nullptr);
 bool ApplyInterpreterPatch(const InterpreterPatchConfig& config,
                            std::string* error,
-                           Dart_AotPatchInstallStatus* status = nullptr);
+                           Dart_AotPatchInstallStatus* status = nullptr,
+                           bool* rejected_authenticated_image = nullptr);
 
 // Only these typed, pre-execution SDK refusals can retain a candidate. A
 // malformed envelope, authenticated payload rejection, or VM failure cannot.

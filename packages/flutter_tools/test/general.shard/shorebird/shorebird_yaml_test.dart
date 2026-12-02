@@ -471,6 +471,7 @@ base_url: https://updates.example.com
       engine.setRange(0, 7, <int>[0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
       ByteData.sublistView(engine)
         ..setUint16(0x10, 3, Endian.little)
+        ..setUint16(0x12, 0xb7, Endian.little)
         ..setUint64(0x20, 0x40, Endian.little)
         ..setUint16(0x36, 56, Endian.little)
         ..setUint16(0x38, 1, Endian.little)
@@ -497,6 +498,7 @@ base_url: https://updates.example.com
           'SHOREBIRD_BUILD_MANIFEST_SIGNING_KEY': '/manifest.pem',
           'SHOREBIRD_RELEASE_TRUST': '/release-trust.json',
           'SHOREBIRD_RELEASE_ROOT': base64.encode(utf8.encode(release_trust.operatorRoot)),
+          kShorebirdAndroidSigningCertEnvVar: 'a' * 64,
           kShorebirdAndroidEngineJarsEnvVar: jsonEncode(<String>['/arm64_v8a_release.jar']),
         }),
         fileSystem: fs,
@@ -511,6 +513,7 @@ base_url: https://updates.example.com
       expect(loaded['toolchain_id'], toolchainId);
       expect(loaded['security_profile'], 'hardened');
       expect(loaded['security_contract_version'], 2);
+      expect(loaded['deployment_trust'], 'android-installed-signers');
       // The updater splits at the first ':'; the value is emitted plain (unquoted).
       expect(text, contains(RegExp('^toolchain_id: $toolchainId\$', multiLine: true)));
     });

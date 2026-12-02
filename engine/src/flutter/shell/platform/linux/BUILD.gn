@@ -328,7 +328,14 @@ executable("flutter_linux_unittests") {
 shared_library("flutter_linux_gtk") {
   deps = [ ":flutter_linux" ]
 
-  ldflags = [ "-Wl,-rpath,\$ORIGIN" ]
+  _private_admission_exports =
+      "//flutter/shell/common/shorebird/private_admission_elf.map"
+  inputs = [ _private_admission_exports ]
+  ldflags = [
+    "-Wl,-rpath,\$ORIGIN",
+    "-Wl,--version-script=" +
+        rebase_path(_private_admission_exports, root_build_dir),
+  ]
 
   public_configs = [ "//flutter:config" ]
 }

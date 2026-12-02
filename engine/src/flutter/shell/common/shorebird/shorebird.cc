@@ -1,6 +1,7 @@
 
 #include "flutter/shell/common/shorebird/shorebird.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -28,6 +29,83 @@
 
 // Namespaced to avoid Google style warnings.
 namespace flutter {
+
+namespace {
+#if SHOREBIRD_SECURITY_HARDENED
+constexpr bool kHardenedEngine = true;
+#else
+constexpr bool kHardenedEngine = false;
+#endif
+thread_local bool updater_configured_for_embedder = false;
+thread_local const Settings* first_party_native_snapshot = nullptr;
+
+bool WriteHostFingerprint(const Settings& settings, uint8_t* fingerprint) {
+  const fml::DataMapping identity(settings.shorebird_interpreter_base_identity);
+  const auto digest = shorebird::ImageSourceIdentity('B', identity);
+  if (digest.size() != 33) {
+    return false;
+  }
+  std::copy_n(digest.data() + 1, 32, fingerprint);
+  return true;
+}
+}  // namespace
+
+InstalledShorebirdPolicy::InstalledShorebirdPolicy(
+    std::string bytes,
+    std::optional<shorebird::MacOSPolicyResource> macos_resource)
+    : bytes_(std::move(bytes)),
+      macos_resource_(std::move(macos_resource)),
+      result_(macos_resource_
+                  ? shorebird::Updater::Instance().AdmitInstalledMacOSYaml(
+                        bytes_,
+                        *macos_resource_)
+                  : shorebird::Updater::Instance().AdmitInstalledYaml(bytes_)) {
+}
+
+std::string ReadInstalledShorebirdYaml(const std::string& path) {
+  if (path.empty()) {
+    return {};
+  }
+  auto mapping = fml::FileMapping::CreateReadOnly(path);
+  if (!mapping || !mapping->GetMapping() ||
+      mapping->GetSize() > kMaxInstalledShorebirdYamlBytes) {
+    return {};
+  }
+  return {reinterpret_cast<const char*>(mapping->GetMapping()),
+          mapping->GetSize()};
+}
+
+shorebird::StartupResult RefuseShorebirdConfiguration() {
+  shorebird::Updater::Instance().RecordConfigurationRefusal();
+  return shorebird::StartupResult::kConfigurationRefused;
+}
+
+ScopedShorebirdLaunch::ScopedShorebirdLaunch(bool configured,
+                                             const Settings* native_snapshot)
+    : previous_(updater_configured_for_embedder),
+      previous_native_snapshot_(first_party_native_snapshot) {
+  updater_configured_for_embedder = configured;
+  first_party_native_snapshot = native_snapshot;
+}
+
+ScopedShorebirdLaunch::~ScopedShorebirdLaunch() {
+  updater_configured_for_embedder = previous_;
+  first_party_native_snapshot = previous_native_snapshot_;
+}
+
+void ScopedShorebirdLaunch::Apply(Settings& settings) {
+  settings.shorebird_updater_configured = updater_configured_for_embedder;
+  updater_configured_for_embedder = false;
+  if (first_party_native_snapshot) {
+    const auto& snapshot = *first_party_native_snapshot;
+    first_party_native_snapshot = nullptr;
+    settings.vm_snapshot_data = snapshot.vm_snapshot_data;
+    settings.vm_snapshot_instr = snapshot.vm_snapshot_instr;
+    settings.isolate_snapshot_data = snapshot.isolate_snapshot_data;
+    settings.isolate_snapshot_instr = snapshot.isolate_snapshot_instr;
+    settings.shorebird_strict_snapshot_callbacks = true;
+  }
+}
 
 // Old Android versions (e.g. the v16 ndk Flutter uses) don't always include a
 // getauxval symbol, but the Rust ring crate assumes it exists:
@@ -57,27 +135,50 @@ extern "C" __attribute__((weak)) unsigned long getauxval(unsigned long type) {
 // Note: This design doesn't support multiple engines with different base
 // snapshots, but I'm not aware of any use cases for that.
 static fml::RefPtr<const DartSnapshot> vm_snapshot;
+static std::mutex vm_snapshot_mutex;
 
 #if SHOREBIRD_USE_INTERPRETER
-void SetBaseSnapshot(Settings& settings) {
+fml::RefPtr<const DartSnapshot> PinBaseSnapshot(Settings& settings) {
   // The VM resolve path is patch-blind and does not report a launch before a
   // Shell exists. VM and isolate symbols now refer to the same data/text pair.
-  vm_snapshot = DartSnapshot::VMSnapshotFromSettings(settings);
-  if (!vm_snapshot) {
+  Settings snapshot_settings = settings;
+  // This private init stage grants only resolution of the packaged host.
+  // The dynamic-patch guard remains in the launch settings.
+  snapshot_settings.shorebird_boot_refused = false;
+  snapshot_settings.shorebird_allow_interpreter_operations = {};
+  const auto snapshot = DartSnapshot::VMSnapshotFromSettings(snapshot_settings);
+  if (!snapshot) {
     FML_LOG(ERROR) << "Shorebird updater: failed to resolve base snapshot";
-    return;
+    return nullptr;
   }
 
-  const intptr_t data_size =
-      Dart_SnapshotDataSize(vm_snapshot->GetDataMapping());
+  const intptr_t data_size = Dart_SnapshotDataSize(snapshot->GetDataMapping());
   const intptr_t instructions_size =
-      Dart_SnapshotInstrSize(vm_snapshot->GetInstructionsMapping());
-  FML_LOG(INFO) << "[shorebird] SetBaseSnapshot mappings: data_size="
-                << data_size << " instructions_size=" << instructions_size
-                << " total=" << (data_size + instructions_size);
-
-  // The open Dart interpreter installs bytecode through its public patch API;
-  // retain the base mappings here only for the updater file callback stream.
+      Dart_SnapshotInstrSize(snapshot->GetInstructionsMapping());
+  if (data_size <= 0 || instructions_size <= 0) {
+    return nullptr;
+  }
+#if SHOREBIRD_SECURITY_HARDENED
+  const auto native_identity =
+      shorebird::ImageSourceIdentity(
+          'B', fml::NonOwnedMapping(snapshot->GetDataMapping(), data_size)) +
+      shorebird::ImageSourceIdentity(
+          'I', fml::NonOwnedMapping(snapshot->GetInstructionsMapping(),
+                                    instructions_size));
+  settings.shorebird_interpreter_base_identity += native_identity;
+  auto make_mapping = [snapshot](const uint8_t* bytes) {
+    return [snapshot, bytes]() {
+      return std::make_unique<fml::NonOwnedMapping>(
+          bytes, 0, [snapshot](const uint8_t*, size_t) {});
+    };
+  };
+  settings.vm_snapshot_data = make_mapping(snapshot->GetDataMapping());
+  settings.vm_snapshot_instr = make_mapping(snapshot->GetInstructionsMapping());
+  settings.isolate_snapshot_data = settings.vm_snapshot_data;
+  settings.isolate_snapshot_instr = settings.vm_snapshot_instr;
+  settings.shorebird_strict_snapshot_callbacks = true;
+#endif
+  return snapshot;
 }
 #endif  // SHOREBIRD_USE_INTERPRETER
 
@@ -121,21 +222,118 @@ std::optional<shorebird::InterpreterPatchTarget> MacInterpreterTarget() {
   return std::nullopt;
 #endif
 }
-void SelectPreparedInterpreterPatch(const std::string& yaml,
+
+bool AllowShorebirdOperation() {
+  return shorebird::Updater::Instance().DynamicOperationAllowed();
+}
+
+std::string FindLegacyPatch() {
+  auto& updater = shorebird::Updater::Instance();
+  if (!updater.DynamicOperationAllowed()) {
+    return {};
+  }
+  updater.ValidateNextBootPatch();
+  return updater.DynamicOperationAllowed() ? updater.NextBootPatchPath() : "";
+}
+
+bool PinInterpreterBase(Settings& settings) {
+#if SHOREBIRD_SECURITY_HARDENED
+  if (!shorebird::Updater::Instance().EnforcesInstalledPolicy()) {
+    return true;
+  }
+  settings.shorebird_allow_interpreter_operations = AllowShorebirdOperation;
+  settings.shorebird_commit_interpreter_source =
+      [](const shorebird::InterpreterPatchConfig* patch,
+         const std::string& base_identity) {
+        auto& updater = shorebird::Updater::Instance();
+        if (!patch) {
+          return updater.CommitLoadSource(true, base_identity);
+        }
+        if (patch->selection_protocol_v2) {
+          if (!patch->owned_artifact) {
+            return false;
+          }
+          return updater.CommitLoadSource(
+              false,
+              shorebird::PreparedSourceIdentity(patch->selection_id) +
+                  shorebird::ImageSourceIdentity('P', *patch->owned_artifact)
+                      .substr(1));
+        }
+        return patch->owned_artifact &&
+               updater.CommitLoadSource(
+                   false,
+                   shorebird::ImageSourceIdentity('P', *patch->owned_artifact));
+      };
+  if (!settings.shorebird_interpreter_replacement_base) {
+    return true;
+  }
+  auto base = std::make_shared<shorebird::InterpreterReplacementBaseConfig>(
+      *settings.shorebird_interpreter_replacement_base);
+  base->owned_artifact = shorebird::LoadOwnedInterpreterArtifact(base->path);
+  std::string error;
+  if (!base->owned_artifact || !shorebird::ValidateInterpreterReplacementBase(
+                                   *base, *base->owned_artifact, &error)) {
+    return false;
+  }
+  settings.shorebird_interpreter_base_identity =
+      shorebird::ImageSourceIdentity('B', *base->owned_artifact);
+  settings.shorebird_interpreter_replacement_base = std::move(base);
+#endif
+  return true;
+}
+
+std::shared_ptr<const shorebird::InterpreterPatchConfig> PinInterpreterPatch(
+    std::shared_ptr<const shorebird::InterpreterPatchConfig> config) {
+#if SHOREBIRD_SECURITY_HARDENED
+  if (!shorebird::Updater::Instance().EnforcesInstalledPolicy()) {
+    return config;
+  }
+  if (config && AllowShorebirdOperation()) {
+    auto patch = std::make_shared<shorebird::InterpreterPatchConfig>(*config);
+    patch->allow_operation = AllowShorebirdOperation;
+    if (!patch->selection_protocol_v2) {
+      patch->owned_artifact =
+          shorebird::LoadOwnedInterpreterArtifact(patch->path);
+      patch->owned_artifact_read_failed = !patch->owned_artifact;
+      if (patch->owned_artifact) {
+        const auto identity =
+            shorebird::ImageSourceIdentity('P', *patch->owned_artifact);
+        patch->allow_operation = [identity] {
+          auto& updater = shorebird::Updater::Instance();
+          return updater.DynamicOperationAllowed() &&
+                 updater.ValidatePatchSource(identity);
+        };
+        patch->abort_boot_source = [identity,
+                                    path = patch->path](bool invalid) {
+          auto& updater = shorebird::Updater::Instance();
+          return invalid ? updater.RejectStagedPatch(identity)
+                         : updater.ReportLaunchDeferred(path);
+        };
+      }
+    }
+    return patch;
+  }
+  return nullptr;
+#else
+  return config;
+#endif
+}
+
+bool SelectPreparedInterpreterPatch(const std::string& yaml,
                                     const std::string& version,
                                     Settings& settings,
                                     shorebird::InterpreterPatchTarget target) {
   auto& updater = shorebird::Updater::Instance();
-  settings.shorebird_interpreter_begin_base = [] {
-    auto& updater = shorebird::Updater::Instance();
-    auto source = updater.PrepareBootSource();
-    return source &&
-           source->kind() == shorebird::PreparedBootSource::Kind::kBase &&
-           updater.BeginBootSource(source->selection_id());
-  };
+  if (!AllowShorebirdOperation()) {
+    return false;
+  }
   auto source = updater.PrepareBootSource();
+  if (!source) {
+    return false;
+  }
+  using Kind = shorebird::PreparedBootSource::Kind;
   std::shared_ptr<const shorebird::InterpreterPatchConfig> candidate;
-  if (source && source->kind() == shorebird::PreparedBootSource::Kind::kPath) {
+  if (source->kind() == Kind::kPath) {
     auto parsed = CreateInterpreterPatchConfig(
         yaml, version, source->path(),
         settings.shorebird_interpreter_replacement_base.get(), target);
@@ -151,17 +349,44 @@ void SelectPreparedInterpreterPatch(const std::string& yaml,
       patch->verified_selection_json = source->verified_selection_json();
       patch->selection_id = source->selection_id();
       patch->patch_number = source->patch_number();
-      patch->owned_artifact =
-          shorebird::LoadOwnedInterpreterArtifact(source->path());
+      if (AllowShorebirdOperation()) {
+        patch->owned_artifact =
+            shorebird::LoadOwnedInterpreterArtifact(source->path());
+      }
       patch->owned_artifact_read_failed = !patch->owned_artifact;
       patch->begin_boot_source = [id = source->selection_id()] {
         return shorebird::Updater::Instance().BeginBootSource(id);
       };
-      candidate = std::move(patch);
+      if (updater.EnforcesInstalledPolicy()) {
+        patch->abort_boot_source = [id = source->selection_id()](bool invalid) {
+          auto& updater = shorebird::Updater::Instance();
+          return invalid ? updater.AbortInvalidBootSource(id)
+                         : updater.AbortBootSource(id);
+        };
+      }
+      candidate = PinInterpreterPatch(std::move(patch));
     }
+    if (!candidate) {
+      return false;
+    }
+  } else if (source->kind() != Kind::kBase) {
+    return false;
   }
+  if (!AllowShorebirdOperation()) {
+    return false;
+  }
+  settings.shorebird_interpreter_begin_base = [] {
+    auto& updater = shorebird::Updater::Instance();
+    if (!updater.DynamicOperationAllowed()) {
+      return false;
+    }
+    auto source = updater.PrepareBootSource();
+    return source && source->kind() == Kind::kBase &&
+           updater.BeginBootSource(source->selection_id());
+  };
   settings.shorebird_interpreter_patch =
       shorebird::SelectInterpreterPatchForProcess(std::move(candidate));
+  return true;
 }
 }  // namespace
 
@@ -170,25 +395,41 @@ void SelectPreparedInterpreterPatch(const std::string& yaml,
 // TODO(eseidel): Consolidate this with the other ConfigureShorebird() API.
 bool ConfigureShorebird(const ShorebirdConfigArgs& args,
                         std::string& patch_path) {
+  const InstalledShorebirdPolicy policy(args.shorebird_yaml);
+  return ConfigureShorebird(args, policy, patch_path) ==
+         shorebird::StartupResult::kAdmitted;
+}
+
+shorebird::StartupResult ConfigureShorebird(
+    const ShorebirdConfigArgs& args,
+    const InstalledShorebirdPolicy& policy,
+    std::string& patch_path,
+    bool select_legacy_patch,
+    const shorebird::EstablishShorebirdHost& establish_host) {
   patch_path.clear();
-  RequireSelectionV2IfMarked(args.shorebird_yaml);
+  if (!policy.admitted()) {
+    return policy.result();
+  }
+  const auto& yaml = policy.bytes();
+  RequireSelectionV2IfMarked(yaml);
+#if !SHOREBIRD_SECURITY_HARDENED
+  if (yaml.empty()) {
+    return shorebird::StartupResult::kUnconfigured;
+  }
+#endif
   auto shorebird_updater_dir_name = "shorebird_updater";
 
   // Parse app id from shorebird.yaml
-  std::string app_id = GetValueFromYaml(args.shorebird_yaml, "app_id");
+  std::string app_id = GetValueFromYaml(yaml, "app_id");
   if (app_id.empty()) {
     FML_LOG(ERROR) << "Shorebird updater: appid not found in shorebird.yaml";
-    return false;
+    return RefuseShorebirdConfiguration();
   }
 
   auto code_cache_dir = fml::paths::JoinPaths(
       {std::move(args.code_cache_path), shorebird_updater_dir_name, app_id});
   auto app_storage_dir = fml::paths::JoinPaths(
       {std::move(args.app_storage_path), shorebird_updater_dir_name, app_id});
-
-  fml::CreateDirectory(fml::paths::GetCachesDirectory(),
-                       {shorebird_updater_dir_name},
-                       fml::FilePermission::kReadWrite);
 
   // Combine version and version_code into a single string.
   // We could also pass these separately through to the updater if needed.
@@ -203,21 +444,25 @@ bool ConfigureShorebird(const ShorebirdConfigArgs& args,
   config.app_storage_dir = app_storage_dir;
   config.code_cache_dir = code_cache_dir;
   config.file_callbacks = ShorebirdFileCallbacks();
-  config.yaml_config = args.shorebird_yaml;
+  config.yaml_config = yaml;
+  config.macos_resource = policy.macos_resource();
   config.max_native_image_bytes = args.max_native_image_bytes;
   if (!ConfigureSelectionV2(config, args.assets_path, HostPlatform(),
                             ShorebirdHostArch())) {
-    return false;
+    return RefuseShorebirdConfiguration();
   }
-#if FML_OS_LINUX || FML_OS_WIN
-  if (shorebird::Updater::Instance().SupportsPreparedBootSources() &&
+#if FML_OS_LINUX || FML_OS_WIN || \
+    (FML_OS_MACOSX && !FML_OS_IOS && SHOREBIRD_SECURITY_HARDENED)
+  const bool native_mode = GetValueFromYaml(yaml, "aot_patch_runtime_mode") !=
+                           "dart-bytecode-interpreter";
+  if (native_mode &&
+      shorebird::Updater::Instance().SupportsPreparedBootSources() &&
       DartVM::IsRunningPrecompiledCode()) {
     shorebird::Updater::Instance().RequirePreparedBootSource();
-    if (!ResolveNativePatchMaxBytes(args.shorebird_yaml,
-                                    args.max_native_image_bytes,
+    if (!ResolveNativePatchMaxBytes(yaml, args.max_native_image_bytes,
                                     config.max_native_image_bytes)) {
       FML_LOG(ERROR) << "Invalid native_patch_max_bytes release configuration";
-      return false;
+      return RefuseShorebirdConfiguration();
     }
   }
 #endif
@@ -227,23 +472,20 @@ bool ConfigureShorebird(const ShorebirdConfigArgs& args,
   // Snapshot-region macOS diffs require a matching public CLI extractor before
   // both ends of this contract can change together.
 
-  bool init_result = shorebird::Updater::Instance().Init(config);
+  const auto init_result =
+      InitializeWithReleaseBaseline(config, establish_host);
+  if (init_result != shorebird::StartupResult::kAdmitted) {
+    return init_result;
+  }
 
-  if (config.max_native_image_bytes != 0 || config.selection_protocol_v2) {
+  if (config.max_native_image_bytes != 0 || config.selection_protocol_v2 ||
+      !select_legacy_patch) {
     // Selection occurs at the actual loader. In particular, do not ask the
     // legacy path validator to interpret encrypted persistent state.
     return init_result;
   }
 
-  FML_LOG(INFO) << "Checking for active patch";
-  shorebird::Updater::Instance().ValidateNextBootPatch();
-  std::string active_path = shorebird::Updater::Instance().NextBootPatchPath();
-  if (!active_path.empty()) {
-    patch_path = active_path;
-    FML_LOG(INFO) << "Shorebird updater: patch path: " << patch_path;
-  } else {
-    FML_LOG(INFO) << "Shorebird updater: no active patch.";
-  }
+  patch_path = FindLegacyPatch();
 
   // Launch reporting does not happen here. ResolveIsolateData in
   // runtime/dart_snapshot.cc reports the start, so a FlutterEngineGroup or
@@ -254,52 +496,100 @@ bool ConfigureShorebird(const ShorebirdConfigArgs& args,
   return init_result;
 }
 
-bool ConfigureShorebirdInterpreter(const ShorebirdConfigArgs& args,
-                                   Settings& settings) {
+bool ConfigureShorebirdInterpreter(
+    const ShorebirdConfigArgs& args,
+    Settings& settings,
+    const InstalledShorebirdPolicy* policy,
+    const std::function<shorebird::HostReadiness(const std::string&)>&
+        establish_host) {
+  if (!policy) {
+    const InstalledShorebirdPolicy owned_policy(args.shorebird_yaml);
+    return ConfigureShorebirdInterpreter(args, settings, &owned_policy,
+                                         establish_host);
+  }
+  settings.shorebird_interpreter_patch.reset();
+  settings.shorebird_interpreter_replacement_base.reset();
+  settings.shorebird_interpreter_begin_base = {};
+  settings.shorebird_interpreter_base_identity.clear();
+  settings.shorebird_allow_interpreter_operations = {};
+  settings.shorebird_commit_interpreter_source = {};
+  settings.shorebird_updater_configured = false;
+  if (!policy->admitted()) {
+    return false;
+  }
+  const auto& yaml = policy->bytes();
+  RequireSelectionV2IfMarked(yaml);
   shorebird::SealInterpreterKeyProvider();
   const auto target = MacInterpreterTarget();
   if (!target) {
     FML_LOG(ERROR) << "Unsupported signed interpreter host architecture";
+    RefuseShorebirdConfiguration();
     return false;
   }
   settings.shorebird_interpreter_replacement_base =
-      LoadInterpreterReplacementBaseConfig(args.shorebird_yaml,
-                                           settings.assets_path);
+      LoadInterpreterReplacementBaseConfig(yaml, settings.assets_path);
   const auto& base = settings.shorebird_interpreter_replacement_base;
-  if (!base || !base->validation_error.empty()) {
+  if (!base || !base->validation_error.empty() ||
+      !PinInterpreterBase(settings)) {
     // Retain an invalid profile in Settings as well as rejecting this startup.
     // An inactive native app must never be used as an implicit fallback.
+    RefuseShorebirdConfiguration();
     return false;
   }
   std::string active_path;
   auto interpreter_args = args;
   interpreter_args.assets_path = settings.assets_path;
-  const bool initialized = ConfigureShorebird(interpreter_args, active_path);
+  bool host_ready = !establish_host;
+  shorebird::EstablishShorebirdHost verify_host;
+  if (establish_host) {
+    verify_host = [&](const std::string& scope, uint8_t* fingerprint) {
+      const auto readiness = establish_host(scope);
+      if (readiness != shorebird::HostReadiness::kReady) {
+        return readiness;
+      }
+      host_ready = WriteHostFingerprint(settings, fingerprint);
+      return host_ready ? shorebird::HostReadiness::kReady
+                        : shorebird::HostReadiness::kConfigurationRefused;
+    };
+  }
+  const auto result =
+      ConfigureShorebird(interpreter_args, *policy, active_path,
+                         /*select_legacy_patch=*/false, verify_host);
+  const bool initialized = result == shorebird::StartupResult::kAdmitted;
   if (!initialized) {
-    if (shorebird::Updater::Instance().RequiresSelectionV2()) {
+    if (shorebird::Updater::Instance().EnforcesInstalledPolicy() ||
+        result == shorebird::StartupResult::kIntegrityRefused ||
+        result == shorebird::StartupResult::kIncompatible ||
+        shorebird::Updater::Instance().RequiresSelectionV2()) {
       FML_LOG(ERROR) << "Invalid compiled v2 scope or checked updater "
                         "initialization failed";
       return false;
     }
-    active_path.clear();
   }
+  if (!host_ready || !AllowShorebirdOperation()) {
+    return false;
+  }
+  settings.shorebird_updater_configured = initialized;
   auto version = args.release_version.version;
   if (!args.release_version.build_number.empty()) {
     version += "+" + args.release_version.build_number;
   }
-  if (GetValueFromYaml(args.shorebird_yaml, "selection_protocol") == "2") {
-    if (initialized) {
-      SelectPreparedInterpreterPatch(args.shorebird_yaml, version, settings,
-                                     *target);
-    } else {
-      settings.shorebird_interpreter_patch =
-          shorebird::SelectInterpreterPatchForProcess(nullptr);
+  if (GetValueFromYaml(yaml, "selection_protocol") == "2") {
+    if (!initialized ||
+        !SelectPreparedInterpreterPatch(yaml, version, settings, *target)) {
+      settings.shorebird_updater_configured = false;
+      RefuseShorebirdConfiguration();
+      return false;
     }
     return true;
   }
+  if (initialized) {
+    active_path = FindLegacyPatch();
+  }
   settings.shorebird_interpreter_patch =
-      shorebird::SelectInterpreterPatchForProcess(CreateInterpreterPatchConfig(
-          args.shorebird_yaml, version, active_path, base.get(), *target));
+      shorebird::SelectInterpreterPatchForProcess(
+          PinInterpreterPatch(CreateInterpreterPatchConfig(
+              yaml, version, active_path, base.get(), *target)));
   return true;
 }
 
@@ -326,41 +616,65 @@ bool LoadPatchOrBase(const std::string& patch_path,
 
 /// Older api used by iOS and Android, directly manipulates Settings.
 // TODO(eseidel): Consolidate this with the other ConfigureShorebird() API.
-void ConfigureShorebird(std::string code_cache_path,
-                        std::string app_storage_path,
-                        Settings& settings,
-                        const std::string& shorebird_yaml,
-                        const std::string& version,
-                        const std::string& version_code,
-                        uint64_t max_native_image_bytes,
-                        const std::string* compiled_scope_json) {
+shorebird::StartupResult ConfigureShorebird(
+    std::string code_cache_path,
+    std::string app_storage_path,
+    Settings& settings,
+    const std::string& shorebird_yaml,
+    const std::string& version,
+    const std::string& version_code,
+    uint64_t max_native_image_bytes,
+    const std::string* compiled_scope_json) {
+  const InstalledShorebirdPolicy policy(shorebird_yaml);
+  return ConfigureShorebird(
+      std::move(code_cache_path), std::move(app_storage_path), settings, policy,
+      version, version_code, max_native_image_bytes, compiled_scope_json);
+}
+
+shorebird::StartupResult ConfigureShorebird(
+    std::string code_cache_path,
+    std::string app_storage_path,
+    Settings& settings,
+    const InstalledShorebirdPolicy& policy,
+    const std::string& version,
+    const std::string& version_code,
+    uint64_t max_native_image_bytes,
+    const std::string* compiled_scope_json) {
+  using shorebird::StartupResult;
+  settings.shorebird_boot_refused = kHardenedEngine;
+  settings.shorebird_updater_configured = false;
+  settings.shorebird_use_prepared_native_source = false;
+  settings.shorebird_interpreter_patch.reset();
+  settings.shorebird_interpreter_replacement_base.reset();
+  settings.shorebird_interpreter_begin_base = {};
+  settings.shorebird_interpreter_base_identity.clear();
+  settings.shorebird_allow_interpreter_operations = {};
+  settings.shorebird_commit_interpreter_source = {};
+  settings.shorebird_mixed_patch_path.clear();
+  if (!policy.admitted()) {
+    return policy.result();
+  }
+  const auto& shorebird_yaml = policy.bytes();
+#if !SHOREBIRD_SECURITY_HARDENED
+  if (shorebird_yaml.empty()) {
+    return StartupResult::kUnconfigured;
+  }
+#endif
   const bool requires_v2 = RequireSelectionV2IfMarked(shorebird_yaml);
 #if FML_OS_ANDROID
   if (requires_v2 && !ValidateAndroidNativeReleaseLibraryPaths(
                          settings.application_library_paths)) {
     FML_LOG(ERROR) << "V2 requires the unambiguous packaged original libapp.so";
-    return;
+    settings.shorebird_boot_refused = true;
+    return RefuseShorebirdConfiguration();
   }
 #endif
-  // If you are crashing here, you probably are running Shorebird in a Debug
-  // config, where the AOT snapshot won't be linked into the process, and thus
-  // lookups will fail.  Change your Scheme to Release to fix:
-  // https://github.com/flutter/flutter/wiki/Debugging-the-engine#debugging-ios-builds-with-xcode
-  if (!requires_v2) {
-    FML_CHECK(DartSnapshot::VMSnapshotFromSettings(settings))
-        << "XCode Scheme must be set to Release to use Shorebird";
-  }
-
   auto shorebird_updater_dir_name = "shorebird_updater";
 
   auto code_cache_dir = fml::paths::JoinPaths(
       {std::move(code_cache_path), shorebird_updater_dir_name});
   auto app_storage_dir = fml::paths::JoinPaths(
       {std::move(app_storage_path), shorebird_updater_dir_name});
-
-  fml::CreateDirectory(fml::paths::GetCachesDirectory(),
-                       {shorebird_updater_dir_name},
-                       fml::FilePermission::kReadWrite);
 
   // Combine version and version_code into a single string.
   // We could also pass these separately through to the updater if needed.
@@ -372,21 +686,10 @@ void ConfigureShorebird(std::string code_cache_path,
   config.file_callbacks = ShorebirdFileCallbacks();
   config.yaml_config = shorebird_yaml;
   config.max_native_image_bytes = max_native_image_bytes;
-  auto reject_v2_configuration = [&settings] {
-    auto invalid =
-        std::make_shared<shorebird::InterpreterReplacementBaseConfig>();
-    invalid->validation_error =
-        "Invalid compiled v2 scope or checked updater initialization failed";
-    settings.shorebird_interpreter_replacement_base = std::move(invalid);
-    settings.shorebird_interpreter_patch =
-        shorebird::SelectInterpreterPatchForProcess(nullptr);
-    FML_LOG(ERROR)
-        << "Invalid compiled v2 scope or checked updater initialization failed";
-  };
   if (!ConfigureSelectionV2(config, settings.assets_path, HostPlatform(),
                             ShorebirdHostArch(), compiled_scope_json)) {
-    reject_v2_configuration();
-    return;
+    settings.shorebird_boot_refused = true;
+    return RefuseShorebirdConfiguration();
   }
 #if FML_OS_ANDROID && !SHOREBIRD_USE_INTERPRETER
   if (shorebird::Updater::Instance().SupportsPreparedBootSources() &&
@@ -395,7 +698,8 @@ void ConfigureShorebird(std::string code_cache_path,
     if (!ResolveNativePatchMaxBytes(shorebird_yaml, max_native_image_bytes,
                                     config.max_native_image_bytes)) {
       FML_LOG(ERROR) << "Invalid native_patch_max_bytes release configuration";
-      return;
+      settings.shorebird_boot_refused = true;
+      return RefuseShorebirdConfiguration();
     }
   }
 #endif
@@ -405,44 +709,73 @@ void ConfigureShorebird(std::string code_cache_path,
   settings.shorebird_interpreter_replacement_base =
       LoadInterpreterReplacementBaseConfig(shorebird_yaml,
                                            settings.assets_path);
-#endif
-  if (requires_v2) {
-    FML_CHECK(DartSnapshot::VMSnapshotFromSettings(settings))
-        << "XCode Scheme must be set to Release to use Shorebird";
+  const auto& base = settings.shorebird_interpreter_replacement_base;
+  if ((base && !base->validation_error.empty()) ||
+      !PinInterpreterBase(settings)) {
+    settings.shorebird_boot_refused = true;
+    return RefuseShorebirdConfiguration();
   }
-  if (!shorebird::Updater::Instance().Init(config)) {
-    FML_LOG(ERROR) << "Shorebird updater initialization failed";
-    if (shorebird::Updater::Instance().RequiresSelectionV2()) {
-      reject_v2_configuration();
-      return;
+#endif
+
+  auto& updater = shorebird::Updater::Instance();
+  shorebird::EstablishShorebirdHost establish_host;
+#if SHOREBIRD_USE_INTERPRETER
+  fml::RefPtr<const DartSnapshot> bundled_snapshot;
+  establish_host = [&](const std::string&, uint8_t* fingerprint) {
+    bundled_snapshot = PinBaseSnapshot(settings);
+    if (!bundled_snapshot) {
+      return shorebird::HostReadiness::kConfigurationRefused;
     }
-#if FML_OS_IOS
-    settings.shorebird_interpreter_patch =
-        shorebird::SelectInterpreterPatchForProcess(nullptr);
+#if SHOREBIRD_SECURITY_HARDENED
+    return WriteHostFingerprint(settings, fingerprint)
+               ? shorebird::HostReadiness::kReady
+               : shorebird::HostReadiness::kConfigurationRefused;
 #else
-    settings.shorebird_interpreter_patch.reset();
+    return shorebird::HostReadiness::kReady;
 #endif
-    return;
+  };
+#endif
+  const auto result = InitializeWithReleaseBaseline(config, establish_host);
+  if (result != StartupResult::kAdmitted) {
+    settings.shorebird_boot_refused |= updater.RequiresSelectionV2();
+    return result;
   }
+  settings.shorebird_boot_refused = false;
+  settings.shorebird_updater_configured = true;
 
   // We only set the base snapshot on iOS for now.
 #if SHOREBIRD_USE_INTERPRETER
-  SetBaseSnapshot(settings);
+  if (!bundled_snapshot) {
+    settings.shorebird_boot_refused = true;
+    settings.shorebird_updater_configured = false;
+    return RefuseShorebirdConfiguration();
+  }
+  {
+    std::lock_guard<std::mutex> lock(vm_snapshot_mutex);
+    if (!vm_snapshot) {
+      vm_snapshot = std::move(bundled_snapshot);
+    }
+  }
 #endif
 
-  if (shorebird::Updater::Instance().UsesPreparedBootSource()) {
+  if (config.max_native_image_bytes != 0 || config.selection_protocol_v2) {
 #if FML_OS_IOS
-    if (config.selection_protocol_v2) {
-      SelectPreparedInterpreterPatch(
-          shorebird_yaml, config.release_version, settings,
-          shorebird::InterpreterPatchTarget::kIOSArm64);
+    if (config.selection_protocol_v2 &&
+        !SelectPreparedInterpreterPatch(
+            shorebird_yaml, config.release_version, settings,
+            shorebird::InterpreterPatchTarget::kIOSArm64)) {
+      settings.shorebird_boot_refused = true;
+      settings.shorebird_updater_configured = false;
+      return RefuseShorebirdConfiguration();
     }
 #endif
+#if FML_OS_ANDROID
+    settings.shorebird_use_prepared_native_source = true;
+#endif
     // Preserve release paths for BASE; the actual loader begins the source.
-    return;
+    return StartupResult::kAdmitted;
   }
-  shorebird::Updater::Instance().ValidateNextBootPatch();
-  std::string active_path = shorebird::Updater::Instance().NextBootPatchPath();
+  std::string active_path = FindLegacyPatch();
   if (!active_path.empty()) {
     FML_LOG(INFO) << "Shorebird updater: active path: " << active_path;
 
@@ -459,7 +792,7 @@ void ConfigureShorebird(std::string code_cache_path,
       settings.shorebird_mixed_patch_path = active_path;
       settings.shorebird_interpreter_patch =
           shorebird::SelectInterpreterPatchForProcess(nullptr);
-      return;
+      return StartupResult::kAdmitted;
     }
 #endif
 #if FML_OS_IOS
@@ -467,10 +800,10 @@ void ConfigureShorebird(std::string code_cache_path,
     // the reviewed base snapshot linked and install only before its main runs.
     settings.shorebird_interpreter_patch =
         shorebird::SelectInterpreterPatchForProcess(
-            CreateInterpreterPatchConfig(
+            PinInterpreterPatch(CreateInterpreterPatchConfig(
                 shorebird_yaml, config.release_version, active_path,
                 settings.shorebird_interpreter_replacement_base.get(),
-                shorebird::InterpreterPatchTarget::kIOSArm64));
+                shorebird::InterpreterPatchTarget::kIOSArm64)));
 #elif SHOREBIRD_USE_INTERPRETER
     // Front-insert rather than clear. A linked patch carries only the code it
     // rewrote, and everything it linked against still executes out of the base
@@ -491,18 +824,31 @@ void ConfigureShorebird(std::string code_cache_path,
 #endif
   }
 
+#if FML_OS_IOS && SHOREBIRD_SECURITY_HARDENED
+  if (!settings.shorebird_interpreter_patch &&
+      !settings.shorebird_interpreter_replacement_base) {
+    settings.shorebird_commit_bundled_source =
+        [identity = settings.shorebird_interpreter_base_identity] {
+          return shorebird::Updater::Instance().CommitLoadSource(true,
+                                                                 identity);
+        };
+  }
+#endif
+
   // Launch reporting does not happen here. ResolveIsolateData in
   // runtime/dart_snapshot.cc reports the start, so a FlutterEngineGroup or
   // add-to-app host that calls ConfigureShorebird() without ever creating a
   // Shell does not record a boot that never happened. The update thread
   // starts from the Shell's launch-success report, after the boot is
   // recorded; see the Updater class comment.
+  return StartupResult::kAdmitted;
 }
 
 void* FileCallbacksImpl::Open() {
   // Only iOS sets a base snapshot. Its patches are generated from
   // just the Dart parts of the snapshot, excluding the Mach-O headers and code
   // signature, which change on every build and whenever the app is re-signed.
+  std::lock_guard<std::mutex> lock(vm_snapshot_mutex);
   if (!vm_snapshot) {
     return nullptr;
   }

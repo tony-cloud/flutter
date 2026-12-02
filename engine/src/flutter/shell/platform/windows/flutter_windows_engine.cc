@@ -10,6 +10,7 @@
 #include <winerror.h>
 
 #include <filesystem>
+#include <limits>
 #include <shared_mutex>
 #include <sstream>
 #include <string>
@@ -378,72 +379,64 @@ bool GetLocalAppDataPath(std::string& outPath) {
   return true;
 }
 
-bool SetUpShorebird(const std::string& assets_path_string,
-                    const std::string& original_aot_path,
-                    std::string& patch_path) {
-  auto shorebird_yaml_path =
-      fml::paths::JoinPaths({assets_path_string, "shorebird.yaml"});
-  // fml opens the UTF-8 path as wide; tonic's ReadFileToString would decode
-  // it as the ANSI code page.
-  auto shorebird_yaml = fml::FileMapping::CreateReadOnly(shorebird_yaml_path);
-  if (!shorebird_yaml || !shorebird_yaml->GetMapping()) {
-    FML_LOG(ERROR) << "Failed to read shorebird.yaml.";
-    return false;
+shorebird::StartupResult SetUpShorebird(const std::string& assets_path,
+                                        const std::string& original_aot_path,
+                                        std::string& patch_path) {
+  patch_path.clear();
+  const auto yaml_path =
+      assets_path.empty()
+          ? std::string()
+          : fml::paths::JoinPaths({assets_path, "shorebird.yaml"});
+  const InstalledShorebirdPolicy policy(ReadInstalledShorebirdYaml(yaml_path));
+  if (!policy.admitted()) {
+    return policy.result();
   }
-  std::string shorebird_yaml_contents(
-      reinterpret_cast<const char*>(shorebird_yaml->GetMapping()),
-      shorebird_yaml->GetSize());
-
-  RequireSelectionV2IfMarked(shorebird_yaml_contents);
-  if (original_aot_path.empty())
-    return false;
+  RequireSelectionV2IfMarked(policy.bytes());
+#if !SHOREBIRD_SECURITY_HARDENED
+  if (policy.bytes().empty()) {
+    return shorebird::StartupResult::kUnconfigured;
+  }
+#endif
   std::string code_cache_path;
-  if (!GetLocalAppDataPath(code_cache_path)) {
-    FML_LOG(ERROR) << "Failed to retrieve the local AppData directory.";
-    return false;
-  }
-
   ReleaseVersion release_version;
-  auto release_version_result =
-      GetReleaseVersionAndBuildNumber(&release_version);
-  if (release_version_result != kSuccess) {
-    FML_LOG(ERROR)
-        << "Failed to retrieve the release version and build number.";
-    return false;
+  if (original_aot_path.empty() || !GetLocalAppDataPath(code_cache_path) ||
+      GetReleaseVersionAndBuildNumber(&release_version) != kSuccess) {
+    return RefuseShorebirdConfiguration();
   }
 
-  ShorebirdConfigArgs shorebird_args(code_cache_path, code_cache_path,
-                                     original_aot_path, shorebird_yaml_contents,
-                                     release_version);
-  shorebird_args.assets_path = assets_path_string;
-  return ConfigureShorebird(shorebird_args, patch_path);
+  ShorebirdConfigArgs args(code_cache_path, code_cache_path, original_aot_path,
+                           "", release_version);
+  args.assets_path = assets_path;
+  return ConfigureShorebird(args, policy, patch_path);
 }
 
 bool FlutterWindowsEngine::Run(std::string_view entrypoint) {
-  if (!project_->HasValidPaths()) {
-    FML_LOG(ERROR) << "Missing or unresolvable paths to assets.";
-    return false;
-  }
   std::string assets_path_string = fml::PathToUtf8(project_->assets_path());
   std::string icu_path_string = fml::PathToUtf8(project_->icu_path());
 
   std::string patch_path;
-  if (!SetUpShorebird(assets_path_string,
-                      fml::PathToUtf8(shorebird_original_aot_path_),
-                      patch_path)) {
-    FML_LOG(ERROR) << "Failed to configure Shorebird.";
-    patch_path.clear();
+  const auto startup =
+      SetUpShorebird(assets_path_string,
+                     fml::PathToUtf8(shorebird_original_aot_path_), patch_path);
+  const bool shorebird_configured =
+      startup == shorebird::StartupResult::kAdmitted;
+  if (!project_->HasValidPaths()) {
+    FML_LOG(ERROR) << "Missing or unresolvable paths to assets.";
+    return false;
   }
+#if SHOREBIRD_SECURITY_HARDENED
+  // This runner can take host-supplied AOT paths. It requires an admitted
+  // installation to authorize that source.
+  if (!shorebird_configured) {
+    return false;
+  }
+#endif
 
-  // This loads AOT data from the project_'s aot_library_path_. A patch that
-  // fails to load is reported and replaced by the release's own library.
   if (embedder_api_.RunsAOTCompiledDartCode()) {
     const std::filesystem::path base_path = shorebird_original_aot_path_;
+#if !SHOREBIRD_SECURITY_HARDENED
     const auto base_path_utf8 = fml::PathToUtf8(base_path);
     auto load_path = [&](const std::string& path) {
-      // The patch path is UTF-8, which a narrow std::filesystem::path
-      // would decode as the ANSI code page. The base keeps its own
-      // path object.
       project_->SetAotLibraryPath(
           path == base_path_utf8
               ? base_path
@@ -451,9 +444,39 @@ bool FlutterWindowsEngine::Run(std::string_view entrypoint) {
       aot_data_ = project_->LoadAotData(embedder_api_);
       return aot_data_ != nullptr;
     };
+#endif
     auto& updater = shorebird::Updater::Instance();
+    auto load_base = [&]() {
+#if SHOREBIRD_SECURITY_HARDENED
+      // Keep replacement and writes blocked while measuring and loading the
+      // very same mapped bytes.
+      fml::UniqueFD file(CreateFileW(base_path.c_str(), GENERIC_READ,
+                                     FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                     FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+      BY_HANDLE_FILE_INFORMATION attributes = {};
+      if (!file.is_valid() ||
+          !GetFileInformationByHandle(file.get(), &attributes) ||
+          (attributes.dwFileAttributes &
+           (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        return false;
+      }
+      fml::FileMapping image(file);
+      const auto identity = shorebird::ImageSourceIdentity('B', image);
+      FlutterEngineAOTData data = nullptr;
+      if (identity.empty() || !updater.CommitLoadSource(true, identity) ||
+          shorebird::CreateAOTDataFromMemory(
+              image.GetMapping(), image.GetSize(),
+              std::numeric_limits<uint64_t>::max(), &data) != kSuccess) {
+        return false;
+      }
+      aot_data_ = UniqueAotDataPtr(data, embedder_api_.CollectAOTData);
+      return aot_data_ != nullptr;
+#else
+      return load_path(base_path_utf8);
+#endif
+    };
     bool loaded;
-    if (updater.UsesPreparedBootSource()) {
+    if (shorebird_configured && updater.UsesPreparedBootSource()) {
       loaded = updater.LoadPreparedBootSource(
           [&](shorebird::PreparedBootSource& source) {
             if (source.kind() == shorebird::PreparedBootSource::Kind::kMemory) {
@@ -464,13 +487,22 @@ bool FlutterWindowsEngine::Run(std::string_view entrypoint) {
               aot_data_ = UniqueAotDataPtr(data, embedder_api_.CollectAOTData);
               return result == kSuccess && aot_data_ != nullptr;
             }
+#if SHOREBIRD_SECURITY_HARDENED
+            return false;
+#else
             return source.kind() ==
                        shorebird::PreparedBootSource::Kind::kPath &&
                    load_path(source.path());
+#endif
           },
-          [&]() { return load_path(base_path_utf8); });
+          load_base);
     } else {
-      loaded = LoadPatchOrBase(patch_path, base_path_utf8, load_path);
+#if SHOREBIRD_SECURITY_HARDENED
+      loaded = load_base();
+#else
+      loaded = !updater.RequiresSelectionV2() &&
+               LoadPatchOrBase(patch_path, base_path_utf8, load_path);
+#endif
     }
     if (!loaded || !aot_data_) {
       FML_LOG(ERROR) << "Unable to start engine without AOT data.";
@@ -726,6 +758,7 @@ bool FlutterWindowsEngine::Run(std::string_view entrypoint) {
         egl_manager_ ? GetOpenGLRendererConfig() : GetSoftwareRendererConfig();
   }
 
+  ScopedShorebirdLaunch shorebird_launch(shorebird_configured);
   auto result = embedder_api_.Run(FLUTTER_ENGINE_VERSION, &renderer_config,
                                   &args, this, &engine_);
   if (result != kSuccess || engine_ == nullptr) {

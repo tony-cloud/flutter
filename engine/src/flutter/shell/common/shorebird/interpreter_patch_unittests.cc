@@ -450,6 +450,25 @@ TEST_F(InterpreterSelectionV2Test, BegunAuthorityKeepsLaterEnginesCoherent) {
   EXPECT_TRUE(ApplyV2()) << error;
   EXPECT_EQ(begins, 1);
 }
+
+TEST_F(InterpreterPatchTest, RefusalDuringProviderDiscardsKeyAndSkipsReload) {
+  bool refused = false;
+  int key_calls = 0;
+  config.allow_operation = [&] { return !refused; };
+  ASSERT_TRUE(RegisterInterpreterKeyProvider(
+      [&](const char*, uint8_t* buffer, intptr_t, intptr_t* length) {
+        ++key_calls;
+        refused = true;
+        std::memset(buffer, 7, 32);
+        *length = 32;
+        return true;
+      }));
+  EXPECT_FALSE(Apply());
+  EXPECT_EQ(key_calls, 1);
+  EXPECT_EQ(api.reloaded_payload, nullptr);
+  EXPECT_FALSE(Apply());
+  EXPECT_EQ(key_calls, 1);
+}
 TEST_F(InterpreterSelectionV2Test,
        ConcurrentBaseWinDiscardsInstalledPatchBeforeMain) {
   std::atomic<int> begins{0};

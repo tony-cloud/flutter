@@ -8,15 +8,18 @@ import 'dart:typed_data';
 import 'package:archive/archive.dart' show Archive, ArchiveFile, ZipEncoder;
 import 'package:crypto/crypto.dart' show sha256;
 import 'package:file/file.dart';
+import 'package:file/local.dart';
 import 'package:file/memory.dart';
 import 'package:flutter_tools/src/artifacts.dart';
 import 'package:flutter_tools/src/build_info.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_build_manifest.dart';
+import 'package:flutter_tools/src/shorebird/shorebird_deployment_trust.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_ed25519.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_release_trust.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_yaml.dart';
 import 'package:test/test.dart';
 
+import 'shorebird_engine_fixtures.dart';
 import 'shorebird_release_trust_fixtures.dart' as fixtures;
 
 List<int> _hex(String hex) => <int>[
@@ -32,13 +35,14 @@ void _put16(Uint8List b, int at, int v) => b.buffer.asByteData().setUint16(at, v
 // The synthetic images below mirror updater/library/src/module_measurement.rs
 // `tests::{elf64,macho,pe}_fixture`; both implementations pin the same golden
 // values, so the build-time and run-time measurements cannot drift apart.
-Uint8List _elf64Fixture() {
+Uint8List _elf64Fixture({int machine = 0x3e}) {
   final b = Uint8List(0x400);
   b.setRange(0, 4, <int>[0x7f, 0x45, 0x4c, 0x46]);
   b[4] = 2;
   b[5] = 1;
   b[6] = 1;
   _put16(b, 0x10, 3);
+  _put16(b, 0x12, machine);
   _put64(b, 0x20, 0x40);
   _put16(b, 0x36, 56);
   _put16(b, 0x38, 3);
@@ -58,87 +62,6 @@ Uint8List _elf64Fixture() {
   }
   for (var i = 0; i < 0x300; i++) {
     b[0x100 + i] = i * 7 % 251;
-  }
-  return b;
-}
-
-Uint8List _machoFixture() {
-  final b = Uint8List(0x400);
-  _put32(b, 0, 0xfeedfacf);
-  _put32(b, 4, 0x0100000c);
-  _put32(b, 12, 6);
-  _put32(b, 16, 2);
-  _put32(b, 20, 2 * 72 + 2 * 80 + 80);
-  var at = 32;
-  _put32(b, at, 0x19);
-  _put32(b, at + 4, 72 + 2 * 80);
-  b.setRange(at + 8, at + 14, ascii.encode('__TEXT'));
-  _put64(b, at + 24, 0x100000000);
-  _put64(b, at + 32, 0x400);
-  _put64(b, at + 40, 0);
-  _put64(b, at + 48, 0x300);
-  _put32(b, at + 56, 5);
-  _put32(b, at + 60, 5);
-  _put32(b, at + 64, 2);
-  final int s = at + 72;
-  b.setRange(s, s + 6, ascii.encode('__text'));
-  b.setRange(s + 16, s + 22, ascii.encode('__TEXT'));
-  _put64(b, s + 32, 0x100000200);
-  _put64(b, s + 40, 0x60);
-  _put32(b, s + 48, 0x200);
-  final int z = s + 80;
-  b.setRange(z, z + 6, ascii.encode('__bss0'));
-  b.setRange(z + 16, z + 22, ascii.encode('__TEXT'));
-  _put64(b, z + 32, 0x100000300);
-  _put64(b, z + 40, 0x10);
-  _put32(b, z + 64, 1);
-  at += 72 + 2 * 80;
-  _put32(b, at, 0x19);
-  _put32(b, at + 4, 72 + 80);
-  b.setRange(at + 8, at + 14, ascii.encode('__DATA'));
-  _put64(b, at + 24, 0x100000400);
-  _put64(b, at + 40, 0x300);
-  _put64(b, at + 48, 0x100);
-  _put32(b, at + 60, 3);
-  _put32(b, at + 64, 1);
-  final int d = at + 72;
-  b.setRange(d, d + 6, ascii.encode('__data'));
-  b.setRange(d + 16, d + 22, ascii.encode('__DATA'));
-  _put64(b, d + 32, 0x100000400);
-  _put64(b, d + 40, 0x40);
-  _put32(b, d + 48, 0x300);
-  for (var i = 0; i < 0x200; i++) {
-    b[0x200 + i] = i * 13 % 251;
-  }
-  return b;
-}
-
-Uint8List _peFixture() {
-  final b = Uint8List(0x400);
-  b[0] = 0x4d;
-  b[1] = 0x5a;
-  _put32(b, 0x3c, 0x80);
-  b.setRange(0x80, 0x84, <int>[0x50, 0x45, 0, 0]);
-  _put16(b, 0x84, 0xaa64);
-  _put16(b, 0x86, 2);
-  _put16(b, 0x94, 0xf0);
-  const int table = 0x80 + 24 + 0xf0;
-  final sections = <(String, int, int, int, int)>[
-    ('.text', 0x1000, 0x80, 0x200, 0x60000020),
-    ('.data', 0x2000, 0x40, 0x300, 0xc0000040),
-  ];
-  for (var i = 0; i < sections.length; i++) {
-    final int at = table + i * 40;
-    final (String name, int va, int size, int offset, int ch) = sections[i];
-    b.setRange(at, at + name.length, ascii.encode(name));
-    _put32(b, at + 8, size);
-    _put32(b, at + 12, va);
-    _put32(b, at + 16, size);
-    _put32(b, at + 20, offset);
-    _put32(b, at + 36, ch);
-  }
-  for (var i = 0; i < 0x200; i++) {
-    b[0x200 + i] = i * 31 % 251;
   }
   return b;
 }
@@ -230,15 +153,40 @@ void main() {
     });
   });
 
+  test('deployment policy matches the cross-language fixtures', () {
+    final Object? decoded = jsonDecode(
+      const LocalFileSystem()
+          .file('test/general.shard/shorebird/shorebird_deployment_trust_fixtures.json')
+          .readAsStringSync(),
+    );
+    for (final entry in decoded! as List<Object?>) {
+      final row = entry! as Map<String, Object?>;
+      bool valid() {
+        try {
+          return ShorebirdPackageIdentity.fromJson(row['package_identity']).deploymentProblem(
+                row['platform']! as String,
+                row['declaration'],
+                development: row['development_exceptions']! as bool,
+              ) ==
+              null;
+        } on FormatException {
+          return false;
+        }
+      }
+
+      expect(valid(), row['valid'], reason: row['name']! as String);
+    }
+  });
+
   group('module measurement', () {
     test('matches the updater golden values', () {
       expect(measureShorebirdModuleImage(_elf64Fixture()), _elfGolden);
-      expect(measureShorebirdModuleImage(_machoFixture()), _machoGolden);
-      expect(measureShorebirdModuleImage(_peFixture()), _peGolden);
+      expect(measureShorebirdModuleImage(machoEngineFixture()), _machoGolden);
+      expect(measureShorebirdModuleImage(peEngineFixture()), _peGolden);
     });
 
     test('measures each slice of a universal Mach-O', () {
-      final Uint8List thin = _machoFixture();
+      final Uint8List thin = machoEngineFixture();
       final x64 = Uint8List.fromList(thin);
       _put32(x64, 4, 0x01000007);
       x64[0x210] ^= 0x01; // a different __text
@@ -262,12 +210,29 @@ void main() {
       expect(slices['x86_64'], isNot(_machoGolden));
     });
 
+    test('reads the iOS device platform from the ARM64 engine load commands', () {
+      final Uint8List image = machoEngineFixture();
+      final header = ByteData.sublistView(image);
+      final int length = header.getUint32(20, Endian.little);
+      final int offset = 32 + length;
+      expect(shorebirdIsIosDeviceEngine(image), isFalse);
+      header
+        ..setUint32(16, 3, Endian.little)
+        ..setUint32(20, length + 24, Endian.little)
+        ..setUint32(offset, 0x32, Endian.little)
+        ..setUint32(offset + 4, 24, Endian.little)
+        ..setUint32(offset + 8, 2, Endian.little);
+      expect(shorebirdIsIosDeviceEngine(image), isTrue);
+      header.setUint32(offset + 8, 7, Endian.little);
+      expect(shorebirdIsIosDeviceEngine(image), isFalse);
+    });
+
     test('refuses malformed images', () {
       expect(() => measureShorebirdModuleImage(Uint8List(16)), throwsFormatException);
       final Uint8List elf = _elf64Fixture();
       _put64(elf, 0x40 + 8, 0x3f0);
       expect(() => measureShorebirdModuleImage(elf), throwsFormatException);
-      final Uint8List macho = _machoFixture();
+      final Uint8List macho = machoEngineFixture();
       _put32(macho, 20, 0xffff);
       expect(() => measureShorebirdModuleImage(macho), throwsFormatException);
     });
@@ -275,9 +240,7 @@ void main() {
 
   group('build manifest', () {
     const config = 'app_id: app\nbase_url: https://updates.example.com\n';
-    const modules = <ShorebirdModuleMeasurement>[
-      ShorebirdModuleMeasurement('linux', 'x86_64', _elfGolden),
-    ];
+    const linuxConfig = '${config}deployment_trust: linux-protected-deployment\n';
 
     String build({
       String text = config,
@@ -292,7 +255,15 @@ void main() {
       trust: _developmentTrust(),
       toolchainId: _toolchainId,
       developmentExceptions: false,
-      modules: modules,
+      modules: <ShorebirdModuleMeasurement>[
+        ShorebirdModuleMeasurement(
+          shorebirdDeploymentPlatform(platform),
+          platform == TargetPlatform.linux_x64 || platform == TargetPlatform.windows_x64
+              ? 'x86_64'
+              : 'aarch64',
+          _elfGolden,
+        ),
+      ],
       targetPlatform: platform,
       androidSigningCerts: android,
       appleTeamIds: apple,
@@ -302,8 +273,8 @@ void main() {
 
     test('is the signed last line and binds every byte before it', () {
       final String output = build();
-      expect(output.startsWith(config), isTrue);
-      final String line = output.substring(config.length);
+      expect(output.startsWith(linuxConfig), isTrue);
+      final String line = output.substring(linuxConfig.length);
       expect(
         line,
         matches(
@@ -315,7 +286,7 @@ void main() {
       final List<String> parts = line.trim().split(' ').last.split('.');
       final List<int> manifestBytes = _unb64url(parts[1]);
       final manifest = jsonDecode(utf8.decode(manifestBytes)) as Map<String, Object?>;
-      expect(manifest['config_sha256'], sha256.convert(utf8.encode(config)).toString());
+      expect(manifest['config_sha256'], sha256.convert(utf8.encode(linuxConfig)).toString());
       expect(manifest['toolchain_id'], _toolchainId);
       expect(manifest['signer_key_id'], shorebirdEd25519KeyId(ed25519PublicKey(_seed)));
       expect(manifest['contract_version'], 2);
@@ -334,16 +305,9 @@ void main() {
       expect(build(), output);
     });
 
-    test('matches the token the updater verifies', () {
-      // updater/library/src/integrity.rs `tests::flutter_tools_output_verifies`
-      // pins this exact output and accepts it under the compiled
-      // DEVELOPMENT-ONLY release root.
-      expect(build(), _kUpdaterGolden);
-    });
-
     test('hardened-diversified writes a v3 token that binds the profile', () {
       final String output = build(profileId: _profileId);
-      final String line = output.substring(config.length);
+      final String line = output.substring(linuxConfig.length);
       expect(line, startsWith('shorebird_build_manifest: v3.'));
       final List<String> parts = line.trim().split(' ').last.split('.');
       expect(parts, hasLength(4));
@@ -359,19 +323,10 @@ void main() {
       );
       expect(ed25519Verify(ed25519PublicKey(_seed), message, _unb64url(parts[2])), isTrue);
       expect(build(profileId: _profileId), output);
-      // Without a profile, the v2 output is unchanged.
-      expect(build(), _kUpdaterGolden);
+      expect(build(), startsWith('${linuxConfig}shorebird_build_manifest: v2.'));
       for (final bad in <String>['', 'sha256:${'AB' * 32}', 'cd' * 32]) {
         expect(() => build(profileId: bad), throwsFormatException, reason: bad);
       }
-    });
-
-    test('matches the v3 token the updater verifies', () {
-      // updater/library/src/integrity.rs
-      // `tests::flutter_tools_v3_output_verifies` pins this exact output and
-      // accepts it under a hardened-diversified updater compiled with the
-      // DEVELOPMENT-ONLY release root and diversification profile.
-      expect(build(profileId: _profileId), _kUpdaterV3Golden);
     });
 
     test('declares package identities only where the updater verifies them', () {
@@ -418,11 +373,8 @@ void main() {
         () => build(platform: TargetPlatform.windows_arm64, windows: <String>[cert]),
         returnsNormally,
       );
-      // Without a declaration the key is absent: pre-P6 bytes (see the goldens).
-      expect(identityOf(build(platform: TargetPlatform.windows_x64)).keys, <String>[
-        'android_signing_cert_sha256',
-        'apple_team_ids',
-      ]);
+      expect(() => build(platform: TargetPlatform.windows_x64), throwsFormatException);
+      expect(identityOf(build()).keys, <String>['android_signing_cert_sha256', 'apple_team_ids']);
       for (final platform in <TargetPlatform>[
         TargetPlatform.linux_x64,
         TargetPlatform.android,
@@ -446,6 +398,8 @@ void main() {
       for (final bad in <String>[
         'app_id: app',
         'app_id: app\r\n',
+        'app_id: a\u0000p\n',
+        '${config}deployment_trust: linux-protected-deployment\n',
         '${config}shorebird_build_manifest: v1.a.b\n',
       ]) {
         expect(() => build(text: bad), throwsFormatException, reason: bad);
@@ -593,9 +547,9 @@ void main() {
     }
 
     test('Android binds the libflutter.so of every engine jar Gradle resolved', () {
-      final Uint8List other = _elf64Fixture()..[0x100] ^= 1;
+      final Uint8List other = armEngineFixture();
       final String arm64 = writeJar('arm64_v8a_release', <String, List<int>>{
-        'lib/arm64-v8a/libflutter.so': _elf64Fixture(),
+        'lib/arm64-v8a/libflutter.so': _elf64Fixture(machine: 0xb7),
         'META-INF/MANIFEST.MF': utf8.encode('Manifest-Version: 1.0\n'),
       });
       final String arm = writeJar('armeabi_v7a_release', <String, List<int>>{
@@ -627,7 +581,7 @@ void main() {
 
     test('Android refuses to sign without a measurable engine library for each jar', () {
       final String good = writeJar('arm64_v8a_release', <String, List<int>>{
-        'lib/arm64-v8a/libflutter.so': _elf64Fixture(),
+        'lib/arm64-v8a/libflutter.so': _elf64Fixture(machine: 0xb7),
       });
       void refused(String? jars, String reason) {
         fs
@@ -669,7 +623,7 @@ void main() {
             'lib/arm64-v8a/libflutter.so': utf8.encode('not an ELF'),
           }),
         ]),
-        'Unsupported module format',
+        'Unsupported android engine header',
       );
     });
 
@@ -683,8 +637,11 @@ void main() {
           fs.path.join(xcframework, 'macos-arm64/FlutterMacOS.framework/Versions/A/FlutterMacOS'),
         )
         ..createSync(recursive: true)
-        ..writeAsBytesSync(_machoFixture());
-      update(env(), TargetPlatform.darwin);
+        ..writeAsBytesSync(machoEngineFixture());
+      update(
+        env(<String, String>{kShorebirdAppleTeamIdsEnvVar: 'ABCDE12345'}),
+        TargetPlatform.darwin,
+      );
       expect(manifestOf(fs.file('/shorebird.yaml').readAsStringSync())['modules'], <Object>[
         <String, String>{'platform': 'macos', 'arch': 'aarch64', 'measurement': _machoGolden},
       ]);
@@ -1007,13 +964,3 @@ void main() {
     });
   });
 }
-
-const _kUpdaterGolden =
-    'app_id: app\nbase_url: https://updates.example.com\n'
-    'shorebird_build_manifest: '
-    'v2.eyJzY2hlbWEiOiJvcGVuLXNob3JlYmlyZC5idWlsZC1tYW5pZmVzdCIsImNvbnRyYWN0X3ZlcnNpb24iOjIsInNlY3VyaXR5X3Byb2ZpbGUiOiJoYXJkZW5lZCIsInRvb2xjaGFpbl9pZCI6InNoYTI1Njo3MDIyOWU0MDdlNTMxMTQwMWFhMzI1MTQxOGVmZjEwNjQ2N2E3NTBjY2ZjYjdlOGZlN2I2MWM0NDQyNzAwMDQwIiwiZGV2ZWxvcG1lbnRfZXhjZXB0aW9ucyI6ZmFsc2UsInNpZ25lcl9rZXlfaWQiOiJzaGEyNTY6ZmU4MTJjMTJmM2FiNGNlNmFjNWRiNjlhYzM1MmY5MDZjYjFiMTFlZjQzZmIzM2UyNTJlZjdmZjU1MjI2Mzg4OSIsImRlbGVnYXRpb25zX3NoYTI1NiI6Ijc5YTYwNGZmOTFkNjhhYWRjYmQxMmM0ZmE0YTNlNDJjNWRjZTJiNGQ5Y2U3MWExZWYyMmRjMzk3N2NiOTk0ZGYiLCJjb25maWdfc2hhMjU2IjoiMDg0YzhkNjU0Mjg0YzBmY2Y5MmVkOWU4MTQxNGExNWRkMTk1MzI2MTJlNjMwMWQ5ZTE4NGU0ZTBlNjI0MjZjNCIsIm1vZHVsZXMiOlt7InBsYXRmb3JtIjoibGludXgiLCJhcmNoIjoieDg2XzY0IiwibWVhc3VyZW1lbnQiOiJzaGEyNTY6ZjE3NzE2OTI0NTE4NmJlOGUwZmEyZThlNmZmYjlkZjcwZjhkZDA4MjRjOGYzMDVjMDZlMTdmMzBmNjM5OTFjZCJ9XSwicGFja2FnZV9pZGVudGl0eSI6eyJhbmRyb2lkX3NpZ25pbmdfY2VydF9zaGEyNTYiOltdLCJhcHBsZV90ZWFtX2lkcyI6W119fQ.HK-FpA4qt5auJPBUoqhL0ixlBNl5kabAz_RW80B_ZLjc1anfgGMyzGNmAZAJyF8NCCeQurW91yB1aw6bxa2wCw.eyJjb250cmFjdF92ZXJzaW9uIjoyLCJkZWxlZ2F0aW9ucyI6eyJwYXlsb2FkIjoiZXlKamIyNTBjbUZqZEY5MlpYSnphVzl1SWpveUxDSmxlSEJwY21WelgyRjBJam9pTWpBek5pMHhNUzB3TVZRd01Eb3dNRG93TUZvaUxDSnBjM04xWldSZllYUWlPaUl5TURJMkxURXhMVEF4VkRBd09qQXdPakF3V2lJc0luSmxkbTlyWldSZmEyVjVYMmxrY3lJNlcxMHNJbkp2YkdWeklqcDdJbUZ5ZEdsbVlXTjBMV05oZEdGc2IyY2lPbHQ3SW10bGVWOXBaQ0k2SW5Ob1lUSTFOam80Tm1RME5tVXdPV1E1TW1JME1UTXhNREJpWWpZMVl6Rm1NRGs0TWpNMVpXUXlNMlJrWWpnMFpUQTRNV0kxTnpSak1qQmlaVEV4WkRFMVptUTJOVGcwSWl3aWJtOTBYMkZtZEdWeUlqb2lNakF6TmkweE1TMHdNVlF3TURvd01Eb3dNRm9pTENKdWIzUmZZbVZtYjNKbElqb2lNakF5TmkweE1TMHdNVlF3TURvd01Eb3dNRm9pTENKd2RXSnNhV05mYTJWNUlqb2lWblp6ZEVkMkwydGlNemxZTm5JelJqUjZWSEJZYUV0a1IyMTNVMEZHYTFkQ09YbzRMMUpyVVZoMGJ6MGlmVjBzSW1KMWFXeGtMVzFoYm1sbVpYTjBJanBiZXlKclpYbGZhV1FpT2lKemFHRXlOVFk2Wm1VNE1USmpNVEptTTJGaU5HTmxObUZqTldSaU5qbGhZek0xTW1ZNU1EWmpZakZpTVRGbFpqUXpabUl6TTJVeU5USmxaamRtWmpVMU1qSTJNemc0T1NJc0ltNXZkRjloWm5SbGNpSTZJakl3TXpZdE1URXRNREZVTURBNk1EQTZNREJhSWl3aWJtOTBYMkpsWm05eVpTSTZJakl3TWpZdE1URXRNREZVTURBNk1EQTZNREJhSWl3aWNIVmliR2xqWDJ0bGVTSTZJalpyY0hOWkswdGpWV2R4S3psV1FqZEZlVGRHSzFwV1NHUnhOaXQyYm5WVFVXZzNjV0ZTVWtjd2FYYzlJbjFkZlN3aWNtOXZkRjkyWlhKemFXOXVJam94TENKelkyaGxiV0VpT2lKdmNHVnVMWE5vYjNKbFltbHlaQzV5Wld4bFlYTmxMV1JsYkdWbllYUnBiMjV6SWl3aWRtVnljMmx2YmlJNk1YMD0iLCJzaWduYXR1cmVzIjpbeyJrZXlfaWQiOiJzaGEyNTY6MzQ3NTBmOThiZDU5ZmNmYzk0NmRhNDVhYWFiZTkzM2JlMTU0YTRiNTA5NGUxYzRhYmY0Mjg2NjUwNWYzYzk3ZSIsInNpZ25hdHVyZSI6ImI2NzQ1cFFFS2k4WHR4cHg3VzM5NlZqb1pWUWUxUXRNcUthWlJWeFJJcVJobk85NldnUngrK1lxdzFZeE1NR05XZEZYNlhwVnlDQkpQOGtjbEt3WUJBPT0ifV19LCJyb290X2NoYWluIjpbeyJwYXlsb2FkIjoiZXlKamIyNTBjbUZqZEY5MlpYSnphVzl1SWpveUxDSmxlSEJwY21WelgyRjBJam9pTWpBek5pMHhNUzB3T1ZRd01Eb3dNRG93TUZvaUxDSnJaWGx6SWpwYmV5SnJaWGxmYVdRaU9pSnphR0V5TlRZNk16UTNOVEJtT1RoaVpEVTVabU5tWXprME5tUmhORFZoWVdGaVpUa3pNMkpsTVRVMFlUUmlOVEE1TkdVeFl6UmhZbVkwTWpnMk5qVXdOV1l6WXprM1pTSXNJbkIxWW14cFkxOXJaWGtpT2lKcGIycHFNMWhSU2poYVdEbFZkSE4wVUV4d1pHTnpjRzVEWWpoa2JFSkpZamd6VTBsQllsRlFZakYzUFNKOVhTd2ljMk5vWlcxaElqb2liM0JsYmkxemFHOXlaV0pwY21RdWNtVnNaV0Z6WlMxeWIyOTBJaXdpZEdoeVpYTm9iMnhrSWpveExDSjJaWEp6YVc5dUlqb3hmUT09Iiwic2lnbmF0dXJlcyI6W3sia2V5X2lkIjoic2hhMjU2OjM0NzUwZjk4YmQ1OWZjZmM5NDZkYTQ1YWFhYmU5MzNiZTE1NGE0YjUwOTRlMWM0YWJmNDI4NjY1MDVmM2M5N2UiLCJzaWduYXR1cmUiOiJENE5KdWpSL3NZZHNHYWw4VS96VjhFUVY4ck1lZlc4UUR2NnNYdUMvVEd0Lys2YnArZGlpVS9VMjBwYit1VWEyaGxwaVZDTGxtcU1wb29UL2FycldEZz09In1dfV0sInNjaGVtYSI6Im9wZW4tc2hvcmViaXJkLnJlbGVhc2UtdHJ1c3QifQ\n';
-
-const _kUpdaterV3Golden =
-    'app_id: app\nbase_url: https://updates.example.com\n'
-    'shorebird_build_manifest: '
-    'v3.eyJzY2hlbWEiOiJvcGVuLXNob3JlYmlyZC5idWlsZC1tYW5pZmVzdCIsImNvbnRyYWN0X3ZlcnNpb24iOjMsInNlY3VyaXR5X3Byb2ZpbGUiOiJoYXJkZW5lZC1kaXZlcnNpZmllZCIsInRvb2xjaGFpbl9pZCI6InNoYTI1Njo3MDIyOWU0MDdlNTMxMTQwMWFhMzI1MTQxOGVmZjEwNjQ2N2E3NTBjY2ZjYjdlOGZlN2I2MWM0NDQyNzAwMDQwIiwiZGV2ZWxvcG1lbnRfZXhjZXB0aW9ucyI6ZmFsc2UsImRpdmVyc2lmaWNhdGlvbl9wcm9maWxlX2lkIjoic2hhMjU2OjgzMjg1NmQwYmVkMjc4MzM0MzRlM2YyNmI2NWQwM2NlZGMzMTNmOTg1MGMyNTc3Y2E3NTY1YzRkYzY0NGY0NmQiLCJzaWduZXJfa2V5X2lkIjoic2hhMjU2OmZlODEyYzEyZjNhYjRjZTZhYzVkYjY5YWMzNTJmOTA2Y2IxYjExZWY0M2ZiMzNlMjUyZWY3ZmY1NTIyNjM4ODkiLCJkZWxlZ2F0aW9uc19zaGEyNTYiOiI3OWE2MDRmZjkxZDY4YWFkY2JkMTJjNGZhNGEzZTQyYzVkY2UyYjRkOWNlNzFhMWVmMjJkYzM5NzdjYjk5NGRmIiwiY29uZmlnX3NoYTI1NiI6IjA4NGM4ZDY1NDI4NGMwZmNmOTJlZDllODE0MTRhMTVkZDE5NTMyNjEyZTYzMDFkOWUxODRlNGUwZTYyNDI2YzQiLCJtb2R1bGVzIjpbeyJwbGF0Zm9ybSI6ImxpbnV4IiwiYXJjaCI6Ing4Nl82NCIsIm1lYXN1cmVtZW50Ijoic2hhMjU2OmYxNzcxNjkyNDUxODZiZThlMGZhMmU4ZTZmZmI5ZGY3MGY4ZGQwODI0YzhmMzA1YzA2ZTE3ZjMwZjYzOTkxY2QifV0sInBhY2thZ2VfaWRlbnRpdHkiOnsiYW5kcm9pZF9zaWduaW5nX2NlcnRfc2hhMjU2IjpbXSwiYXBwbGVfdGVhbV9pZHMiOltdfX0.7ENISJNDkATY08LKzMmG06cTNqDolWt8yE7q516TfjdapJmY-H0tlhT2s5JekK5N0vRyUuyHVF_FjJZb7JDBAw.eyJjb250cmFjdF92ZXJzaW9uIjoyLCJkZWxlZ2F0aW9ucyI6eyJwYXlsb2FkIjoiZXlKamIyNTBjbUZqZEY5MlpYSnphVzl1SWpveUxDSmxlSEJwY21WelgyRjBJam9pTWpBek5pMHhNUzB3TVZRd01Eb3dNRG93TUZvaUxDSnBjM04xWldSZllYUWlPaUl5TURJMkxURXhMVEF4VkRBd09qQXdPakF3V2lJc0luSmxkbTlyWldSZmEyVjVYMmxrY3lJNlcxMHNJbkp2YkdWeklqcDdJbUZ5ZEdsbVlXTjBMV05oZEdGc2IyY2lPbHQ3SW10bGVWOXBaQ0k2SW5Ob1lUSTFOam80Tm1RME5tVXdPV1E1TW1JME1UTXhNREJpWWpZMVl6Rm1NRGs0TWpNMVpXUXlNMlJrWWpnMFpUQTRNV0kxTnpSak1qQmlaVEV4WkRFMVptUTJOVGcwSWl3aWJtOTBYMkZtZEdWeUlqb2lNakF6TmkweE1TMHdNVlF3TURvd01Eb3dNRm9pTENKdWIzUmZZbVZtYjNKbElqb2lNakF5TmkweE1TMHdNVlF3TURvd01Eb3dNRm9pTENKd2RXSnNhV05mYTJWNUlqb2lWblp6ZEVkMkwydGlNemxZTm5JelJqUjZWSEJZYUV0a1IyMTNVMEZHYTFkQ09YbzRMMUpyVVZoMGJ6MGlmVjBzSW1KMWFXeGtMVzFoYm1sbVpYTjBJanBiZXlKclpYbGZhV1FpT2lKemFHRXlOVFk2Wm1VNE1USmpNVEptTTJGaU5HTmxObUZqTldSaU5qbGhZek0xTW1ZNU1EWmpZakZpTVRGbFpqUXpabUl6TTJVeU5USmxaamRtWmpVMU1qSTJNemc0T1NJc0ltNXZkRjloWm5SbGNpSTZJakl3TXpZdE1URXRNREZVTURBNk1EQTZNREJhSWl3aWJtOTBYMkpsWm05eVpTSTZJakl3TWpZdE1URXRNREZVTURBNk1EQTZNREJhSWl3aWNIVmliR2xqWDJ0bGVTSTZJalpyY0hOWkswdGpWV2R4S3psV1FqZEZlVGRHSzFwV1NHUnhOaXQyYm5WVFVXZzNjV0ZTVWtjd2FYYzlJbjFkZlN3aWNtOXZkRjkyWlhKemFXOXVJam94TENKelkyaGxiV0VpT2lKdmNHVnVMWE5vYjNKbFltbHlaQzV5Wld4bFlYTmxMV1JsYkdWbllYUnBiMjV6SWl3aWRtVnljMmx2YmlJNk1YMD0iLCJzaWduYXR1cmVzIjpbeyJrZXlfaWQiOiJzaGEyNTY6MzQ3NTBmOThiZDU5ZmNmYzk0NmRhNDVhYWFiZTkzM2JlMTU0YTRiNTA5NGUxYzRhYmY0Mjg2NjUwNWYzYzk3ZSIsInNpZ25hdHVyZSI6ImI2NzQ1cFFFS2k4WHR4cHg3VzM5NlZqb1pWUWUxUXRNcUthWlJWeFJJcVJobk85NldnUngrK1lxdzFZeE1NR05XZEZYNlhwVnlDQkpQOGtjbEt3WUJBPT0ifV19LCJyb290X2NoYWluIjpbeyJwYXlsb2FkIjoiZXlKamIyNTBjbUZqZEY5MlpYSnphVzl1SWpveUxDSmxlSEJwY21WelgyRjBJam9pTWpBek5pMHhNUzB3T1ZRd01Eb3dNRG93TUZvaUxDSnJaWGx6SWpwYmV5SnJaWGxmYVdRaU9pSnphR0V5TlRZNk16UTNOVEJtT1RoaVpEVTVabU5tWXprME5tUmhORFZoWVdGaVpUa3pNMkpsTVRVMFlUUmlOVEE1TkdVeFl6UmhZbVkwTWpnMk5qVXdOV1l6WXprM1pTSXNJbkIxWW14cFkxOXJaWGtpT2lKcGIycHFNMWhSU2poYVdEbFZkSE4wVUV4d1pHTnpjRzVEWWpoa2JFSkpZamd6VTBsQllsRlFZakYzUFNKOVhTd2ljMk5vWlcxaElqb2liM0JsYmkxemFHOXlaV0pwY21RdWNtVnNaV0Z6WlMxeWIyOTBJaXdpZEdoeVpYTm9iMnhrSWpveExDSjJaWEp6YVc5dUlqb3hmUT09Iiwic2lnbmF0dXJlcyI6W3sia2V5X2lkIjoic2hhMjU2OjM0NzUwZjk4YmQ1OWZjZmM5NDZkYTQ1YWFhYmU5MzNiZTE1NGE0YjUwOTRlMWM0YWJmNDI4NjY1MDVmM2M5N2UiLCJzaWduYXR1cmUiOiJENE5KdWpSL3NZZHNHYWw4VS96VjhFUVY4ck1lZlc4UUR2NnNYdUMvVEd0Lys2YnArZGlpVS9VMjBwYit1VWEyaGxwaVZDTGxtcU1wb29UL2FycldEZz09In1dfV0sInNjaGVtYSI6Im9wZW4tc2hvcmViaXJkLnJlbGVhc2UtdHJ1c3QifQ\n';

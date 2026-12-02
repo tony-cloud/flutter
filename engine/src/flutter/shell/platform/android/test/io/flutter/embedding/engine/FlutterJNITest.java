@@ -4,9 +4,10 @@
 
 package io.flutter.embedding.engine;
 
-import static io.flutter.Build.API_LEVELS;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -15,12 +16,30 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import static io.flutter.Build.API_LEVELS;
+
 import android.annotation.TargetApi;
 import android.content.Context;
+import android.content.pm.PackageInfo;
+import android.content.pm.Signature;
+import android.content.pm.SigningInfo;
+import android.content.res.AssetManager;
 import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.os.LocaleList;
+
 import androidx.test.ext.junit.runners.AndroidJUnit4;
+
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.annotation.Config;
+
+import java.io.ByteArrayInputStream;
+import java.nio.ByteBuffer;
+import java.security.MessageDigest;
+import java.util.Locale;
+import java.util.concurrent.atomic.AtomicInteger;
+
 import io.flutter.embedding.engine.dart.DartExecutor;
 import io.flutter.embedding.engine.mutatorsstack.FlutterMutatorsStack;
 import io.flutter.embedding.engine.renderer.FlutterUiDisplayListener;
@@ -28,15 +47,57 @@ import io.flutter.embedding.engine.renderer.FlutterUiResizeListener;
 import io.flutter.embedding.engine.systemchannels.LocalizationChannel;
 import io.flutter.plugin.localization.LocalizationPlugin;
 import io.flutter.plugin.platform.PlatformViewsController;
-import java.nio.ByteBuffer;
-import java.util.Locale;
-import java.util.concurrent.atomic.AtomicInteger;
-import org.junit.Test;
-import org.junit.runner.RunWith;
 
 @RunWith(AndroidJUnit4.class)
 @TargetApi(API_LEVELS.API_24) // LocaleList and scriptCode are API 24+.
 public class FlutterJNITest {
+    @Test
+    public void shorebirdAssetPreservesExactBytes() throws Exception {
+        Context context = mock(Context.class);
+        AssetManager assets = mock(AssetManager.class);
+        byte[] bytes = {'a', '\r', '\n', 0, (byte) 0xff};
+        when(context.getAssets()).thenReturn(assets);
+        when(assets.open("flutter_assets/shorebird.yaml"))
+                .thenReturn(new ByteArrayInputStream(bytes));
+
+        assertArrayEquals(bytes, FlutterJNI.readInstalledShorebirdYaml(context));
+    }
+
+    @Test
+    @Config(sdk = API_LEVELS.API_24)
+    @SuppressWarnings("deprecation")
+    public void shorebirdUsesInstalledSignatureOnApi24() throws Exception {
+        PackageInfo info = new PackageInfo();
+        Signature installed = new Signature(new byte[] {4, 5, 6});
+        info.signatures = new Signature[] {installed};
+
+        assertArrayEquals(MessageDigest.getInstance("SHA-256").digest(installed.toByteArray()),
+                FlutterJNI.currentShorebirdSignerDigests(info));
+        info.signatures = new Signature[0];
+        assertNull(FlutterJNI.currentShorebirdSignerDigests(info));
+    }
+
+    @Test
+    @Config(sdk = API_LEVELS.API_28)
+    @TargetApi(API_LEVELS.API_28)
+    public void shorebirdUsesEveryCurrentSignerAndExcludesHistoryOnApi28() throws Exception {
+        PackageInfo info = new PackageInfo();
+        info.signingInfo = mock(SigningInfo.class);
+        Signature first = new Signature(new byte[] {1, 2, 3});
+        Signature second = new Signature(new byte[] {4, 5, 6});
+        when(info.signingInfo.getApkContentsSigners()).thenReturn(new Signature[] {first, second});
+
+        MessageDigest digester = MessageDigest.getInstance("SHA-256");
+        ByteBuffer expected = ByteBuffer.allocate(64);
+        expected.put(digester.digest(first.toByteArray()));
+        expected.put(digester.digest(second.toByteArray()));
+        assertArrayEquals(expected.array(), FlutterJNI.currentShorebirdSignerDigests(info));
+        verify(info.signingInfo, never()).getSigningCertificateHistory();
+
+        when(info.signingInfo.getApkContentsSigners()).thenReturn(new Signature[0]);
+        assertNull(FlutterJNI.currentShorebirdSignerDigests(info));
+    }
+
   @Test
   public void itAllowsFirstFrameListenersToRemoveThemselvesInline() {
     // --- Test Setup ---

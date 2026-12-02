@@ -1,6 +1,7 @@
 #include "flutter/shell/common/shorebird/shorebird.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <fstream>
 #include <memory>
 
@@ -103,8 +104,23 @@ class RecordingUpdater : public shorebird::MockUpdater {
   shorebird::AppConfig last_config;
   int prepared_count = 0;
   int begun_count = 0;
+  bool prepared_available = true;
+  bool refuse_next_admission = false;
+  bool integrity_refused = false;
+  int ordinary_refusals = 0;
+  shorebird::StartupResult AdmitInstalledYaml(
+      const std::string& yaml) override {
+    integrity_refused |= refuse_next_admission;
+    return integrity_refused ? shorebird::StartupResult::kIntegrityRefused
+                             : MockUpdater::AdmitInstalledYaml(yaml);
+  }
+  bool DynamicOperationAllowed() const override { return !integrity_refused; }
+  void RecordConfigurationRefusal() override { ++ordinary_refusals; }
   std::unique_ptr<shorebird::PreparedBootSource> PrepareBootSource() override {
     ++prepared_count;
+    if (!prepared_available) {
+      return nullptr;
+    }
     return std::make_unique<shorebird::PreparedBootSource>(
         shorebird::PreparedBootSource::Kind::kBase, 42, 0, 0, -1, "");
   }
@@ -178,7 +194,77 @@ TEST_F(DesktopInterpreterConfigTest, CompiledV2MissingScopeRefusesStartup) {
   EXPECT_EQ(updater_->init_count(), 0);
   EXPECT_EQ(updater_->prepared_count, 0);
   EXPECT_EQ(settings_.shorebird_interpreter_patch, nullptr);
+  EXPECT_EQ(updater_->ordinary_refusals, 1);
 }
+
+TEST_F(DesktopInterpreterConfigTest, RefusedAttemptCannotInheritPriorPatch) {
+  auto args = Args();
+  updater_->set_next_boot_patch_path("/cache/prior.aotpatch");
+  ASSERT_TRUE(ConfigureShorebirdInterpreter(args, settings_));
+  ASSERT_NE(settings_.shorebird_interpreter_patch, nullptr);
+
+  auto tampered = args;
+  tampered.shorebird_yaml = "selection_protocol: 2\napp_id: changed\n";
+  updater_->refuse_next_admission = true;
+  std::string native_patch = "/cache/prior.aotpatch";
+  ASSERT_FALSE(ConfigureShorebird(tampered, native_patch));
+  EXPECT_TRUE(native_patch.empty());
+  EXPECT_FALSE(updater_->RequiresSelectionV2());
+  EXPECT_FALSE(ConfigureShorebirdInterpreter(tampered, settings_));
+  EXPECT_FALSE(ConfigureShorebirdInterpreter(args, settings_));
+  EXPECT_EQ(settings_.shorebird_interpreter_patch, nullptr);
+  EXPECT_EQ(settings_.shorebird_interpreter_replacement_base, nullptr);
+  EXPECT_EQ(updater_->ordinary_refusals, 0);
+  EXPECT_EQ(updater_->init_count(), 1);
+  int loader_calls = 0;
+  EXPECT_FALSE(updater_->LoadPreparedBootSource(
+      [&](auto&) {
+        ++loader_calls;
+        return true;
+      },
+      [&] {
+        ++loader_calls;
+        return true;
+      }));
+  updater_->ReportLaunchStart();
+  updater_->ReportLaunchSuccess();
+  updater_->ReportLaunchFailure();
+  EXPECT_EQ(loader_calls, 0);
+  EXPECT_EQ(updater_->prepared_count, 0);
+  EXPECT_EQ(updater_->begun_count, 0);
+  EXPECT_EQ(updater_->launch_start_count(), 0);
+  EXPECT_EQ(updater_->launch_success_count(), 0);
+  EXPECT_EQ(updater_->launch_failure_count(), 0);
+  EXPECT_EQ(updater_->start_update_thread_count(), 0);
+}
+
+#if SHOREBIRD_SECURITY_HARDENED && SHOREBIRD_PLATFORM_SUPPORTED && \
+    GTEST_HAS_DEATH_TEST
+TEST(InstalledShorebirdPolicyDeathTest, RawFailurePrecedesBadScopeAndRoute) {
+  for (const auto& yaml :
+       {std::string(), std::string("selection_protocol: 2\n"),
+        std::string("aot_patch_full_replacement: false\n"),
+        std::string("app_id: app\n\0", 13), std::string(1, '\xff')}) {
+    EXPECT_EXIT(
+        {
+          ShorebirdConfigArgs args("", "", "", yaml, {"", ""});
+          args.assets_path = "/missing/scope";
+          std::string patch = "/old/patch";
+          const InstalledShorebirdPolicy policy(yaml);
+          const auto state = ConfigureShorebird(args, policy, patch);
+          const auto status =
+              shorebird::Updater::Instance().last_init_integrity_failure();
+          std::_Exit(
+              state == shorebird::StartupResult::kIntegrityRefused &&
+                      !status.empty() && patch.empty() &&
+                      !shorebird::Updater::Instance().RequiresSelectionV2()
+                  ? 0
+                  : 1);
+        },
+        ::testing::ExitedWithCode(0), "");
+  }
+}
+#endif
 #if FML_OS_MACOSX && !FML_OS_IOS && (FML_ARCH_CPU_ARM64 || FML_ARCH_CPU_X86_64)
 TEST_F(DesktopInterpreterConfigTest,
        V2CheckedInitFailureRefusesUnpreparedBase) {
@@ -231,6 +317,56 @@ TEST_F(DesktopInterpreterConfigTest, ValidV2NoGrantBeginsPreparedFreeBase) {
   EXPECT_TRUE(settings_.shorebird_interpreter_begin_base());
   EXPECT_EQ(updater_->begun_count, 1);
   EXPECT_EQ(updater_->validate_count(), 0);
+}
+
+TEST_F(DesktopInterpreterConfigTest,
+       HostFailureDoesNotPrepareInterpreterSource) {
+  fml::ScopedTemporaryDirectory assets;
+  settings_.assets_path = assets.path();
+  auto args = Args();
+  args.shorebird_yaml += "selection_protocol: 2\n";
+  const auto scope_path = fml::paths::JoinPaths(
+      {assets.path(), ReleaseScopeAssetName("macos", ShorebirdHostArch())});
+  {
+    std::ofstream file(scope_path);
+    file
+        << R"({"app_id":"app","release_version":"1.0+2","platform":"macos","arch":")" +
+               ShorebirdHostArch() + R"(","base_artifact_hash":")" +
+               std::string(64, 'b') + R"(","host_abi_hash":")" +
+               std::string(64, 'a') +
+               R"(","runtime_profile":"interpreter-full"})";
+    std::ofstream baseline(fml::paths::JoinPaths(
+        {assets.path(), shorebird::kReplacementBaseAsset}));
+    baseline << "original-full-baseline";
+  }
+  int host_attempts = 0;
+  EXPECT_FALSE(ConfigureShorebirdInterpreter(
+      args, settings_, nullptr, [&](const std::string& scope) {
+        EXPECT_FALSE(scope.empty());
+        ++host_attempts;
+        return shorebird::HostReadiness::kConfigurationRefused;
+      }));
+  EXPECT_EQ(host_attempts, 1);
+  EXPECT_EQ(updater_->init_count(), 0);
+  EXPECT_EQ(updater_->prepared_count, 0);
+  EXPECT_EQ(updater_->validate_count(), 0);
+  EXPECT_EQ(updater_->begun_count, 0);
+
+  updater_->prepared_available = false;
+  EXPECT_FALSE(ConfigureShorebirdInterpreter(
+      args, settings_, nullptr, [&](const std::string& scope) {
+        EXPECT_FALSE(scope.empty());
+        ++host_attempts;
+        settings_.shorebird_interpreter_base_identity = "Bfixture-host";
+        return shorebird::HostReadiness::kReady;
+      }));
+  EXPECT_EQ(host_attempts, 2);
+  EXPECT_EQ(updater_->init_count(), 1);
+  EXPECT_EQ(updater_->prepared_count, 1);
+  EXPECT_FALSE(settings_.shorebird_interpreter_begin_base);
+  EXPECT_EQ(settings_.shorebird_interpreter_patch, nullptr);
+  auto candidate = std::make_shared<shorebird::InterpreterPatchConfig>();
+  EXPECT_EQ(shorebird::SelectInterpreterPatchForProcess(candidate), candidate);
 }
 
 TEST_F(DesktopInterpreterConfigTest,

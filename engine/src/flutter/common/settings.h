@@ -137,6 +137,18 @@ struct Settings {
   // case the primary path to the library can not be loaded.
   std::vector<std::string> application_library_paths;
 
+  bool shorebird_updater_configured = false;
+  bool shorebird_boot_refused = false;
+  bool shorebird_use_prepared_native_source = false;
+  bool shorebird_strict_snapshot_callbacks = false;
+  // Commits the actual bundled source before resolving application code.
+  std::function<bool()> shorebird_commit_bundled_source;
+  std::string shorebird_interpreter_base_identity;
+  std::function<bool()> shorebird_allow_interpreter_operations;
+  std::function<bool(const shorebird::InterpreterPatchConfig*,
+                     const std::string&)>
+      shorebird_commit_interpreter_source;
+
   // Encrypted iOS bytecode is data, never a native snapshot library.
   std::shared_ptr<const shorebird::InterpreterPatchConfig>
       shorebird_interpreter_patch;

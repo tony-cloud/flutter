@@ -10,6 +10,7 @@
 #include <mutex>
 #include <set>
 #include <sstream>
+#include <utility>
 #include <vector>
 
 #include "flutter/fml/build_config.h"
@@ -112,13 +113,15 @@ constexpr size_t kMaximumInterpreterArtifactBytes = 256 * 1024 * 1024;
 std::mutex baseline_mutex;
 std::string baseline_identity;
 std::shared_ptr<const std::vector<uint8_t>> baseline_bytes;
+thread_local std::shared_ptr<const std::vector<uint8_t>> attempt_baseline;
 struct BaselineStream {
   std::shared_ptr<const std::vector<uint8_t>> bytes;
   size_t position = 0;
 };
 void* OpenReleaseBaseline() {
   std::lock_guard<std::mutex> lock(baseline_mutex);
-  return baseline_bytes ? new BaselineStream{baseline_bytes} : nullptr;
+  const auto& bytes = attempt_baseline ? attempt_baseline : baseline_bytes;
+  return bytes ? new BaselineStream{bytes} : nullptr;
 }
 uintptr_t ReadReleaseBaseline(void* handle, uint8_t* buffer, uintptr_t length) {
   auto* stream = static_cast<BaselineStream*>(handle);
@@ -171,6 +174,37 @@ bool ReadOwnedFile(const std::string& path,
          std::fgetc(file.get()) == EOF;
 }
 }  // namespace
+
+shorebird::StartupResult InitializeWithReleaseBaseline(
+    const shorebird::AppConfig& config,
+    const shorebird::EstablishShorebirdHost& establish_host) {
+  auto& updater = shorebird::Updater::Instance();
+  if (!config.release_baseline) {
+    return updater.InitForStartup(config, establish_host);
+  }
+  {
+    std::lock_guard<std::mutex> lock(baseline_mutex);
+    if (baseline_bytes && (baseline_identity != config.release_scope_json ||
+                           *baseline_bytes != *config.release_baseline)) {
+      return RefuseShorebirdConfiguration();
+    }
+  }
+  auto previous = std::exchange(attempt_baseline, config.release_baseline);
+  const auto result = updater.InitForStartup(config, establish_host);
+  attempt_baseline = std::move(previous);
+  if (result == shorebird::StartupResult::kAdmitted &&
+      updater.DynamicOperationAllowed()) {
+    std::lock_guard<std::mutex> lock(baseline_mutex);
+    if (!baseline_bytes) {
+      baseline_identity = config.release_scope_json;
+      baseline_bytes = config.release_baseline;
+    } else if (baseline_identity != config.release_scope_json ||
+               *baseline_bytes != *config.release_baseline) {
+      return RefuseShorebirdConfiguration();
+    }
+  }
+  return result;
+}
 
 bool RequireSelectionV2IfMarked(const std::string& yaml) {
   std::stringstream lines(yaml);
@@ -357,13 +391,7 @@ bool ConfigureSelectionV2(shorebird::AppConfig& config,
     std::vector<uint8_t> baseline;
     if (!ReadOwnedFile(path, kMaximumInterpreterArtifactBytes, &baseline))
       return false;
-    std::lock_guard<std::mutex> lock(baseline_mutex);
-    const std::string identity(bytes.begin(), bytes.end());
-    if (baseline_bytes &&
-        (baseline_identity != identity || *baseline_bytes != baseline))
-      return false;
-    baseline_identity = identity;
-    baseline_bytes =
+    config.release_baseline =
         std::make_shared<const std::vector<uint8_t>>(std::move(baseline));
     config.release_baseline_callbacks = {
         OpenReleaseBaseline, ReadReleaseBaseline, SeekReleaseBaseline,

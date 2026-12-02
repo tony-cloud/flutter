@@ -66,7 +66,8 @@ static std::shared_ptr<const fml::Mapping> SearchMapping(
     const std::string& file_path,
     const std::vector<std::string>& native_library_paths,
     const char* native_library_symbol_name,
-    bool is_executable) {
+    bool is_executable,
+    bool require_mapping_callback = false) {
   // Ask the embedder. There is no fallback as we expect the embedders (via
   // their embedding APIs) to just specify the mappings directly.
   if (embedder_mapping_callback) {
@@ -76,6 +77,10 @@ static std::shared_ptr<const fml::Mapping> SearchMapping(
     if (auto mapping = embedder_mapping_callback()) {
       return mapping;
     }
+  }
+
+  if (require_mapping_callback) {
+    return nullptr;
   }
 
   // Attempt to open file at path specified.
@@ -124,8 +129,8 @@ static std::shared_ptr<const fml::Mapping> ResolveVMData(
       settings.vm_snapshot_data_path,      // file_path
       settings.application_library_paths,  // native_library_paths
       DartSnapshot::kVMDataSymbol,         // native_library_symbol_name
-      false                                // is_executable
-  );
+      false,                               // is_executable
+      settings.shorebird_strict_snapshot_callbacks);
 #endif  // DART_SNAPSHOT_STATIC_LINK
 }
 
@@ -143,8 +148,8 @@ static std::shared_ptr<const fml::Mapping> ResolveVMInstructions(
       settings.vm_snapshot_instr_path,      // file_path
       settings.application_library_paths,   // native_library_paths
       DartSnapshot::kVMInstructionsSymbol,  // native_library_symbol_name
-      true                                  // is_executable
-  );
+      true,                                 // is_executable
+      settings.shorebird_strict_snapshot_callbacks);
 #endif  // DART_SNAPSHOT_STATIC_LINK
 }
 
@@ -162,7 +167,10 @@ static std::shared_ptr<const fml::Mapping> ResolveIsolateData(
   // guarded inside Updater to execute at most once per process — see the
   // Updater class comment for why this matters in add-to-app and
   // FlutterEngineGroup scenarios.
-  shorebird::Updater::Instance().ReportLaunchStart();
+#if SHOREBIRD_SECURITY_HARDENED
+  if (settings.shorebird_updater_configured)
+#endif
+    shorebird::Updater::Instance().ReportLaunchStart();
 #if SHOREBIRD_USE_INTERPRETER && !FML_OS_IOS
   // Try loading from a Shorebird patch first.
   if (auto mapping = TryLoadFromPatch(settings.application_library_paths,
@@ -175,8 +183,8 @@ static std::shared_ptr<const fml::Mapping> ResolveIsolateData(
       settings.isolate_snapshot_data_path,  // file_path
       settings.application_library_paths,   // native_library_paths
       DartSnapshot::kIsolateDataSymbol,     // native_library_symbol_name
-      false                                 // is_executable
-  );
+      false,                                // is_executable
+      settings.shorebird_strict_snapshot_callbacks);
 #endif  // DART_SNAPSHOT_STATIC_LINK
 }
 
@@ -201,14 +209,19 @@ static std::shared_ptr<const fml::Mapping> ResolveIsolateInstructions(
       settings.isolate_snapshot_instr_path,      // file_path
       settings.application_library_paths,        // native_library_paths
       DartSnapshot::kIsolateInstructionsSymbol,  // native_library_symbol_name
-      true                                       // is_executable
-  );
+      true,                                      // is_executable
+      settings.shorebird_strict_snapshot_callbacks);
 #endif  // DART_SNAPSHOT_STATIC_LINK
 }
 
 fml::RefPtr<const DartSnapshot> DartSnapshot::VMSnapshotFromSettings(
     const Settings& settings) {
   TRACE_EVENT0("flutter", "DartSnapshot::VMSnapshotFromSettings");
+  if (settings.shorebird_boot_refused ||
+      (settings.shorebird_allow_interpreter_operations &&
+       !settings.shorebird_allow_interpreter_operations())) {
+    return nullptr;
+  }
   auto snapshot =
       fml::MakeRefCounted<DartSnapshot>(ResolveVMData(settings),         //
                                         ResolveVMInstructions(settings)  //
@@ -222,11 +235,17 @@ fml::RefPtr<const DartSnapshot> DartSnapshot::VMSnapshotFromSettings(
 fml::RefPtr<const DartSnapshot> DartSnapshot::IsolateSnapshotFromSettings(
     const Settings& settings) {
   TRACE_EVENT0("flutter", "DartSnapshot::IsolateSnapshotFromSettings");
+  if (settings.shorebird_boot_refused ||
+      (settings.shorebird_allow_interpreter_operations &&
+       !settings.shorebird_allow_interpreter_operations())) {
+    return nullptr;
+  }
 #if FML_OS_ANDROID && !DART_SNAPSHOT_STATIC_LINK
-  if (shorebird::Updater::Instance().UsesPreparedBootSource()) {
+  if (settings.shorebird_use_prepared_native_source) {
     std::shared_ptr<const fml::Mapping> data;
     std::shared_ptr<const fml::Mapping> instructions;
-    if (!shorebird::ResolvePreparedAndroidSnapshot(data, instructions)) {
+    if (!shorebird::ResolvePreparedAndroidSnapshot(
+            data, instructions, settings.shorebird_commit_bundled_source)) {
       return nullptr;
     }
     if (data && instructions) {
@@ -236,6 +255,11 @@ fml::RefPtr<const DartSnapshot> DartSnapshot::IsolateSnapshotFromSettings(
     // candidate. Resolve the complete bundled pair through the usual route.
   }
 #endif
+  if (!settings.shorebird_use_prepared_native_source &&
+      settings.shorebird_commit_bundled_source &&
+      !settings.shorebird_commit_bundled_source()) {
+    return nullptr;
+  }
 #if SHOREBIRD_MIXED_MODE && !DART_SNAPSHOT_STATIC_LINK
   if (!settings.shorebird_mixed_patch_path.empty()) {
     // The release stays mapped: linked patch code runs from its text. Any

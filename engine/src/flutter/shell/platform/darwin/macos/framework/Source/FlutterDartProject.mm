@@ -28,6 +28,17 @@ static BOOL DoesHardwareSupportWideGamut() {
 }
 static NSString* const kAppBundleIdentifier = @"io.flutter.flutter.app";
 
+#if SHOREBIRD_SECURITY_HARDENED
+FlutterShorebirdPackagedPaths FLTResolveShorebirdPackagedPaths(NSString* application,
+                                                               NSString* dartBundle,
+                                                               NSString* executable,
+                                                               NSString* assets) {
+  return flutter::shorebird::ResolveMacOSShorebirdPackagedPaths(
+      application.fileSystemRepresentation ?: "", dartBundle.fileSystemRepresentation ?: "",
+      executable.fileSystemRepresentation ?: "", assets.fileSystemRepresentation ?: "");
+}
+#endif
+
 #pragma mark - Private interface declaration.
 @interface FlutterDartProject ()
 /**
@@ -100,9 +111,11 @@ static NSString* const kAppBundleIdentifier = @"io.flutter.flutter.app";
     _dartBundle = [NSBundle bundleWithURL:[NSBundle.mainBundle.privateFrameworksURL
                                               URLByAppendingPathComponent:@"App.framework"]];
   }
+#if !SHOREBIRD_SECURITY_HARDENED
   if (!_dartBundle.isLoaded) {
     [_dartBundle load];
   }
+#endif
   _dartEntrypointArguments = [[NSProcessInfo processInfo] arguments];
   // Remove the first element as it's the binary name
   _dartEntrypointArguments = [_dartEntrypointArguments
@@ -146,7 +159,11 @@ static NSString* const kAppBundleIdentifier = @"io.flutter.flutter.app";
 }
 
 - (NSString*)shorebirdDartExecutablePath {
-  return _dartBundle.isLoaded ? _dartBundle.executablePath : nil;
+  return _dartBundle.executablePath;
+}
+
+- (NSString*)shorebirdDartBundlePath {
+  return _dartBundle.bundlePath;
 }
 
 - (NSString*)assetsPath {

@@ -11,6 +11,17 @@
 #include <string>
 #include <vector>
 
+#include "flutter/shell/platform/embedder/shorebird_aot_data.h"
+
+using FlutterShorebirdPackagedPaths = flutter::shorebird::MacOSShorebirdPackagedPaths;
+
+#if SHOREBIRD_SECURITY_HARDENED
+FlutterShorebirdPackagedPaths FLTResolveShorebirdPackagedPaths(NSString* application,
+                                                               NSString* dartBundle,
+                                                               NSString* executable,
+                                                               NSString* assets);
+#endif
+
 /**
  * Provides access to data needed to construct a FlutterProjectArgs for the project.
  */
@@ -23,6 +34,7 @@
 
 // Actual loaded Dart bundle executable, including custom framework bundles.
 @property(nonatomic, readonly, nullable) NSString* shorebirdDartExecutablePath;
+@property(nonatomic, readonly, nullable) NSString* shorebirdDartBundlePath;
 
 /**
  * The path to the ICU data file.

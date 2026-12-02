@@ -6,15 +6,26 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart' show Archive, ArchiveFile, ZipEncoder;
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:file/memory.dart';
+import 'package:flutter_tools/src/android/android_sdk.dart';
+import 'package:flutter_tools/src/android/java.dart';
 import 'package:flutter_tools/src/artifacts.dart';
+import 'package:flutter_tools/src/base/file_system.dart';
+import 'package:flutter_tools/src/base/platform.dart';
 import 'package:flutter_tools/src/build_info.dart';
+import 'package:flutter_tools/src/ios/plist_parser.dart';
+import 'package:flutter_tools/src/shorebird/shorebird_artifact_signature.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_build_manifest.dart';
+import 'package:flutter_tools/src/shorebird/shorebird_ed25519.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_release_artifact.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_release_trust.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_yaml.dart';
 import 'package:test/test.dart';
 
+import '../../src/context.dart';
+import '../../src/fakes.dart' show FakeJava, FakePlistParser;
+import 'shorebird_engine_fixtures.dart';
 import 'shorebird_release_trust_fixtures.dart' as fixtures;
 
 const _toolchainId = 'sha256:70229e407e5311401aa3251418eff106467a750ccfcb7e8fe7b61c4442700040';
@@ -87,7 +98,7 @@ void main() {
       <String, String>{
         'SHOREBIRD_SECURITY_PROFILE': 'hardened',
         'SHOREBIRD_TOOLCHAIN_ID': _toolchainId,
-        'SHOREBIRD_PUBLIC_KEY': 'pinned-key',
+        'SHOREBIRD_PUBLIC_KEY': 'AQID',
         kShorebirdBuildManifestSigningKeyEnvVar: '/keys/manifest.pem',
         kShorebirdReleaseTrustEnvVar: '/keys/release-trust.json',
         kShorebirdReleaseRootEnvVar: rootPin,
@@ -98,10 +109,14 @@ void main() {
       ShorebirdExpectedPolicy.fromEnvironment(env(extra));
 
   /// The bundled YAML a hardened build of [platform] writes.
-  String signedYaml(TargetPlatform platform, {Map<String, String> extra = const {}}) {
+  String signedYaml(
+    TargetPlatform platform, {
+    Map<String, String> extra = const <String, String>{},
+    String appId = 'app',
+  }) {
     fs.file('/build/shorebird.yaml')
       ..createSync(recursive: true)
-      ..writeAsStringSync('app_id: app\nbase_url: https://updates.example.com\n');
+      ..writeAsStringSync('app_id: $appId\nbase_url: https://updates.example.com\n');
     updateShorebirdYaml(
       null,
       '/build/shorebird.yaml',
@@ -134,6 +149,12 @@ void main() {
     ShorebirdExpectedPolicy? policy,
     Set<String>? record,
     DateTime? verificationTime,
+    ShorebirdArtifactStage stage = ShorebirdArtifactStage.build,
+    Set<String>? splitArches,
+    Set<String>? expectedArches,
+    Map<String, String> targets = const <String, String>{},
+    ShorebirdDistributionVerifier? distribution,
+    List<String> splitApks = const <String>[],
   }) => verifyShorebirdReleaseArtifact(
     fileSystem: fs,
     artifactPath: path,
@@ -141,6 +162,12 @@ void main() {
     expected: policy ?? expected(),
     recordManifests: record,
     verificationTime: verificationTime,
+    stage: stage,
+    splitArches: splitArches,
+    expectedArches: expectedArches,
+    recordTargets: targets,
+    splitApks: splitApks,
+    verifyDistribution: distribution,
   );
 
   Matcher refusedWith(String code) => throwsA(
@@ -208,6 +235,77 @@ void main() {
         refusedWith('trust_expired'),
       );
       expect(verify('/bundle', 'linux').manifests, hasLength(1));
+    });
+
+    test('refuses signed YAML with malformed scalar policy', () {
+      final int tail = yaml.indexOf(kShorebirdBuildManifestKey);
+      final String head = yaml.substring(0, tail);
+      final List<String> parts = yaml.trimRight().split(' ').last.split('.');
+      final manifest =
+          jsonDecode(utf8.decode(base64Url.decode(base64Url.normalize(parts[1]))))
+              as Map<String, Object?>;
+      String b64(List<int> bytes) => base64Url.encode(bytes).replaceAll('=', '');
+      for (final invalid in <String>[
+        'auto_update: maybe',
+        'auto_update: null',
+        'auto_update: TRUE',
+        'selection_protocol: null',
+        'security_development_exceptions: null',
+      ]) {
+        final prefix = '$head$invalid\n';
+        manifest['config_sha256'] = sha256.convert(utf8.encode(prefix)).toString();
+        final List<int> bytes = utf8.encode(jsonEncode(manifest));
+        final digest = sha256.convert(bytes).toString();
+        final List<int> signature = ed25519Sign(
+          List<int>.filled(32, 7),
+          utf8.encode('$kShorebirdBuildManifestSignatureDomain$digest'),
+        );
+        write(
+          '/bundle/data/flutter_assets/shorebird.yaml',
+          utf8.encode(
+            '$prefix$kShorebirdBuildManifestKey: v2.${b64(bytes)}.${b64(signature)}.${parts[3]}\n',
+          ),
+        );
+        expect(
+          () => verify('/bundle', 'linux'),
+          refusedWith('manifest_policy_mismatch'),
+          reason: invalid,
+        );
+      }
+    });
+
+    test('refuses signed manifests with duplicate, foreign or profile-only fields', () {
+      final int tail = yaml.indexOf(kShorebirdBuildManifestKey);
+      final String head = yaml.substring(0, tail);
+      final String token = yaml.trimRight().split(' ').last;
+      final List<String> parts = token.split('.');
+      final String json = utf8.decode(base64Url.decode(base64Url.normalize(parts[1])));
+      final String repeatedModule = json.replaceFirstMapped(
+        RegExp(r'"modules":\[(\{[^}]+\})\]'),
+        (Match match) => '"modules":[${match[1]},${match[1]}]',
+      );
+      String b64(List<int> bytes) => base64Url.encode(bytes).replaceAll('=', '');
+      for (final invalid in <String>[
+        json.replaceFirst('{', '{"schema":"open-shorebird.build-manifest",'),
+        json.replaceFirst('{', '{"diversification_profile_id":null,'),
+        json.replaceFirst('{', '{"foreign":false,'),
+        repeatedModule,
+      ]) {
+        expect(invalid, isNot(json));
+        final digest = sha256.convert(utf8.encode(invalid)).toString();
+        final List<int> signature = ed25519Sign(
+          List<int>.filled(32, 7),
+          utf8.encode('$kShorebirdBuildManifestSignatureDomain$digest'),
+        );
+        write(
+          '/bundle/data/flutter_assets/shorebird.yaml',
+          utf8.encode(
+            '$head$kShorebirdBuildManifestKey: v2.${b64(utf8.encode(invalid))}.'
+            '${b64(signature)}.${parts[3]}\n',
+          ),
+        );
+        expect(() => verify('/bundle', 'linux'), refusedWith('manifest_malformed'));
+      }
     });
 
     test('a tampered YAML is refused', () {
@@ -322,18 +420,19 @@ void main() {
         'lib/arm64-v8a/libflutter.so': _elf(0xb7),
       });
       final String arm = zip('/gradle/armeabi_v7a_release.jar', <String, List<int>>{
-        'lib/armeabi-v7a/libflutter.so': _elf(0xb7, salt: 5),
+        'lib/armeabi-v7a/libflutter.so': armEngineFixture(salt: 5),
       });
       final String yaml = signedYaml(
         TargetPlatform.android,
         extra: <String, String>{
+          kShorebirdAndroidSigningCertEnvVar: 'a' * 64,
           kShorebirdAndroidEngineJarsEnvVar: jsonEncode(<String>[arm64, arm]),
         },
       );
       aab = <String, List<int>>{
         'base/assets/flutter_assets/shorebird.yaml': utf8.encode(yaml),
         'base/lib/arm64-v8a/libflutter.so': _elf(0xb7),
-        'base/lib/armeabi-v7a/libflutter.so': _elf(0xb7, salt: 5),
+        'base/lib/armeabi-v7a/libflutter.so': armEngineFixture(salt: 5),
         'base/lib/arm64-v8a/libapp.so': _elf(0xb7, salt: 9),
         'base/manifest/AndroidManifest.xml': utf8.encode('<manifest/>'),
       };
@@ -351,13 +450,152 @@ void main() {
         'assets/flutter_assets/shorebird.yaml': aab['base/assets/flutter_assets/shorebird.yaml']!,
         'lib/arm64-v8a/libflutter.so': _elf(0xb7),
       });
-      expect(verify('/out/app-arm64.apk', 'android').modules, hasLength(1));
+      expect(() => verify('/out/app-arm64.apk', 'android'), refusedWith('artifact_target_set'));
+      expect(
+        verify('/out/app-arm64.apk', 'android', splitArches: <String>{'aarch64'}).modules,
+        hasLength(1),
+      );
+    });
+
+    test('a stripped complete build and a mislabeled ABI refuse', () {
+      zip(
+        '/out/missing-abi.aab',
+        <String, List<int>>{...aab}..remove('base/lib/armeabi-v7a/libflutter.so'),
+      );
+      expect(
+        () => verify('/out/missing-abi.aab', 'android', expectedArches: <String>{'aarch64', 'arm'}),
+        refusedWith('artifact_target_set'),
+      );
+      zip('/out/mislabeled.aab', <String, List<int>>{
+        ...aab,
+        'base/lib/armeabi-v7a/libflutter.so': _elf(0xb7),
+      });
+      expect(() => verify('/out/mislabeled.aab', 'android'), refusedWith('artifact_abi_mismatch'));
+    });
+
+    test('checks AAR content and its consuming host at distinct stages', () {
+      final List<int> yaml = aab['base/assets/flutter_assets/shorebird.yaml']!;
+      zip('/out/app.aab', aab);
+      final String digest = verify('/out/app.aab', 'android').manifests.values.single;
+      final record = <String>{digest};
+      final String component = zip('/out/flutter_release.aar', <String, List<int>>{
+        'assets/flutter_assets/shorebird.yaml': yaml,
+      });
+      final ShorebirdArtifactReport report = verify(
+        component,
+        'android',
+        stage: ShorebirdArtifactStage.component,
+        record: record,
+      );
+      expect(report.toJson()['distribution_verified'], isFalse);
+      expect(report.distribution['reason'], 'host-engine-and-signature-pending');
+      expect(report.policies.values.single.packageIdentity.android, <String>['a' * 64]);
+      expect(
+        () => verify(component, 'android', stage: ShorebirdArtifactStage.finalHost, record: record),
+        refusedWith('artifact_unsupported'),
+      );
+      expect(
+        () => verify(
+          '/out/app.aab',
+          'android',
+          stage: ShorebirdArtifactStage.finalHost,
+          record: record,
+        ),
+        refusedWith('distribution_pending'),
+      );
+      final String apk = zip('/out/host.apk', <String, List<int>>{
+        'assets/flutter_assets/shorebird.yaml': yaml,
+        'lib/arm64-v8a/libflutter.so': _elf(0xb7),
+      });
+      final String split = zip('/out/abi.apk', <String, List<int>>{
+        'lib/armeabi-v7a/libflutter.so': armEngineFixture(salt: 5),
+      });
+      expect(
+        () => verify(
+          apk,
+          'android',
+          stage: ShorebirdArtifactStage.finalHost,
+          record: record,
+          splitApks: <String>[split],
+          splitArches: <String>{'aarch64', 'arm'},
+        ),
+        refusedWith('distribution_unavailable'),
+      );
+      expect(
+        () => verify(
+          apk,
+          'android',
+          stage: ShorebirdArtifactStage.finalHost,
+          record: record,
+          splitApks: <String>[split],
+          splitArches: <String>{'aarch64', 'arm'},
+          distribution: (ShorebirdDistributionInput input) {
+            expect(input.splitApks, <String>[split]);
+            throw const ShorebirdArtifactVerificationException(
+              'distribution_invalid',
+              'Wrong signer',
+            );
+          },
+        ),
+        refusedWith('distribution_invalid'),
+      );
+      expect(
+        verify(
+          apk,
+          'android',
+          stage: ShorebirdArtifactStage.finalHost,
+          record: record,
+          splitArches: <String>{'aarch64'},
+          distribution: (ShorebirdDistributionInput _) => <String, Object?>{'status': 'verified'},
+        ).toJson()['distribution_verified'],
+        isTrue,
+      );
+      zip(component, <String, List<int>>{'decoy/assets/flutter_assets/shorebird.yaml': yaml});
+      expect(
+        () => verify(component, 'android', record: record, stage: ShorebirdArtifactStage.component),
+        refusedWith('artifact_no_config'),
+      );
+      zip(component, <String, List<int>>{
+        'assets/flutter_assets/shorebird.yaml': <int>[...yaml, 0],
+      });
+      expect(
+        () => verify(component, 'android', record: record, stage: ShorebirdArtifactStage.component),
+        refusedWith('manifest_malformed'),
+      );
+    });
+
+    test('rejects decoy loader candidates and duplicate ZIP members', () {
+      final String path = zip('/out/decoy.aab', <String, List<int>>{
+        ...aab,
+        'other/lib/aarch64/libflutter.so': _elf(0xb7),
+      });
+      expect(() => verify(path, 'android'), refusedWith('artifact_ambiguous'));
+      zip(path, <String, List<int>>{
+        ...aab,
+        'other/flutter_assets/shorebird.yaml': aab['base/assets/flutter_assets/shorebird.yaml']!,
+      });
+      expect(() => verify(path, 'android'), refusedWith('artifact_ambiguous'));
+      zip(path, <String, List<int>>{
+        ...aab,
+        'assets/first.txt': <int>[1],
+        'assets/other.txt': <int>[2],
+      });
+      final Uint8List bytes = fs.file(path).readAsBytesSync();
+      final List<int> other = utf8.encode('assets/other.txt');
+      final List<int> first = utf8.encode('assets/first.txt');
+      for (var i = 0; i <= bytes.length - other.length; i++) {
+        if (Iterable<int>.generate(other.length).every((int j) => bytes[i + j] == other[j])) {
+          bytes.setRange(i, i + first.length, first);
+        }
+      }
+      write(path, bytes);
+      expect(() => verify(path, 'android'), refusedWith('artifact_ambiguous'));
     });
 
     test('a library Gradle packaged differently, or an extra ABI, is refused', () {
       zip('/out/stripped.aab', <String, List<int>>{
         ...aab,
-        'base/lib/armeabi-v7a/libflutter.so': _elf(0xb7, salt: 6),
+        'base/lib/armeabi-v7a/libflutter.so': armEngineFixture(salt: 6),
       });
       expect(() => verify('/out/stripped.aab', 'android'), refusedWith('module_mismatch'));
       zip('/out/extra.aab', <String, List<int>>{
@@ -368,6 +606,418 @@ void main() {
       zip('/out/mips.aab', <String, List<int>>{...aab, 'base/lib/mips/libflutter.so': _elf(8)});
       expect(() => verify('/out/mips.aab', 'android'), refusedWith('artifact_unsupported'));
     });
+  });
+
+  test('requires each iOS host manifest at its recorded loader path', () {
+    final String engine = fs.path.join(
+      artifacts.getArtifactPath(
+        Artifact.flutterXcframework,
+        platform: TargetPlatform.ios,
+        mode: BuildMode.release,
+      ),
+      'ios-arm64/Flutter.framework/Flutter',
+    );
+    final Uint8List image = machoEngineFixture();
+    write(engine, image);
+    final String app = signedYaml(TargetPlatform.ios);
+    final String extension = signedYaml(TargetPlatform.ios, appId: 'extension');
+    const path = 'Frameworks/App.framework/flutter_assets/shorebird.yaml';
+    const extensionRoot = 'PlugIns/Widget.appex';
+    const extensionPath = '$extensionRoot/$path';
+    String digest(String policy) =>
+        verifyShorebirdBuildManifest(policy, expected(), platform: 'ios').manifestSha256;
+    final targets = <String, String>{path: digest(app), extensionPath: digest(extension)};
+    write('/host.app/$path', utf8.encode(app));
+    write('/host.app/Frameworks/Flutter.framework/Flutter', image);
+    write('/host.app/$extensionRoot/Frameworks/Flutter.framework/Flutter', image);
+    expect(() => verify('/host.app', 'ios', targets: targets), refusedWith('artifact_no_config'));
+    write('/host.app/$extensionPath', utf8.encode(app));
+    expect(
+      () => verify('/host.app', 'ios', targets: targets),
+      refusedWith('artifact_not_recorded'),
+    );
+    write('/host.app/$extensionPath', utf8.encode(extension));
+    expect(verify('/host.app', 'ios', targets: targets).manifests, targets);
+    const prefix = 'Payload/Host.app';
+    final String ipa = zip('/out/Host.ipa', <String, List<int>>{
+      '$prefix/$path': utf8.encode(app),
+      '$prefix/$extensionPath': utf8.encode(extension),
+      '$prefix/Frameworks/Flutter.framework/Flutter': image,
+      '$prefix/$extensionRoot/Frameworks/Flutter.framework/Flutter': image,
+    });
+    expect(verify(ipa, 'ios', targets: targets).manifests, <String, String>{
+      for (final MapEntry<String, String> target in targets.entries)
+        '$prefix/${target.key}': target.value,
+    });
+  });
+
+  testUsingContext('final-host snapshot isolates the original path before inspection', () {
+    const original = '/out/app.apk';
+    write(original, <int>[1, 2, 3]);
+    expect(
+      () => verifyShorebirdHostSnapshot(original, const <String>[], 'android', (
+        String staged,
+        List<String> splits,
+      ) {
+        expect(staged, isNot(original));
+        expect(splits, isEmpty);
+        write(original, <int>[4, 5, 6]);
+        expect(fs.file(staged).readAsBytesSync(), <int>[1, 2, 3]);
+        throw const ShorebirdArtifactVerificationException('verification_reached', 'snapshot');
+      }),
+      refusedWith('verification_reached'),
+    );
+  }, overrides: <Type, Generator>{FileSystem: () => fs, ProcessManager: FakeProcessManager.empty});
+
+  testUsingContext(
+    'refuses IPA names that alias on a case-insensitive filesystem',
+    () {
+      final String engine = fs.path.join(
+        artifacts.getArtifactPath(
+          Artifact.flutterXcframework,
+          platform: TargetPlatform.ios,
+          mode: BuildMode.release,
+        ),
+        'ios-arm64/Flutter.framework/Flutter',
+      );
+      final Uint8List image = machoEngineFixture();
+      write(engine, image);
+      final String policy = signedYaml(TargetPlatform.ios);
+      final String digest = verifyShorebirdBuildManifest(
+        policy,
+        expected(),
+        platform: 'ios',
+      ).manifestSha256;
+      final String archive = zip('/out/Host.ipa', <String, List<int>>{
+        'Payload/Host.app/Frameworks/App.framework/flutter_assets/shorebird.yaml': utf8.encode(
+          policy,
+        ),
+        'Payload/Host.app/Frameworks/Flutter.framework/Flutter': image,
+        'Payload/Host.app/Resources/Theme.txt': <int>[1],
+        'Payload/Host.app/Resources/theme.txt': <int>[2],
+      });
+      expect(
+        () => verify(
+          archive,
+          'ios',
+          stage: ShorebirdArtifactStage.finalHost,
+          record: <String>{digest},
+          distribution: verifyShorebirdDistribution,
+        ),
+        refusedWith('artifact_ambiguous'),
+      );
+    },
+    overrides: <Type, Generator>{
+      FileSystem: () => fs,
+      ProcessManager: FakeProcessManager.empty,
+      Platform: () => FakePlatform(operatingSystem: 'macos'),
+    },
+  );
+
+  group('Windows Android signature verification', () {
+    late FakeProcessManager processManager;
+    const java = '/JDK & tools/bin/java.exe';
+    const sdk = '/Android (SDK)';
+    const tools = '$sdk/build-tools/35.0.1';
+    const jar = '$tools/lib/apksigner.jar';
+    const original = '/app directory & team/host %CI% & (qa)^.apk';
+    const digest = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
+    setUp(() {
+      processManager = FakeProcessManager.empty();
+      write(java, <int>[1]);
+      write(jar, <int>[1]);
+      fs.directory('$sdk/platforms/android-35').createSync(recursive: true);
+    });
+
+    testUsingContext(
+      'passes shell-sensitive staged APK names directly to java.exe',
+      () {
+        final Uint8List engine = _elf(0xb7);
+        final String engineJar = zip('/test-engine.jar', <String, List<int>>{
+          'lib/arm64-v8a/libflutter.so': engine,
+        });
+        final String policy = signedYaml(
+          TargetPlatform.android,
+          extra: <String, String>{
+            kShorebirdAndroidSigningCertEnvVar: digest,
+            kShorebirdAndroidEngineJarsEnvVar: jsonEncode(<String>[engineJar]),
+          },
+        );
+        zip(original, <String, List<int>>{
+          'assets/flutter_assets/shorebird.yaml': utf8.encode(policy),
+          'lib/arm64-v8a/libflutter.so': engine,
+        });
+        final String manifest = verify(original, 'android').manifests.values.single;
+        final ShorebirdArtifactReport report = verifyShorebirdHostSnapshot(
+          original,
+          const <String>[],
+          'android',
+          (String snapshot, List<String> _) {
+            expect(fs.path.basename(snapshot), fs.path.basename(original));
+            processManager.addCommands(<FakeCommand>[
+              FakeCommand(
+                command: <String>['$tools/aapt.exe', 'dump', 'badging', snapshot],
+                stdout:
+                    "package: name='com.example.app' versionCode='9'\r\n"
+                    "sdkVersion:'33'\r\n",
+              ),
+              for (final int? api in <int?>[null, 33])
+                FakeCommand(
+                  command: <String>[
+                    java,
+                    '-jar',
+                    jar,
+                    'verify',
+                    '--print-certs',
+                    if (api != null) ...<String>[
+                      '--min-sdk-version',
+                      '$api',
+                      '--max-sdk-version',
+                      '$api',
+                    ],
+                    snapshot,
+                  ],
+                  environment: const <String, String>{'SystemRoot': '/system'},
+                  stdout: 'Signer #1 certificate SHA-256 digest: $digest\r\n',
+                ),
+            ]);
+            return verify(
+              snapshot,
+              'android',
+              stage: ShorebirdArtifactStage.finalHost,
+              record: <String>{manifest},
+              distribution: (ShorebirdDistributionInput input) => verifyShorebirdDistribution(
+                input,
+                windowsSystemDirectory: () => '/system/System32',
+              ),
+            );
+          },
+        );
+        expect(report.distribution['signer_sha256'], const <String>[digest]);
+        expect(processManager.hasRemainingExpectations, isFalse);
+      },
+      overrides: <Type, Generator>{
+        AndroidSdk: () => AndroidSdk(fs.directory(sdk), fileSystem: fs),
+        FileSystem: () => fs,
+        Java: () => FakeJava(binary: java),
+        Platform: () => FakePlatform(operatingSystem: 'windows'),
+        ProcessManager: () => processManager,
+      },
+    );
+  });
+
+  group('macOS team verification', () {
+    late FakeProcessManager processManager;
+    late String digest;
+    const bundle = '/dist/Host.app';
+    const team = 'ABCDE12345';
+    const app = '$bundle/Contents/Frameworks/App.framework';
+    const flutter = '$bundle/Contents/Frameworks/FlutterMacOS.framework';
+    const requirement =
+        '-R=anchor apple generic and (certificate leaf[subject.OU] = "$team" or '
+        'certificate leaf[field.1.2.840.113635.100.6.1.9] exists)';
+    final plist = FakePlistParser(const <String, Object>{
+      'CFBundleExecutable': 'FlutterMacOS',
+      'CFBundleIdentifier': 'io.flutter.flutter.app',
+    });
+
+    setUp(() {
+      processManager = FakeProcessManager.empty();
+      final Uint8List image = machoEngineFixture();
+      final String engine = fs.path.join(
+        artifacts.getArtifactPath(
+          Artifact.flutterMacOSXcframework,
+          platform: TargetPlatform.darwin,
+          mode: BuildMode.release,
+        ),
+        'macos-arm64/FlutterMacOS.framework/Versions/A/FlutterMacOS',
+      );
+      write(engine, image);
+      final String policy = signedYaml(
+        TargetPlatform.darwin,
+        extra: const <String, String>{kShorebirdAppleTeamIdsEnvVar: team},
+      );
+      write('$app/Versions/A/Resources/flutter_assets/shorebird.yaml', utf8.encode(policy));
+      write('$flutter/Versions/A/FlutterMacOS', image);
+      // The outer app is universal even though this fixture has a single engine slice.
+      final fat = Uint8List(0x1800);
+      final header = ByteData.sublistView(fat);
+      header
+        ..setUint32(0, 0xcafebabe)
+        ..setUint32(4, 2);
+      final x64 = Uint8List.fromList(image);
+      _put32(x64, 4, 0x01000007);
+      for (final (int entry, int cpu, int offset, Uint8List bytes) in <(int, int, int, Uint8List)>[
+        (8, 0x0100000c, 0x1000, image),
+        (28, 0x01000007, 0x1400, x64),
+      ]) {
+        header
+          ..setUint32(entry, cpu)
+          ..setUint32(entry + 8, offset)
+          ..setUint32(entry + 12, bytes.length);
+        fat.setRange(offset, offset + bytes.length, bytes);
+      }
+      write('$bundle/Contents/MacOS/FlutterMacOS', fat);
+      fs.link('$app/Resources').createSync('Versions/A/Resources');
+      fs.link('$flutter/FlutterMacOS').createSync('Versions/A/FlutterMacOS');
+      digest = verify(bundle, 'macos').manifests.values.single;
+    });
+
+    for (final (String name, String teamOnX64, int? requirementExit) in <(String, String, int?)>[
+      ('verified Apple branch with the sealed team', team, 0),
+      ('wrong sealed team on another architecture', 'ABCDE12346', null),
+      ('missing sealed team on another architecture', 'not set', null),
+      ('ambiguous sealed team output', '$team\nTeamIdentifier=not set', null),
+      ('no valid Apple certificate branch', team, 1),
+    ]) {
+      testUsingContext(
+        name,
+        () {
+          processManager.addCommands(<FakeCommand>[
+            const FakeCommand(
+              command: <String>[
+                '/usr/bin/codesign',
+                '--verify',
+                '--deep',
+                '--strict',
+                '--all-architectures',
+                bundle,
+              ],
+            ),
+            const FakeCommand(
+              command: <String>[
+                '/usr/bin/codesign',
+                '-d',
+                '-vv',
+                '--architecture',
+                'arm64',
+                bundle,
+              ],
+              stderr: 'TeamIdentifier=$team\n',
+            ),
+            FakeCommand(
+              command: const <String>[
+                '/usr/bin/codesign',
+                '-d',
+                '-vv',
+                '--architecture',
+                'x86_64',
+                bundle,
+              ],
+              stderr: 'TeamIdentifier=$teamOnX64\n',
+            ),
+            if (requirementExit != null)
+              FakeCommand(
+                command: const <String>[
+                  '/usr/bin/codesign',
+                  '--verify',
+                  '--strict',
+                  '--all-architectures',
+                  requirement,
+                  bundle,
+                ],
+                exitCode: requirementExit,
+              ),
+          ]);
+          ShorebirdArtifactReport verifyApp() => verify(
+            bundle,
+            'macos',
+            stage: ShorebirdArtifactStage.finalHost,
+            record: <String>{digest},
+            distribution: verifyShorebirdDistribution,
+          );
+          if (requirementExit == 0) {
+            expect(verifyApp().distribution['team_id'], team);
+          } else {
+            expect(verifyApp, refusedWith('distribution_invalid'));
+          }
+          expect(processManager.hasRemainingExpectations, isFalse);
+        },
+        overrides: <Type, Generator>{
+          FileSystem: () => fs,
+          Platform: () => FakePlatform(operatingSystem: 'macos'),
+          PlistParser: () => plist,
+          ProcessManager: () => processManager,
+        },
+      );
+    }
+  });
+
+  group('Windows native verifier', () {
+    late FakeProcessManager processManager;
+    setUp(() => processManager = FakeProcessManager.empty());
+
+    Matcher verifyWindows(String observed) {
+      const executable = '/system/System32/WindowsPowerShell/v1.0/powershell.exe';
+      processManager.addCommand(
+        FakeCommand(
+          command: <Pattern>[
+            executable,
+            '-NoLogo',
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            RegExp('Get-AuthenticodeSignature'),
+          ],
+          environment: const <String, String>{
+            'SHOREBIRD_VERIFY_DLL': '/win/flutter_windows.dll',
+            'SystemRoot': '/system',
+            'PSModulePath': '/system/System32/WindowsPowerShell/v1.0/Modules',
+          },
+          stdout: observed,
+        ),
+      );
+      final Uint8List image = peEngineFixture();
+      write(
+        fs.path.join(
+          artifacts.getArtifactPath(
+            Artifact.windowsDesktopPath,
+            platform: TargetPlatform.windows_arm64,
+            mode: BuildMode.release,
+          ),
+          'flutter_windows.dll',
+        ),
+        image,
+      );
+      final String yaml = signedYaml(
+        TargetPlatform.windows_arm64,
+        extra: <String, String>{kShorebirdWindowsSigningCertEnvVar: 'a' * 64},
+      );
+      write('/win/data/flutter_assets/shorebird.yaml', utf8.encode(yaml));
+      write('/win/flutter_windows.dll', image);
+      return refusedWith('distribution_invalid');
+    }
+
+    testUsingContext(
+      'refuses a valid signature made by a different certificate',
+      () {
+        final Matcher wrongSigner = verifyWindows('b' * 64);
+        final String digest = verify('/win', 'windows').manifests.values.single;
+        expect(
+          () => verify(
+            '/win',
+            'windows',
+            stage: ShorebirdArtifactStage.finalHost,
+            record: <String>{digest},
+            distribution: (ShorebirdDistributionInput input) => verifyShorebirdDistribution(
+              input,
+              windowsSystemDirectory: () => '/system/System32',
+            ),
+          ),
+          wrongSigner,
+        );
+        expect(processManager.hasRemainingExpectations, isFalse);
+      },
+      overrides: <Type, Generator>{
+        FileSystem: () => fs,
+        Platform: () => FakePlatform(
+          operatingSystem: 'windows',
+          environment: const <String, String>{'SystemRoot': '/forged'},
+        ),
+        ProcessManager: () => processManager,
+      },
+    );
   });
 
   test('re-verification is only for hardened toolchains', () {

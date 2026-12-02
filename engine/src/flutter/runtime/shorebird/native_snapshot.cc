@@ -9,7 +9,9 @@
 #if FML_OS_ANDROID
 #include <android/dlext.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <limits.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cstdlib>
@@ -17,6 +19,7 @@
 #include <mutex>
 #include <string>
 
+#include "flutter/common/settings.h"
 #include "flutter/fml/native_library.h"
 #include "flutter/runtime/dart_snapshot.h"
 #include "flutter/shell/common/shorebird/updater.h"  // nogncheck
@@ -33,6 +36,37 @@ struct NativeSnapshot {
 // process reuse precisely this image and both mappings retain its handle.
 std::mutex snapshot_mutex;
 NativeSnapshot snapshot;
+
+class AndroidBundledSnapshot {
+ public:
+  explicit AndroidBundledSnapshot(std::string path) : path_(std::move(path)) {}
+
+  fml::RefPtr<fml::NativeLibrary> Library() {
+    std::call_once(loaded_, [this] {
+      auto loaded = fml::NativeLibrary::Create(path_.c_str());
+      if (!loaded) {
+        return;
+      }
+      const auto* data = loaded->ResolveSymbol(DartSnapshot::kVMDataSymbol);
+      const auto* instr =
+          loaded->ResolveSymbol(DartSnapshot::kVMInstructionsSymbol);
+      Dl_info data_image = {};
+      Dl_info instr_image = {};
+      if (data && instr && dladdr(data, &data_image) &&
+          dladdr(instr, &instr_image) &&
+          data_image.dli_fbase == instr_image.dli_fbase &&
+          data_image.dli_fname && path_ == data_image.dli_fname) {
+        library_ = std::move(loaded);
+      }
+    });
+    return library_;
+  }
+
+ private:
+  std::string path_;
+  std::once_flag loaded_;
+  fml::RefPtr<fml::NativeLibrary> library_;
+};
 
 bool LoadSnapshot(PreparedBootSource& source) {
   std::lock_guard<std::mutex> lock(snapshot_mutex);
@@ -66,6 +100,9 @@ bool LoadSnapshot(PreparedBootSource& source) {
       library = fml::NativeLibrary::CreateWithHandle(handle, true);
     }
   } else if (source.kind() == PreparedBootSource::Kind::kPath) {
+    if (Updater::Instance().EnforcesInstalledPolicy()) {
+      return false;
+    }
     char identity[PATH_MAX];
     if (!realpath(source.path().c_str(), identity)) {
       return false;
@@ -105,12 +142,76 @@ bool LoadSnapshot(PreparedBootSource& source) {
 }
 }  // namespace
 
+bool ConfigureAndroidBundledSnapshot(Settings& settings,
+                                     const std::string& installed_path,
+                                     bool recovery) {
+  if (installed_path.empty() || installed_path.front() != '/') {
+    return false;
+  }
+  const auto sep = installed_path.find("!/");
+  const auto backing_path = installed_path.substr(0, sep);
+  if (installed_path.find('\0') != std::string::npos ||
+      installed_path.size() >= PATH_MAX) {
+    return false;
+  }
+  char canonical[PATH_MAX];
+  fml::UniqueFD fd(
+      open(backing_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+  struct stat info = {};
+  if (!fd.is_valid() || !realpath(backing_path.c_str(), canonical) ||
+      backing_path != canonical || fstat(fd.get(), &info) != 0 ||
+      !S_ISREG(info.st_mode) || info.st_uid == geteuid() ||
+      access(backing_path.c_str(), W_OK) == 0) {
+    return false;
+  }
+  for (auto slash = backing_path.rfind('/'); slash > 0;
+       slash = backing_path.rfind('/', slash - 1)) {
+    if (access(backing_path.substr(0, slash).c_str(), W_OK) == 0) {
+      return false;
+    }
+  }
+  const auto identity = "Bandroid:" + std::to_string(info.st_dev) + ":" +
+                        std::to_string(info.st_ino) + ":" +
+                        std::to_string(info.st_size) + ":" + installed_path;
+  auto image = std::make_shared<AndroidBundledSnapshot>(installed_path);
+  settings.shorebird_commit_bundled_source = [identity] {
+    return Updater::Instance().CommitLoadSource(true, identity, true);
+  };
+  auto mapping = [image, recovery,
+                  commit = settings.shorebird_commit_bundled_source](
+                     const char* symbol) {
+    return [image, recovery, commit,
+            symbol]() -> std::unique_ptr<fml::Mapping> {
+      if (!(recovery ? commit()
+                     : Updater::Instance().DynamicOperationAllowed())) {
+        return nullptr;
+      }
+      auto library = image->Library();
+      if (!library) {
+        return nullptr;
+      }
+      return std::make_unique<fml::SymbolMapping>(std::move(library), symbol);
+    };
+  };
+  settings.shorebird_strict_snapshot_callbacks = true;
+  settings.vm_snapshot_data = mapping(DartSnapshot::kVMDataSymbol);
+  settings.vm_snapshot_instr = mapping(DartSnapshot::kVMInstructionsSymbol);
+  settings.isolate_snapshot_data = mapping(DartSnapshot::kIsolateDataSymbol);
+  settings.isolate_snapshot_instr =
+      mapping(DartSnapshot::kIsolateInstructionsSymbol);
+  return true;
+}
+
 bool ResolvePreparedAndroidSnapshot(
     std::shared_ptr<const fml::Mapping>& data,
-    std::shared_ptr<const fml::Mapping>& instructions) {
+    std::shared_ptr<const fml::Mapping>& instructions,
+    const std::function<bool()>& commit_base) {
   bool base = false;
   const bool loaded =
-      Updater::Instance().LoadPreparedBootSource(LoadSnapshot, [&base]() {
+      Updater::Instance().LoadPreparedBootSource(LoadSnapshot, [&]() {
+        if (commit_base && !commit_base()) {
+          return false;
+        }
         base = true;
         return true;
       });

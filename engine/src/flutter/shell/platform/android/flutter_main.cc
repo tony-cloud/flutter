@@ -16,10 +16,12 @@
 #include "flutter/fml/file.h"
 #include "flutter/fml/logging.h"
 #include "flutter/fml/message_loop.h"
+#include "flutter/fml/paths.h"
 #include "flutter/fml/platform/android/jni_util.h"
 #include "flutter/fml/platform/android/paths_android.h"
 #include "flutter/lib/ui/plugins/callback_cache.h"
 #include "flutter/runtime/dart_vm.h"
+#include "flutter/runtime/shorebird/native_snapshot.h"  // nogncheck
 #include "flutter/shell/common/shorebird/shorebird.h"
 #include "flutter/shell/common/switches.h"
 #include "flutter/shell/platform/android/android_context_vk_impeller.h"
@@ -67,8 +69,13 @@ bool IsVivante() {
 }  // anonymous namespace
 
 FlutterMain::FlutterMain(const flutter::Settings& settings,
-                         flutter::AndroidRenderingAPI android_rendering_api)
-    : settings_(settings), android_rendering_api_(android_rendering_api) {}
+                         flutter::AndroidRenderingAPI android_rendering_api,
+                         std::string installed_policy,
+                         std::string installed_aot_path)
+    : settings_(settings),
+      installed_policy_(std::move(installed_policy)),
+      installed_aot_path_(std::move(installed_aot_path)),
+      android_rendering_api_(android_rendering_api) {}
 
 FlutterMain::~FlutterMain() = default;
 
@@ -84,6 +91,28 @@ const flutter::Settings& FlutterMain::GetSettings() const {
   return settings_;
 }
 
+flutter::Settings FlutterMain::GetSettingsForLaunch() const {
+  auto settings = settings_;
+#if SHOREBIRD_SECURITY_HARDENED
+  const InstalledShorebirdPolicy policy(installed_policy_);
+  if (!policy.admitted()) {
+    settings.shorebird_updater_configured = false;
+    settings.shorebird_use_prepared_native_source = false;
+#if !SHOREBIRD_USE_INTERPRETER
+    settings.shorebird_boot_refused =
+        policy.result() != shorebird::StartupResult::kIntegrityRefused ||
+        !DartVM::IsRunningPrecompiledCode() ||
+        !shorebird::ConfigureAndroidBundledSnapshot(
+            settings, installed_aot_path_, true) ||
+        !settings.shorebird_commit_bundled_source();
+#else
+    settings.shorebird_boot_refused = true;
+#endif
+  }
+#endif
+  return settings;
+}
+
 flutter::AndroidRenderingAPI FlutterMain::GetAndroidRenderingAPI() {
   return android_rendering_api_;
 }
@@ -95,7 +124,10 @@ void FlutterMain::Init(JNIEnv* env,
                        jstring kernelPath,
                        jstring appStoragePath,
                        jstring engineCachesPath,
-                       jstring shorebirdYaml,
+                       jbyteArray shorebirdYaml,
+                       jbyteArray signerDigests,
+                       jstring installedAotPath,
+                       jstring installedNativeLibraryDir,
                        jstring version,
                        jstring versionCode,
                        jlong initTimeMillis,
@@ -160,23 +192,74 @@ void FlutterMain::Init(JNIEnv* env,
   auto app_storage_path = fml::jni::JavaStringToString(env, appStoragePath);
   fml::paths::InitializeAndroidCachesPath(code_cache_path);
 
-#if FLUTTER_RELEASE
-  std::string shorebird_yaml = fml::jni::JavaStringToString(env, shorebirdYaml);
-  std::string version_string = fml::jni::JavaStringToString(env, version);
-  std::string version_code_string =
-      fml::jni::JavaStringToString(env, versionCode);
-  const bool requires_v2 = RequireSelectionV2IfMarked(shorebird_yaml);
+  std::string installed_policy;
+  std::string installed_aot_path;
+#if FLUTTER_RELEASE || SHOREBIRD_SECURITY_HARDENED
+  auto read_bytes = [env](jbyteArray bytes, size_t limit) -> std::string {
+    if (!bytes) {
+      return {};
+    }
+    const auto size = env->GetArrayLength(bytes);
+    if (size < 0 || static_cast<size_t>(size) > limit) {
+      return {};
+    }
+    std::string result(size, '\0');
+    env->GetByteArrayRegion(bytes, 0, size,
+                            reinterpret_cast<jbyte*>(result.data()));
+    return result;
+  };
+  const auto signer_digests = read_bytes(signerDigests, 32 * 32);
+  shorebird::BindAndroidInstalledSigners(
+      reinterpret_cast<const uint8_t*>(signer_digests.data()),
+      signer_digests.size() % 32 == 0 ? signer_digests.size() / 32 : 0);
+  installed_policy = read_bytes(shorebirdYaml, kMaxInstalledShorebirdYamlBytes);
+  installed_aot_path = fml::jni::JavaStringToString(env, installedAotPath);
+  const InstalledShorebirdPolicy policy(installed_policy);
   std::string compiled_scope_json;
-  if (requires_v2 &&
-      !LoadShorebirdReleaseScopeFromAPK(env, context, &compiled_scope_json)) {
-    FML_LOG(ERROR) << "Failed to load the compiled v2 release scope from APK";
+  const bool requires_v2 =
+      policy.admitted() && RequireSelectionV2IfMarked(policy.bytes());
+  bool original_paths_valid = true;
+#if SHOREBIRD_SECURITY_HARDENED && !SHOREBIRD_USE_INTERPRETER
+  if (policy.admitted() && DartVM::IsRunningPrecompiledCode()) {
+    const auto native_dir =
+        fml::jni::JavaStringToString(env, installedNativeLibraryDir);
+    original_paths_valid =
+        !native_dir.empty() &&
+        settings.application_library_paths ==
+            std::vector<std::string>{
+                "libapp.so", fml::paths::JoinPaths({native_dir, "libapp.so"})};
   }
-  ConfigureShorebird(code_cache_path, app_storage_path, settings,
-                     shorebird_yaml, version_string, version_code_string, 0,
-                     requires_v2 ? &compiled_scope_json : nullptr);
+#endif
+  [[maybe_unused]] auto startup = policy.result();
+  if (!original_paths_valid) {
+    settings.shorebird_boot_refused = true;
+    startup = RefuseShorebirdConfiguration();
+  } else {
+    if (requires_v2 &&
+        !LoadShorebirdReleaseScopeFromAPK(env, context, &compiled_scope_json)) {
+      FML_LOG(ERROR) << "Failed to load the compiled v2 release scope from APK";
+    }
+    startup =
+        ConfigureShorebird(code_cache_path, app_storage_path, settings, policy,
+                           fml::jni::JavaStringToString(env, version),
+                           fml::jni::JavaStringToString(env, versionCode), 0,
+                           requires_v2 ? &compiled_scope_json : nullptr);
+  }
+#if SHOREBIRD_SECURITY_HARDENED && !SHOREBIRD_USE_INTERPRETER
+  if (startup == shorebird::StartupResult::kAdmitted &&
+      DartVM::IsRunningPrecompiledCode() &&
+      !shorebird::ConfigureAndroidBundledSnapshot(settings, installed_aot_path,
+                                                  false)) {
+    settings.shorebird_boot_refused = true;
+    settings.shorebird_updater_configured = false;
+    RefuseShorebirdConfiguration();
+  }
+#endif
 #endif
 
-  flutter::DartCallbackCache::LoadCacheFromDisk();
+  if (!settings.shorebird_boot_refused) {
+    flutter::DartCallbackCache::LoadCacheFromDisk();
+  }
 
   if (!flutter::DartVM::IsRunningPrecompiledCode() && kernelPath) {
     // Check to see if the appropriate kernel files are present and configure
@@ -224,7 +307,9 @@ void FlutterMain::Init(JNIEnv* env,
 
   // Not thread safe. Will be removed when FlutterMain is refactored to no
   // longer be a singleton.
-  g_flutter_main.reset(new FlutterMain(settings, android_rendering_api));
+  g_flutter_main.reset(new FlutterMain(settings, android_rendering_api,
+                                       std::move(installed_policy),
+                                       std::move(installed_aot_path)));
   g_flutter_main->SetupDartVMServiceUriCallback(env);
 }
 
@@ -267,8 +352,9 @@ bool FlutterMain::Register(JNIEnv* env) {
       {
           .name = "nativeInit",
           .signature = "(Landroid/content/Context;[Ljava/lang/String;Ljava/"
-                       "lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/"
-                       "lang/String;Ljava/lang/String;Ljava/lang/String;JI)V",
+                       "lang/String;Ljava/lang/String;Ljava/lang/String;[B[B"
+                       "Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
+                       "Ljava/lang/String;JI)V",
           .fnPtr = reinterpret_cast<void*>(&Init),
       },
       {

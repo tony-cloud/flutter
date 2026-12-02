@@ -109,15 +109,21 @@ void RegisterCodecsWithSkia() {
 // that cause shell initialization failures will still lead to some of their
 // settings being applied.
 void PerformInitializationTasks(Settings& settings) {
-  settings.shorebird_launch_success_callback = [] {
-    shorebird::Updater::Instance().ReportLaunchSuccess();
-  };
-  settings.shorebird_launch_failure_callback = [] {
-    shorebird::Updater::Instance().ReportLaunchFailure();
-  };
-  settings.shorebird_launch_deferred_callback = [](const std::string& path) {
-    return shorebird::Updater::Instance().ReportLaunchDeferred(path);
-  };
+#if SHOREBIRD_SECURITY_HARDENED
+  if (settings.shorebird_updater_configured) {
+#endif
+    settings.shorebird_launch_success_callback = [] {
+      shorebird::Updater::Instance().ReportLaunchSuccess();
+    };
+    settings.shorebird_launch_failure_callback = [] {
+      shorebird::Updater::Instance().ReportLaunchFailure();
+    };
+    settings.shorebird_launch_deferred_callback = [](const std::string& path) {
+      return shorebird::Updater::Instance().ReportLaunchDeferred(path);
+    };
+#if SHOREBIRD_SECURITY_HARDENED
+  }
+#endif
 
   {
     fml::LogSettings log_settings;
@@ -536,8 +542,8 @@ Shell::Shell(DartVMRef vm,
       weak_factory_(this) {
   // VM creation alone does not prove that an interpreter patch installed or
   // that the Dart entrypoint ran. Root-isolate startup reports the outcome.
-  if (!vm_) {
-    shorebird::Updater::Instance().ReportLaunchFailure();
+  if (!vm_ && settings_.shorebird_launch_failure_callback) {
+    settings_.shorebird_launch_failure_callback();
   }
   FML_CHECK(!settings.enable_software_rendering || !settings.enable_impeller)
       << "Software rendering is incompatible with Impeller.";

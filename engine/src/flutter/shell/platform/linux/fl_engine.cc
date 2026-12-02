@@ -16,6 +16,8 @@
 #include "flutter/shell/platform/common/engine_switches.h"
 #include "flutter/shell/platform/embedder/embedder.h"
 #include "flutter/shell/platform/embedder/shorebird_aot_data.h"
+
+#include <limits>
 #include "flutter/shell/platform/linux/fl_accessibility_handler.h"
 #include "flutter/shell/platform/linux/fl_binary_messenger_private.h"
 #include "flutter/shell/platform/linux/fl_display_monitor.h"
@@ -897,15 +899,21 @@ gboolean fl_engine_start(FlEngine* self, GError** error) {
   compositor.present_view_callback = compositor_present_view_callback;
   args.compositor = &compositor;
 
+  bool shorebird_configured = false;
   if (self->embedder_api.RunsAOTCompiledDartCode()) {
     std::string patch_path;
-    if (!flutter::SetUpShorebird(
-            args.assets_path,
-            fl_dart_project_get_aot_library_path(self->project), patch_path)) {
+    const auto* base_path = fl_dart_project_get_aot_library_path(self->project);
+    using flutter::shorebird::StartupResult;
+    bool development_fixture = false;
+    const auto startup = flutter::SetUpShorebirdForStartup(
+        args.assets_path, base_path, patch_path, &development_fixture);
+    shorebird_configured = startup == StartupResult::kAdmitted;
+    if (!shorebird_configured) {
       FML_LOG(ERROR) << "Failed to configure Shorebird.";
       patch_path.clear();
     }
 
+#if !SHOREBIRD_SECURITY_HARDENED
     auto load_path = [self](const std::string& path) {
       FlutterEngineAOTDataSource source = {};
       source.type = kFlutterEngineAOTDataSourceTypeElfPath;
@@ -913,23 +921,44 @@ gboolean fl_engine_start(FlEngine* self, GError** error) {
       return self->embedder_api.CreateAOTData(&source, &self->aot_data) ==
              kSuccess;
     };
-    const auto* base_path = fl_dart_project_get_aot_library_path(self->project);
+#endif
     auto& updater = flutter::shorebird::Updater::Instance();
+    auto load_base = [&]() {
+#if SHOREBIRD_SECURITY_HARDENED
+      return flutter::LoadLinuxBundledAot(
+          base_path, startup, development_fixture, [&](int fd) {
+            return flutter::shorebird::CreateAOTDataFromFD(
+                       fd, std::numeric_limits<uint64_t>::max(),
+                       &self->aot_data) == kSuccess;
+          });
+#else
+      return base_path && load_path(base_path);
+#endif
+    };
     bool loaded;
-    if (updater.UsesPreparedBootSource()) {
+    if (shorebird_configured && updater.UsesPreparedBootSource()) {
       loaded = updater.LoadPreparedBootSource(
-          [self, &load_path](flutter::shorebird::PreparedBootSource& source) {
+          [&](flutter::shorebird::PreparedBootSource& source) {
             if (source.kind() ==
                 flutter::shorebird::PreparedBootSource::Kind::kFD) {
               return flutter::shorebird::CreateAOTDataFromFD(
                          source.TakeFD(), source.selection_id(),
                          &self->aot_data) == kSuccess;
             }
+#if SHOREBIRD_SECURITY_HARDENED
+            return false;
+#else
             return load_path(source.path());
+#endif
           },
-          [&load_path, base_path]() { return load_path(base_path); });
+          load_base);
     } else {
-      loaded = flutter::LoadPatchOrBase(patch_path, base_path, load_path);
+#if SHOREBIRD_SECURITY_HARDENED
+      loaded = load_base();
+#else
+      loaded = !updater.RequiresSelectionV2() && base_path &&
+               flutter::LoadPatchOrBase(patch_path, base_path, load_path);
+#endif
     }
     if (!loaded) {
       g_set_error(error, fl_engine_error_quark(), FL_ENGINE_ERROR_FAILED,
@@ -939,6 +968,7 @@ gboolean fl_engine_start(FlEngine* self, GError** error) {
     args.aot_data = self->aot_data;
   }
 
+  flutter::ScopedShorebirdLaunch shorebird_launch(shorebird_configured);
   FlutterEngineResult result = self->embedder_api.Initialize(
       FLUTTER_ENGINE_VERSION, &config, &args, self, &self->engine);
   if (result != kSuccess) {
