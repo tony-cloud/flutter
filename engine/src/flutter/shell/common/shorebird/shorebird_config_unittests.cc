@@ -6,9 +6,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <utility>
 #include <vector>
 
+#include "flutter/fml/closure.h"
 #include "flutter/fml/file.h"
 #include "flutter/fml/paths.h"
 #include "flutter/runtime/shorebird/interpreter_patch.h"
@@ -16,6 +18,33 @@
 #include "gtest/gtest.h"
 
 namespace flutter::testing {
+
+namespace {
+
+class ScopedMockUpdater final {
+ public:
+  ScopedMockUpdater() {
+    shorebird::Updater::ResetLaunchStateForTesting();
+    auto updater = std::make_unique<shorebird::MockUpdater>();
+    updater_ = updater.get();
+    shorebird::Updater::SetInstanceForTesting(std::move(updater));
+  }
+
+  ~ScopedMockUpdater() {
+    shorebird::Updater::ResetInstanceForTesting();
+    shorebird::Updater::ResetLaunchStateForTesting();
+  }
+
+  ScopedMockUpdater(const ScopedMockUpdater&) = delete;
+  ScopedMockUpdater& operator=(const ScopedMockUpdater&) = delete;
+
+  shorebird::MockUpdater& updater() { return *updater_; }
+
+ private:
+  shorebird::MockUpdater* updater_;
+};
+
+}  // namespace
 
 TEST(Shorebird, V2ScopeNeverDowngradesWhenMissingOrAmbiguous) {
   for (const auto& yaml : {"selection_protocol: 2\n", "selection_protocol: 9\n",
@@ -36,7 +65,10 @@ TEST(Shorebird, V2ScopeNeverDowngradesWhenMissingOrAmbiguous) {
 }
 TEST(Shorebird, V2OriginalBytecodeStreamIsIndependentOwnedAndFreshOnEveryOpen) {
   ResetSelectionV2BaselineForTesting();
-  shorebird::Updater::ResetLaunchStateForTesting();
+  const fml::ScopedCleanupClosure reset_baseline(
+      ResetSelectionV2BaselineForTesting);
+  ScopedMockUpdater fixture;
+  auto& updater = fixture.updater();
   fml::ScopedTemporaryDirectory assets;
   auto write = [&](const char* name, const std::string& data) {
     std::ofstream stream(fml::paths::JoinPaths({assets.path(), name}),
@@ -58,26 +90,38 @@ TEST(Shorebird, V2OriginalBytecodeStreamIsIndependentOwnedAndFreshOnEveryOpen) {
       "aot_patch_runtime_mode: dart-bytecode-interpreter\n"
       "aot_patch_structural_updates: true\naot_patch_base_snapshot_hash: " +
       hash + "\n";
+  const InstalledShorebirdPolicy refused_policy(config.yaml_config);
+  ASSERT_TRUE(refused_policy.admitted());
+  config.startup_attempt = refused_policy.attempt();
   ASSERT_TRUE(ConfigureSelectionV2(config, assets.path(), "ios", "aarch64"));
   EXPECT_EQ(config.release_scope_json, scope);
   EXPECT_EQ(config.file_callbacks.open, nullptr);
   const auto& callbacks = config.release_baseline_callbacks;
   ASSERT_NE(callbacks.open, nullptr);
+  EXPECT_EQ(callbacks.open(), nullptr);
+  updater.set_init_result(false);
+  EXPECT_EQ(InitializeWithReleaseBaseline(config),
+            shorebird::StartupResult::kConfigurationRefused);
+  EXPECT_EQ(callbacks.open(), nullptr);
+
+  updater.set_init_result(true);
+  EXPECT_EQ(InitializeWithReleaseBaseline(config),
+            shorebird::StartupResult::kIncompatible);
+  EXPECT_EQ(updater.init_count(), 1);
+  EXPECT_EQ(callbacks.open(), nullptr);
+
+  const InstalledShorebirdPolicy admitted_policy(config.yaml_config);
+  ASSERT_TRUE(admitted_policy.admitted());
+  config.startup_attempt = admitted_policy.attempt();
+  ASSERT_TRUE(ConfigureSelectionV2(config, assets.path(), "ios", "aarch64"));
   // Changes to the asset path after configuration cannot alter these streams.
   write(shorebird::kInterpreterBaseAsset, "another-file-at-the-same-path");
   EXPECT_EQ(callbacks.open(), nullptr);
-  auto updater = std::make_unique<shorebird::MockUpdater>();
-  updater->set_init_result(false);
-  shorebird::Updater::SetInstanceForTesting(std::move(updater));
-  const auto refusal = InitializeWithReleaseBaseline(config);
-  shorebird::Updater::ResetInstanceForTesting();
-  EXPECT_EQ(refusal, shorebird::StartupResult::kConfigurationRefused);
-  EXPECT_EQ(callbacks.open(), nullptr);
-  shorebird::Updater::SetInstanceForTesting(
-      std::make_unique<shorebird::MockUpdater>());
-  const auto admitted = InitializeWithReleaseBaseline(config);
-  shorebird::Updater::ResetInstanceForTesting();
-  ASSERT_EQ(admitted, shorebird::StartupResult::kAdmitted);
+  ASSERT_EQ(InitializeWithReleaseBaseline(config),
+            shorebird::StartupResult::kAdmitted);
+  EXPECT_EQ(updater.init_count(), 2);
+  EXPECT_FALSE(updater.AllowsStartupWork(refused_policy.attempt()));
+  EXPECT_TRUE(updater.AllowsStartupWork(admitted_policy.attempt()));
   void* first = callbacks.open();
   void* second = callbacks.open();
   ASSERT_NE(first, nullptr);
@@ -98,8 +142,6 @@ TEST(Shorebird, V2OriginalBytecodeStreamIsIndependentOwnedAndFreshOnEveryOpen) {
   EXPECT_FALSE(ConfigureSelectionV2(config, assets.path(), "ios", "aarch64"));
   write(scope_name, scope);
   EXPECT_FALSE(ConfigureSelectionV2(config, assets.path(), "ios", "x86_64"));
-  ResetSelectionV2BaselineForTesting();
-  shorebird::Updater::ResetLaunchStateForTesting();
 }
 
 TEST(Shorebird, MacFullScopeAcceptsBothWireArchitecturesAndRejectsReplay) {
@@ -160,16 +202,25 @@ TEST(Shorebird, NativeV2EarlyMarkerLatchPreventsLegacyMetadataFailureFallback) {
   for (const auto& yaml :
        {"selection_protocol: 2\n", "selection_protocol: bad\n",
         "selection_protocol: 1\nselection_protocol: 2\n"}) {
-    shorebird::Updater::ResetLaunchStateForTesting();
+    SCOPED_TRACE(yaml);
+    ScopedMockUpdater fixture;
+    auto& updater = fixture.updater();
     const InstalledShorebirdPolicy policy(yaml);
+    ASSERT_TRUE(policy.admitted());
     ASSERT_TRUE(policy.requires_selection_v2());
-    shorebird::MockUpdater mock;
-    EXPECT_FALSE(mock.Init(shorebird::AppConfig{}));
-    EXPECT_TRUE(mock.RequiresSelectionV2());
-    EXPECT_TRUE(mock.UsesPreparedBootSource());
-    EXPECT_EQ(mock.init_count(), 0);
+    EXPECT_TRUE(updater.AllowsStartupHost(policy.attempt()));
+    const ShorebirdConfigArgs args("", "", "", yaml, {"1.0", "1"});
+    std::string patch_path;
+    EXPECT_EQ(ConfigureShorebird(args, policy, patch_path),
+              shorebird::StartupResult::kConfigurationRefused);
+    EXPECT_FALSE(updater.AllowsStartupHost(policy.attempt()));
+    EXPECT_FALSE(updater.AllowsStartupWork(policy.attempt()));
+    EXPECT_EQ(updater.InitForStartup(shorebird::AppConfig{}),
+              shorebird::StartupResult::kConfigurationRefused);
+    EXPECT_TRUE(updater.RequiresSelectionV2());
+    EXPECT_TRUE(updater.UsesPreparedBootSource());
+    EXPECT_EQ(updater.init_count(), 0);
   }
-  shorebird::Updater::ResetLaunchStateForTesting();
   EXPECT_FALSE(SelectionV2IsMarked("selection_protocol: '1'\n"));
   EXPECT_FALSE(SelectionV2IsMarked("app_id: app\n"));
 }
