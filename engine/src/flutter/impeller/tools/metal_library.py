@@ -20,7 +20,7 @@ def make_directories(path):
       raise
 
 
-def main():
+def main(argv=None):
   parser = argparse.ArgumentParser()
   parser.add_argument(
       '--output', type=str, required=True, help='The location to generate the Metal library to.'
@@ -43,34 +43,35 @@ def main():
       '--metal-version', required=True, help='The language standard version to compile for.'
   )
   parser.add_argument('--debug', action='store_true', help='Generate debugging information.')
+  parser.add_argument('--metal-toolchain-path', help='Absolute path to an external Metal.xctoolchain.')
+  parser.add_argument('--metal-shader-sdk-path', help='Canonical path to the active Xcode macOS SDK.')
+  parser.add_argument('--metal-module-cache', help='Module cache directory under the GN build output.')
 
-  args = parser.parse_args()
+  args = parser.parse_args(argv)
+  external_inputs = (args.metal_toolchain_path, args.metal_shader_sdk_path, args.metal_module_cache)
+  if any(value is not None for value in external_inputs):
+    if not all(external_inputs) or args.platform != 'mac':
+      parser.error('the external Metal toolchain, shader SDK, and module cache must be supplied together for mac')
+    if not os.path.isabs(args.metal_toolchain_path):
+      parser.error('--metal-toolchain-path requires an absolute path')
+    if not os.path.isabs(args.metal_shader_sdk_path):
+      parser.error('--metal-shader-sdk-path requires an absolute path')
+    build_dir = os.getcwd()
+    module_cache = os.path.realpath(args.metal_module_cache)
+    if module_cache == build_dir or os.path.commonpath([build_dir, module_cache]) != build_dir:
+      parser.error('--metal-module-cache must be inside the GN build output')
+    make_directories(module_cache)
+    command = [
+        os.path.join(args.metal_toolchain_path, 'usr/bin/metal'),
+        '-fmodules-cache-path=' + module_cache,
+    ]
+  else:
+    sdk = {'mac': 'macosx', 'ios': 'iphoneos', 'ios-simulator': 'iphonesimulator'}[args.platform]
+    command = ['xcrun', '-sdk', sdk, 'metal']
 
   make_directories(os.path.dirname(args.depfile))
 
-  command = [
-      'xcrun',
-  ]
-
-  # Select the SDK.
-  command += ['-sdk']
-  if args.platform == 'mac':
-    command += [
-        'macosx',
-    ]
-  elif args.platform == 'ios':
-    command += [
-        'iphoneos',
-    ]
-  elif args.platform == 'ios-simulator':
-    command += [
-        'iphonesimulator',
-    ]
-  else:
-    raise 'Unknown target platform'
-
   command += [
-      'metal',
       # These warnings are from generated code and would make no sense to the
       # GLSL author.
       '-Wno-unused-variable',
@@ -120,7 +121,23 @@ def main():
   command += args.source
 
   try:
-    subprocess.check_output(command, stderr=subprocess.STDOUT, text=True)
+    compiler_options = {}
+    if args.metal_toolchain_path:
+      env = os.environ.copy()
+      env.pop('TOOLCHAINS', None)
+      env.pop('SDKROOT', None)
+      sdk_path = subprocess.check_output(
+          ['/usr/bin/xcrun', '--no-cache', '--sdk', 'macosx', '--show-sdk-path'],
+          text=True,
+          env=env,
+      ).strip()
+      if not os.path.isabs(sdk_path):
+        parser.error('xcrun did not report an absolute macOS shader SDK path')
+      active_sdk = os.path.realpath(sdk_path)
+      if active_sdk != args.metal_shader_sdk_path:
+        parser.error(f'active macOS shader SDK is {active_sdk}. Expected {args.metal_shader_sdk_path}')
+      compiler_options['env'] = {**env, 'SDKROOT': args.metal_shader_sdk_path}
+    subprocess.check_output(command, stderr=subprocess.STDOUT, text=True, **compiler_options)
   except subprocess.CalledProcessError as cpe:
     print(cpe.output)
     return cpe.returncode

@@ -16,6 +16,11 @@
 
 import("//flutter/impeller/tools/args.gni")
 
+declare_args() {
+  shorebird_metal_toolchain_path = ""
+  shorebird_metal_shader_sdk_path = ""
+}
+
 template("metal_library") {
   assert(is_ios || is_mac)
   assert(defined(invoker.name), "Metal library name must be specified.")
@@ -68,6 +73,19 @@ template("metal_library") {
       }
     } else if (is_mac) {
       args += [ "--platform=mac" ]
+      use_external_metal = shorebird_metal_toolchain_path != ""
+      assert(use_external_metal == (shorebird_metal_shader_sdk_path != ""),
+             "Set both the external Metal toolchain and the shader SDK.")
+      if (use_external_metal) {
+        module_cache =
+            rebase_path("$target_gen_dir/mtl/$metal_library_name.modules",
+                        root_build_dir)
+        args += [
+          "--metal-toolchain-path=$shorebird_metal_toolchain_path",
+          "--metal-shader-sdk-path=$shorebird_metal_shader_sdk_path",
+          "--metal-module-cache=$module_cache",
+        ]
+      }
     } else {
       assert(false, "Unsupported platform for generating Metal shaders.")
     }
