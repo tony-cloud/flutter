@@ -107,11 +107,13 @@ class CocoaPods {
     required Platform platform,
     required Analytics analytics,
     Abi? currentAbi,
+    String? Function()? managedFlutterRoot,
   }) : _fileSystem = fileSystem,
        _processManager = processManager,
        _xcodeProjectInterpreter = xcodeProjectInterpreter,
        _logger = logger,
        _analytics = analytics,
+       _managedFlutterRoot = managedFlutterRoot,
        _processUtils = ProcessUtils(processManager: processManager, logger: logger),
        _operatingSystemUtils = OperatingSystemUtils(
          fileSystem: fileSystem,
@@ -128,6 +130,7 @@ class CocoaPods {
   final XcodeProjectInterpreter _xcodeProjectInterpreter;
   final Logger _logger;
   final Analytics _analytics;
+  final String? Function()? _managedFlutterRoot;
 
   Future<String?>? _versionText;
 
@@ -182,10 +185,20 @@ class CocoaPods {
     _warnIfPodfileOutOfDate(xcodeProject);
     var podsProcessed = false;
     if (_shouldRunPodInstall(xcodeProject, dependenciesChanged)) {
+      final String? managedRoot = xcodeProject is MacOSProject ? _managedFlutterRoot?.call() : null;
+      if (managedRoot != null) {
+        final File config = xcodeProject.generatedXcodePropertiesFile;
+        final Iterable<String> rootSettings = config.existsSync()
+            ? config.readAsLinesSync().where((String line) => line.contains('FLUTTER_ROOT='))
+            : const <String>[];
+        if (rootSettings.length != 1 || rootSettings.single != 'FLUTTER_ROOT=$managedRoot') {
+          throwToolExit('The generated FLUTTER_ROOT must match the admitted Apple installation.');
+        }
+      }
       if (!await _checkPodCondition()) {
         throwToolExit('CocoaPods not installed or not in valid state.');
       }
-      await _runPodInstall(xcodeProject, buildMode);
+      await _runPodInstall(xcodeProject, managedRoot);
 
       // This migrator works around a CocoaPods bug, and should be run after `pod install` is run.
       final postPodMigration = ProjectMigration(<ProjectMigrator>[
@@ -352,8 +365,14 @@ class CocoaPods {
         podfileLockFile.readAsStringSync() != manifestLockFile.readAsStringSync();
   }
 
-  Future<void> _runPodInstall(XcodeBasedProject xcodeProject, BuildMode buildMode) async {
+  Future<void> _runPodInstall(XcodeBasedProject xcodeProject, String? managedRoot) async {
     final Status status = _logger.startProgress('Running pod install...');
+    final environment = <String, String>{
+      // See https://github.com/flutter/flutter/issues/10873.
+      'COCOAPODS_DISABLE_STATS': 'true',
+      'LANG': 'en_US.UTF-8',
+      if (managedRoot != null) 'SHOREBIRD_MANAGED_FLUTTER_ROOT': managedRoot,
+    };
 
     // Shorebird-specific: when a build trace is active, stream pod install
     // output so we can timestamp phase transitions. On plugin-heavy apps
@@ -366,15 +385,10 @@ class CocoaPods {
       result = await _processManager.run(
         <String>['pod', 'install', '--verbose'],
         workingDirectory: _fileSystem.path.dirname(xcodeProject.podfile.path),
-        environment: <String, String>{
-          // See https://github.com/flutter/flutter/issues/10873.
-          // CocoaPods analytics adds a lot of latency.
-          'COCOAPODS_DISABLE_STATS': 'true',
-          'LANG': 'en_US.UTF-8',
-        },
+        environment: environment,
       );
     } else {
-      result = await _runPodInstallStreamed(tracer, xcodeProject);
+      result = await _runPodInstallStreamed(tracer, xcodeProject, environment);
     }
     status.stop();
     if (_logger.isVerbose || result.exitCode != 0) {
@@ -411,11 +425,12 @@ class CocoaPods {
   Future<ProcessResult> _runPodInstallStreamed(
     BuildTracer tracer,
     XcodeBasedProject xcodeProject,
+    Map<String, String> environment,
   ) async {
     final Process process = await _processManager.start(
       <String>['pod', 'install', '--verbose'],
       workingDirectory: _fileSystem.path.dirname(xcodeProject.podfile.path),
-      environment: <String, String>{'COCOAPODS_DISABLE_STATS': 'true', 'LANG': 'en_US.UTF-8'},
+      environment: environment,
     );
     // Real pid of the `pod` process. Phase spans land on this pid +
     // tid=1, with a `process_name` metadata event so Perfetto groups

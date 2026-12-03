@@ -848,6 +848,7 @@ class ShorebirdArtifactStore {
     };
     final ShorebirdMember? expected = _protectedAppleIndex(catalog, route)[member];
     final File file = _fs.file(shorebirdMemberPath(directory, member));
+    resolver.verifyProtectedApplePaths(<String>[file.path]);
     if (expected == null ||
         expected.kind != 'F' ||
         expected.size == 0 ||
@@ -890,6 +891,7 @@ class ShorebirdArtifactStore {
   /// Authenticates the actual files consumed by assemble and CocoaPods.
   Map<String, String> verifyAppleBuildArtifacts(Map<String, String> paths) {
     final ShorebirdArtifactCatalog catalog = resolver.protectedAppleCatalog;
+    resolver.verifyProtectedApplePaths(paths.values);
     final Directory engine = _cache.childDirectory('artifacts').childDirectory('engine');
     final Directory release = engine.childDirectory('darwin-x64-release');
     final Map<String, ShorebirdMember> apple = _protectedAppleIndex(
@@ -951,6 +953,7 @@ class ShorebirdArtifactStore {
       _fail('Missing protected macOS interpreter member index for $route.');
     }
     final File file = _internal.childDirectory('members').childFile('${pin.sha256}.tsv');
+    resolver.verifyProtectedApplePaths(<String>[file.path]);
     if (_fs.typeSync(file.path, followLinks: false) != FileSystemEntityType.file ||
         file.lengthSync() != pin.size) {
       _fail('The protected macOS interpreter member index differs for $route.');

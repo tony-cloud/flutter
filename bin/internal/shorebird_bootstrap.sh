@@ -218,6 +218,100 @@ shorebird_bootstrap_read_lock() {
   shorebird_bootstrap_assert SHOREBIRD_DART_SDK_SHA256 "$SB_ARCHIVE_SHA"
 }
 
+# The selected verifier cannot attest to the filesystem it came from.
+shorebird_bootstrap_check_apple_mount() {
+  local root="$1" verifier="$2"
+  local path parent info owner mode data_only=1
+  local mount_paths=() paths=()
+  case "$root" in
+    /) return 1 ;;
+    /*) ;;
+    *) return 1 ;;
+  esac
+  case "$verifier" in
+    "$root/bin/internal/shorebird_sdk_members.pl"|"$root/flutter/bin/internal/shorebird_sdk_members.pl") ;;
+    *) return 1 ;;
+  esac
+  [[ -f "$verifier" && ! -L "$verifier" ]] || return 1
+  path="$verifier"
+  while true; do
+    if [[ "$data_only" == 1 ]]; then
+      mount_paths+=(D "$path")
+    else
+      mount_paths+=(A "$path")
+    fi
+    paths+=("$path")
+    [[ "$path" == "$root" ]] && data_only=0
+    [[ "$path" == / ]] && break
+    parent="${path%/*}"
+    path="${parent:-/}"
+    [[ -d "$path" && ! -L "$path" ]] || return 1
+  done
+  [[ "$data_only" == 0 ]] || return 1
+  # Keep the probe in sync with the Dart, Ruby and Perl consumers.
+  /usr/bin/env -i LC_ALL=C /usr/bin/perl -T -e '
+sub read_boot_mount {
+    my ($path) = @_;
+    my $buffer = "\0" x 2168;
+    CORE::syscall(345, $path, $buffer) == 0 or die "Cannot inspect Apple mount\n";
+    my ($owner, $flags, $extended) = map { unpack("L", substr($buffer, $_, 4)) } (56, 64, 2136);
+    substr($buffer, 72, 5) eq "apfs\0" && $owner == 0 &&
+        ($flags & 0x1000) && !($flags & 0x200000) or die "Invalid Apple mount\n";
+    return [substr($buffer, 48, 8), $flags, $extended];
+}
+
+sub boot_mounts {
+    $^O eq "darwin" && length(pack("J", 0)) == 8 or die "Unsupported Apple mount layout\n";
+    my $system = read_boot_mount("/");
+    my $data = read_boot_mount("/System/Volumes/Data");
+    ($system->[1] & 0x4001) == 0x4001 && ($data->[2] & 1) && $system->[0] ne $data->[0]
+        or die "Cannot identify the Apple boot mounts\n";
+    return ($system->[0], $data->[0]);
+}
+
+sub require_boot_mount {
+    my ($role, $path, $system, $data) = @_;
+    ($role eq "D" || $role eq "A") && $path =~ m{\A(/[^\x00]*)\z}
+        or die "Invalid Apple mount path\n";
+    $path = $1;
+    $path eq "/" || ($path !~ m{//|/\.\.?(?:/|\z)|/\z}) or die "Invalid Apple mount path\n";
+    my @info = lstat($path);
+    @info && (-d _ || ($role eq "D" && -f _)) or die "Invalid Apple mount object: $path\n";
+    my $mount = read_boot_mount($path);
+    ($mount->[0] eq $data && ($mount->[2] & 1)) ||
+        ($role eq "A" && $mount->[0] eq $system && ($mount->[1] & 0x4001) == 0x4001)
+        or die "Apple path is outside the boot Data volume: $path\n";
+}
+
+@ARGV && @ARGV % 2 == 0 or die "Missing Apple mount paths\n";
+my @mounts = boot_mounts();
+while (@ARGV) {
+    require_boot_mount(shift @ARGV, shift @ARGV, @mounts);
+}
+' -- "${mount_paths[@]}" || return 1
+  data_only=1
+  for path in "${paths[@]}"; do
+    info="$(/usr/bin/stat -f '%u %p' "$path")" || return 1
+    read -r owner mode <<< "$info"
+    [[ "$mode" =~ ^[0-7]+$ && "$owner" == 0 ]] || return 1
+    if [[ "$path" == "$verifier" ]]; then
+      (( (8#$mode & 07777) == 0644 )) || return 1
+    elif [[ "$data_only" == 1 ]]; then
+      (( (8#$mode & 07777) == 0755 )) || return 1
+    else
+      (( !(8#$mode & 0022) || (8#$mode & 01000) )) || return 1
+    fi
+    [[ "$path" == "$root" ]] && data_only=0
+  done
+  local acl
+  acl="$(/bin/ls -lde "${paths[@]}")" || return 1
+  local writing_acl='^[[:space:]]+[0-9]+: .*\ballow\b.*\b(write[[:alnum:]_]*|append|delete[[:alnum:]_]*|add_file|add_subdirectory|chown)\b'
+  while IFS= read -r info; do
+    [[ "$info" =~ $writing_acl ]] && return 1
+  done <<< "$acl"
+  return 0
+}
+
 shorebird_bootstrap_verify_installation() {
   local root="$1" parent="${1%/*}" marker
   marker="$SB_TOOLCHAIN"$'\t'"$SB_HOST"
@@ -235,6 +329,8 @@ shorebird_bootstrap_verify_installation() {
   if [[ "$SB_LOCAL_SCOPE" == darwin-arm64-macos-arm64-interpreter-full ]]; then
     [[ -z "${FLUTTER_TOOL_ARGS:-}${DART_VM_OPTIONS:-}" ]] ||
       shorebird_bootstrap_error 'The protected Apple toolchain uses its installed Dart and Flutter tool inputs.'
+    shorebird_bootstrap_check_apple_mount "$root" "$SB_INTERNAL/shorebird_sdk_members.pl" ||
+      shorebird_bootstrap_error 'Select a protected Apple installation on the boot Data volume.'
     export SHOREBIRD_ARTIFACT_OFFLINE=1
     /usr/bin/env -i LC_ALL=C \
       /usr/bin/perl "$SB_INTERNAL/shorebird_sdk_members.pl" "$root" "${args[@]}" ||

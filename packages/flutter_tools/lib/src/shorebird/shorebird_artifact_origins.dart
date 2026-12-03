@@ -27,6 +27,7 @@ import 'dart:convert';
 import 'package:crypto/crypto.dart' show Digest, sha256;
 
 import '../base/file_system.dart';
+import 'shorebird_apple_boot_mount.dart';
 import 'shorebird_artifact_catalog.dart';
 import 'shorebird_artifact_pins.dart';
 import 'shorebird_artifact_routes.dart';
@@ -214,14 +215,28 @@ class ShorebirdArtifactResolver {
 
   bool get isManagedInstallation => shorebirdIsManagedInstallation(_fileSystem, _flutterRoot);
 
+  bool _observedAppleClaim = false;
+
+  bool get _requiresAppleInstallation {
+    _observedAppleClaim = _observedAppleClaim || _hasAppleClaim();
+    return _observedAppleClaim;
+  }
+
   bool get isManagedAppleInterpreter {
-    if (!isManagedInstallation) {
+    if (!_requiresAppleInstallation) {
       return false;
     }
+    if (!isManagedInstallation || !pins.appleInterpreter) {
+      throw ShorebirdOriginException('The protected Apple authority requires its installed scope.');
+    }
+    return true;
+  }
+
+  bool _hasAppleClaim() {
     final File lock = _internal.childFile('shorebird_dart_sdk.pins');
-    final File authority = _internal.parent.parent.parent
-        .childDirectory('.shorebird-install')
-        .childFile('cache-authority.json');
+    final Directory metadata = _internal.parent.parent.parent.childDirectory('.shorebird-install');
+    final File authority = metadata.childFile('cache-authority.json');
+    final File scope = metadata.childFile('local-scope.json');
     final bool appleLock =
         lock.existsSync() &&
         lock.lengthSync() <= 16 * 1024 &&
@@ -230,16 +245,15 @@ class ShorebirdArtifactResolver {
         authority.existsSync() &&
         authority.lengthSync() <= 1024 &&
         authority.readAsStringSync().contains('"layout":"shorebird-apple-immutable-v1"');
-    if (!appleLock && !appleAuthority) {
-      return false;
-    }
-    if (!pins.appleInterpreter) {
-      throw ShorebirdOriginException('The protected Apple authority requires its installed scope.');
-    }
-    return true;
+    final bool appleScope =
+        scope.existsSync() &&
+        scope.lengthSync() <= 16 * 1024 &&
+        scope.readAsStringSync().contains(shorebirdAppleInterpreterScope);
+    return appleLock || appleAuthority || appleScope;
   }
 
   bool get isHardened =>
+      _requiresAppleInstallation ||
       isManagedInstallation ||
       _securityProfile == 'hardened' ||
       _securityProfile == 'hardened-diversified' ||
@@ -279,6 +293,12 @@ class ShorebirdArtifactResolver {
     ShorebirdFetch fetch, {
     bool offline = false,
   }) async {
+    if (origins.mode != ShorebirdOriginMode.split) {
+      throw ShorebirdOriginException('Hardened Flutter requires split artifact origins.');
+    }
+    if (isManagedAppleInterpreter) {
+      return protectedAppleCatalog;
+    }
     final Future<ShorebirdArtifactCatalog> pending = _pinnedCatalog ??= _loadPinnedCatalog(
       fetch,
       offline: offline || offlineByDefault,
@@ -374,26 +394,29 @@ class ShorebirdArtifactResolver {
   }
 
   // Assemble can run in a separate process from the original Flutter build.
-  late final ShorebirdArtifactCatalog protectedAppleCatalog = _readProtectedAppleCatalog();
+  late final ShorebirdArtifactCatalog _protectedAppleCatalog = _readPinnedPair(
+    _internal.childFile(kShorebirdPinnedCatalogFileName),
+  );
 
-  ShorebirdArtifactCatalog _readProtectedAppleCatalog() {
-    if (!isManagedAppleInterpreter) {
-      throw ShorebirdOriginException('Select the protected macOS ARM64 interpreter installation.');
+  ShorebirdArtifactCatalog get protectedAppleCatalog {
+    final File catalog = _internal.childFile(kShorebirdPinnedCatalogFileName);
+    verifyProtectedApplePaths(<String>[catalog.path, '${catalog.path}.sig']);
+    return _protectedAppleCatalog;
+  }
+
+  void verifyProtectedApplePaths(Iterable<String> paths) {
+    if (!isManagedAppleInterpreter ||
+        !shorebirdAppleMountsValid(_internal.parent.parent.parent.path, paths)) {
+      throw ShorebirdOriginException(
+        'Select a protected Apple installation on the boot Data volume.',
+      );
     }
-    return _readPinnedPair(_internal.childFile(kShorebirdPinnedCatalogFileName));
   }
 
   Future<ShorebirdArtifactCatalog> _loadPinnedCatalog(
     ShorebirdFetch fetch, {
     required bool offline,
   }) async {
-    if (origins.mode != ShorebirdOriginMode.split) {
-      throw ShorebirdOriginException('Hardened Flutter requires split artifact origins.');
-    }
-    if (isManagedAppleInterpreter) {
-      return protectedAppleCatalog;
-    }
-
     final String? explicit = _environment['SHOREBIRD_ARTIFACT_CATALOG'];
     if (explicit != null) {
       return _readPinnedPair(_fileSystem.file(explicit));
@@ -536,7 +559,8 @@ class ShorebirdArtifactResolver {
     bool offline = false,
   }) async {
     final ShorebirdArtifactOrigins origins = this.origins;
-    if (!isHardened && origins.mode != ShorebirdOriginMode.split) {
+    final bool hardened = isHardened;
+    if (!hardened && origins.mode != ShorebirdOriginMode.split) {
       return null;
     }
     final String engine = _engineRevision();
@@ -545,7 +569,7 @@ class ShorebirdArtifactResolver {
     if (relative == null) {
       return null;
     }
-    if (isHardened) {
+    if (hardened) {
       if (!relative.startsWith('flutter_infra_release/flutter/') &&
           !relative.startsWith(shorebirdMavenRoute)) {
         return null;

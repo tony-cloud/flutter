@@ -9,12 +9,77 @@ use File::Find;
 use JSON::PP;
 
 sub fail { die "Shorebird installed members: $_[0]\n"; }
+sub read_boot_mount {
+    my ($path) = @_;
+    my $buffer = "\0" x 2168;
+    CORE::syscall(345, $path, $buffer) == 0 or die "Cannot inspect Apple mount\n";
+    my ($owner, $flags, $extended) = map { unpack("L", substr($buffer, $_, 4)) } (56, 64, 2136);
+    substr($buffer, 72, 5) eq "apfs\0" && $owner == 0 &&
+        ($flags & 0x1000) && !($flags & 0x200000) or die "Invalid Apple mount\n";
+    return [substr($buffer, 48, 8), $flags, $extended];
+}
+
+sub boot_mounts {
+    $^O eq "darwin" && length(pack("J", 0)) == 8 or die "Unsupported Apple mount layout\n";
+    my $system = read_boot_mount("/");
+    my $data = read_boot_mount("/System/Volumes/Data");
+    ($system->[1] & 0x4001) == 0x4001 && ($data->[2] & 1) && $system->[0] ne $data->[0]
+        or die "Cannot identify the Apple boot mounts\n";
+    return ($system->[0], $data->[0]);
+}
+
+sub require_boot_mount {
+    my ($role, $path, $system, $data) = @_;
+    ($role eq "D" || $role eq "A") && $path =~ m{\A(/[^\x00]*)\z}
+        or die "Invalid Apple mount path\n";
+    $path = $1;
+    $path eq "/" || ($path !~ m{//|/\.\.?(?:/|\z)|/\z}) or die "Invalid Apple mount path\n";
+    my @info = lstat($path);
+    @info && (-d _ || ($role eq "D" && -f _)) or die "Invalid Apple mount object: $path\n";
+    my $mount = read_boot_mount($path);
+    ($mount->[0] eq $data && ($mount->[2] & 1)) ||
+        ($role eq "A" && $mount->[0] eq $system && ($mount->[1] & 0x4001) == 0x4001)
+        or die "Apple path is outside the boot Data volume: $path\n";
+}
+
 my ($root, @scope_pins) = @ARGV;
 my $manifest = '.shorebird-install/members.tsv';
 my $apple_kind = 'darwin-arm64-macos-arm64-interpreter-full';
-if (@scope_pins == 1 && $scope_pins[0] eq '--apple') {
+my $direct_apple = @scope_pins == 1 && $scope_pins[0] eq '--apple';
+my $apple = $direct_apple || (@scope_pins == 13 && $scope_pins[-1] eq $apple_kind);
+my @boot_mounts;
+my @ancestor_acl_paths;
+sub require_apple_endpoint {
+    my ($path) = @_;
+    while ($path ne $root) {
+        require_boot_mount('D', $path, @boot_mounts);
+        $path =~ s{/[^/]+\z}{} or fail('Invalid Apple installation path.');
+    }
+}
+
+if ($apple) {
+    open my $uname, '-|', '/usr/bin/uname', '-m' or fail('Cannot check Apple process architecture.');
+    my $arch = <$uname>;
+    close $uname && defined($arch) && $arch eq "arm64\n" or fail('Use a native Darwin arm64 process.');
+    @boot_mounts = boot_mounts();
+    require_boot_mount('D', $root, @boot_mounts);
+    my $parent = $root;
+    while ($parent =~ s{/[^/]+\z}{}) {
+        my $path = $parent || '/';
+        require_boot_mount('A', $path, @boot_mounts);
+        my @info = lstat $path;
+        @info && -d _ && $info[4] == 0 && (!($info[2] & 0022) || ($info[2] & 01000))
+            or fail('Unprotected ancestor of the Apple managed installation.');
+        push @ancestor_acl_paths, $path;
+    }
+    require_apple_endpoint("$root/$manifest");
+}
+
+if ($direct_apple) {
     # Direct consumers derive the same inputs as the public bootstrap launcher.
     my $internal = "$root/flutter/bin/internal";
+    require_apple_endpoint("$internal/shorebird_dart_sdk.pins");
+    require_apple_endpoint("$internal/toolchain_security.json");
     -s "$internal/shorebird_dart_sdk.pins" && -s _ <= 16384 &&
         -s "$internal/toolchain_security.json" && -s _ <= 16384 or fail('Missing or oversized Apple pins.');
     open my $lock, '<:raw', "$internal/shorebird_dart_sdk.pins" or fail('Missing Apple SDK lock.');
@@ -49,7 +114,6 @@ if (@scope_pins == 1 && $scope_pins[0] eq '--apple') {
     @scope_pins = (@fields{qw(local_scope_sha256 toolchain_id catalog_sha256 engine_revision upstream_engine_revision dart_sdk_revision)},
         @$descriptor{qw(release_root min_delegations_version)}, @sdk, $apple_kind);
 }
-my $apple = @scope_pins == 13 && $scope_pins[-1] eq $apple_kind;
 my $state = 'flutter/bin/cache/shorebird/state';
 if (!$apple && -e "$root/.shorebird-install/cache-authority.json") {
     open my $authority, '<:raw', "$root/.shorebird-install/cache-authority.json" or fail('Cannot read cache authority.');
@@ -81,7 +145,7 @@ while (my $line = <$index>) {
 }
 close $index;
 
-my ($apple_owner, $apple_device, $build_uid, @acl_paths, @ancestor_acl_paths);
+my ($apple_owner, $apple_device, $build_uid, @acl_paths);
 if ($apple) {
     my $authority = '.shorebird-install/cache-authority.json';
     my $row = $expected{$authority};
@@ -93,9 +157,7 @@ if ($apple) {
     my $id = $scope_pins[1];
     $id =~ /\Asha256:([a-f0-9]{64})\z/ && $root =~ m{/\Q$1\E/darwin-arm64\z}
         or fail('Invalid protected Apple installation identity.');
-    open my $uname, '-|', '/usr/bin/uname', '-m' or fail('Cannot check Apple process architecture.');
-    my $arch = <$uname>;
-    close $uname && defined($arch) && $arch eq "arm64\n" or fail('Use a native Darwin arm64 process.');
+    require_apple_endpoint("$root/$authority");
     for my $name ($manifest, $authority) {
         my @info = lstat "$root/$name";
         @info && -f _ && $info[0] == $apple_device && $info[4] == $apple_owner && ($info[2] & 07777) == 0644
@@ -112,20 +174,12 @@ if ($apple) {
     $build_uid = $1;
     $build_uid != $apple_owner && $build_uid == $> && $build_uid == $<
         or fail('Use the enrolled non-root Apple build account.');
+    require_apple_endpoint("$root/$state");
     my @state_info = lstat "$root/$state";
     @state_info && -d _ && $state_info[0] == $apple_device && $state_info[4] == $build_uid &&
         ($state_info[2] & 07777) == 0700
         or fail('Invalid writable Apple build state.');
-    my $parent = $root;
     push @acl_paths, $root, "$root/$manifest", "$root/$state";
-    while ($parent =~ s{/[^/]+\z}{}) {
-        my $path = $parent || '/';
-        my @info = lstat $path;
-        @info && -d _ && ($info[4] == 0 || $info[4] == $apple_owner)
-            && (!($info[2] & 0022) || ($info[2] & 01000))
-            or fail('Unprotected ancestor of the Apple managed installation.');
-        push @ancestor_acl_paths, $path;
-    }
 }
 
 for my $path (keys %mutable) {
@@ -149,7 +203,10 @@ find({
             my $mode = -d _ ? 0755 : $expected{$name} && $expected{$name}->[0] eq 'X' ? 0755 : 0644;
             $info[0] == $apple_device && $info[4] == $apple_owner && (-l _ || ($info[2] & 07777) == $mode)
                 or fail("Invalid owner or mode of protected Apple member $name.");
-            push @acl_paths, $path unless -l _;
+            unless (-l _) {
+                require_boot_mount('D', $path, @boot_mounts);
+                push @acl_paths, $path;
+            }
         }
         if (-d _ && !-l _) {
             $directories{$name} or fail("Unexpected installed directory $name.");

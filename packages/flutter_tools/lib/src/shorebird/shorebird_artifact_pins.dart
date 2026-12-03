@@ -9,6 +9,7 @@ import 'package:crypto/crypto.dart' show sha256;
 
 import '../base/file_system.dart';
 import '../base/io.dart';
+import 'shorebird_apple_boot_mount.dart';
 import 'shorebird_artifact_catalog.dart';
 import 'shorebird_artifact_routes.dart';
 import 'shorebird_release_trust.dart';
@@ -379,8 +380,14 @@ class ShorebirdArtifactPins {
     if (apple) {
       final List<int> authority = pinnedFile('.shorebird-install/cache-authority.json', 1024);
       pinnedFile('flutter/bin/internal/shorebird_sdk_members.pl', 64 * 1024);
+      if (!shorebirdAppleMountsValid(root.path, protectedPaths)) {
+        _fail('Select a protected Apple installation on the boot Data volume.');
+      }
       _checkAppleOwnership(root, protectedPaths, utf8.decode(authority));
-      final ProcessResult verified = Process.runSync('/usr/bin/perl', <String>[
+      final ProcessResult verified = Process.runSync('/usr/bin/env', <String>[
+        '-i',
+        'LC_ALL=C',
+        '/usr/bin/perl',
         internal.childFile('shorebird_sdk_members.pl').path,
         root.path,
         '--apple',

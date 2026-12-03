@@ -49,6 +49,7 @@ void main() {
   late CocoaPods cocoaPodsUnderTest;
   late BufferLogger logger;
   late FakeAnalytics fakeAnalytics;
+  String? managedFlutterRoot;
 
   void pretendPodVersionFails() {
     fakeProcessManager.addCommand(
@@ -89,6 +90,7 @@ environement:
 
   setUp(() async {
     Cache.flutterRoot = 'flutter';
+    managedFlutterRoot = null;
     fileSystem = MemoryFileSystem.test();
     fakeProcessManager = FakeProcessManager.empty();
     logger = BufferLogger.test();
@@ -103,6 +105,7 @@ environement:
       platform: FakePlatform(operatingSystem: 'macos'),
       xcodeProjectInterpreter: FakeXcodeProjectInterpreter(),
       analytics: fakeAnalytics,
+      managedFlutterRoot: () => managedFlutterRoot,
     );
     fileSystem.file(
         fileSystem.path.join(
@@ -431,6 +434,47 @@ environement:
   group('Process pods', () {
     setUp(() {
       podsIsInHomeDir();
+    });
+
+    testUsingContext('checks the managed macOS Flutter root before launching CocoaPods', () async {
+      final MacOSProject macos = setupProjectUnderTest().macos;
+      macos.podfile.createSync();
+      managedFlutterRoot = '/admitted/flutter';
+      final File settings = macos.generatedXcodePropertiesFile..createSync(recursive: true);
+      for (final roots in <String>[
+        '',
+        'FLUTTER_ROOT=/mounted/flutter\n',
+        'FLUTTER_ROOT=/admitted/flutter\nFLUTTER_ROOT=/mounted/flutter\n',
+        'OTHER_FLUTTER_ROOT=/admitted/flutter\n',
+      ]) {
+        settings.writeAsStringSync(roots);
+        await expectLater(
+          cocoaPodsUnderTest.processPods(xcodeProject: macos, buildMode: BuildMode.release),
+          throwsToolExit(
+            message: 'The generated FLUTTER_ROOT must match the admitted Apple installation.',
+          ),
+        );
+      }
+
+      settings.writeAsStringSync('FLUTTER_ROOT=/admitted/flutter\n');
+      pretendPodIsInstalled();
+      pretendPodVersionIs('100.0.0');
+      fakeProcessManager.addCommand(
+        const FakeCommand(
+          command: <String>['pod', 'install', '--verbose'],
+          workingDirectory: 'project/macos',
+          environment: <String, String>{
+            'COCOAPODS_DISABLE_STATS': 'true',
+            'LANG': 'en_US.UTF-8',
+            'SHOREBIRD_MANAGED_FLUTTER_ROOT': '/admitted/flutter',
+          },
+        ),
+      );
+      expect(
+        await cocoaPodsUnderTest.processPods(xcodeProject: macos, buildMode: BuildMode.release),
+        isTrue,
+      );
+      expect(fakeProcessManager, hasNoRemainingExpectations);
     });
 
     testUsingContext('throwsToolExit if CocoaPods is not installed', () async {

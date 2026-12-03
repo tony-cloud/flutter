@@ -48,6 +48,9 @@ class _Resolver implements ShorebirdArtifactResolver {
   ShorebirdArtifactCatalog get protectedAppleCatalog => catalog!;
 
   @override
+  void verifyProtectedApplePaths(Iterable<String> paths) {}
+
+  @override
   ShorebirdArtifactPins get pins => _Pins();
 
   @override
@@ -76,6 +79,42 @@ class _Catalog implements ShorebirdArtifactCatalog {
 }
 
 void main() {
+  test('a broken Apple install claim cannot fall back to ordinary Flutter', () async {
+    final fs = MemoryFileSystem.test();
+    final resolver = ShorebirdArtifactResolver(
+      environment: <String, String>{},
+      fileSystem: fs,
+      flutterRoot: '/install/flutter',
+      engineRevision: () => 'unused',
+      warn: (String message) {},
+    );
+    expect(resolver.isManagedAppleInterpreter, isFalse);
+    expect(resolver.isHardened, isFalse);
+    final File authority = fs.file('/install/.shorebird-install/cache-authority.json')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('{"layout":"shorebird-apple-immutable-v1"}');
+    final Matcher invalid = throwsA(isA<ShorebirdOriginException>());
+    expect(resolver.isHardened, isTrue);
+    expect(() => resolver.isManagedAppleInterpreter, invalid);
+    authority.deleteSync();
+    expect(() => resolver.isManagedAppleInterpreter, invalid);
+    expect(resolver.isHardened, isTrue);
+    final fetched = <Uri>[];
+    await expectLater(
+      resolver.resolve(
+        Uri.parse(
+          '$kShorebirdOfficialStorageUrl/flutter_infra_release/flutter/unused/engine_stamp.json',
+        ),
+        (Uri url) async {
+          fetched.add(url);
+          return null;
+        },
+      ),
+      invalid,
+    );
+    expect(fetched, isEmpty);
+  });
+
   test('the protected Apple cache projects just its ARM64 release archive', () {
     final platform = FakePlatform(operatingSystem: 'macos');
     final scoped = MacOSEngineArtifacts(
@@ -204,6 +243,7 @@ void main() {
       addTearDown(() => temporary.deleteSync(recursive: true));
       final Directory flutter = fs
           .directory(temporary.resolveSymbolicLinksSync())
+          .childDirectory('slot')
           .childDirectory('flutter');
       final Directory tools = fs.directory(
         fs.path.join(
@@ -223,6 +263,9 @@ void main() {
         ..writeAsStringSync('fixture');
       final File lock = internal.childFile('shorebird_dart_sdk.pins')
         ..writeAsStringSync('local_scope darwin-arm64-macos-arm64-interpreter-full\n');
+      final Directory metadata = flutter.parent.childDirectory('.shorebird-install')..createSync();
+      metadata.childFile('local-scope.json').writeAsStringSync('{}');
+      metadata.childFile('cache-authority.json').writeAsStringSync('{}');
       final Directory artifactCache = flutter
           .childDirectory('bin')
           .childDirectory('cache')
@@ -232,7 +275,12 @@ void main() {
           .childDirectory(directory)
           .childDirectory('FlutterMacOS.xcframework')
           .childDirectory('macos-arm64');
-      framework('darwin-x64-release').createSync(recursive: true);
+      framework('darwin-x64-release')
+          .childDirectory('FlutterMacOS.framework')
+          .childDirectory('Versions')
+          .childDirectory('A')
+          .childFile('FlutterMacOS')
+          .createSync(recursive: true);
       const ruby = r'''
 require ARGV[0]
 class String
@@ -250,14 +298,29 @@ if ARGV[1] != 'real-owner'
     info.define_singleton_method(:uid) { 0 }
     info
   end
-  define_singleton_method(:system) do |perl, script, root, mode, options|
-    raise 'Unexpected verification command' unless perl == '/usr/bin/perl' && script == ARGV[2] &&
-      root == ARGV[3] && mode == '--apple' && options == {unsetenv_others: true}
+  define_singleton_method(:system) do |*command|
+    raise 'Unexpected verification command' unless command == [
+      '/usr/bin/env', '-i', 'LC_ALL=C', '/usr/bin/perl', ARGV[2], ARGV[3], '--apple', {unsetenv_others: true}
+    ]
     puts 'verified immutable payload'
-    ARGV[1] == 'verified'
+    ARGV[1] != 'rejected'
   end
 end
+if ARGV[1] == 'wrong-mount'
+  define_singleton_method(:shorebird_apple_mounts_valid?) { |_paths| false }
+end
 flutter_additional_macos_build_settings(target)
+if ARGV[1] == 'changed-slot'
+  root = ARGV[3]
+  previous = root + '.old'
+  File.rename(root, previous)
+  Dir.mkdir(root)
+  ['flutter', '.shorebird-install'].each { |dir| File.rename(File.join(previous, dir), File.join(root, dir)) }
+  flutter_additional_macos_build_settings(target)
+elsif ARGV[1] == 'changed-mount'
+  define_singleton_method(:shorebird_apple_mounts_valid?) { |_paths| false }
+  flutter_additional_macos_build_settings(target)
+end
 configs.each { |config| puts config.build_settings['FRAMEWORK_SEARCH_PATHS'] }
 ''';
       ProcessResult run(String outcome) => Process.runSync('/usr/bin/ruby', <String>[
@@ -277,6 +340,17 @@ configs.each { |config| puts config.build_settings['FRAMEWORK_SEARCH_PATHS'] }
         hasLength(3),
       );
       expect(run('rejected').exitCode, isNot(0));
+      final ProcessResult wrongMount = run('wrong-mount');
+      expect(wrongMount.exitCode, isNot(0));
+      expect(wrongMount.stderr, contains('boot Data volume'));
+      expect(wrongMount.stdout, isNot(contains('verified immutable payload')));
+      final ProcessResult changedSlot = run('changed-slot');
+      expect(changedSlot.exitCode, 0, reason: '${changedSlot.stderr}');
+      expect('verified immutable payload'.allMatches(changedSlot.stdout as String), hasLength(2));
+      final ProcessResult changedMount = run('changed-mount');
+      expect(changedMount.exitCode, isNot(0));
+      expect(changedMount.stderr, contains('boot Data volume'));
+      expect('verified immutable payload'.allMatches(changedMount.stdout as String), hasLength(1));
       final ProcessResult unprotected = run('real-owner');
       expect(unprotected.exitCode, isNot(0));
       expect(unprotected.stderr, contains('enrolled build account'));

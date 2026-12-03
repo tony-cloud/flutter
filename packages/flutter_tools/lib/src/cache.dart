@@ -266,6 +266,19 @@ class Cache {
       (_rootOverride != null || flutterRoot != null) &&
       shorebirdArtifactResolver.isManagedAppleInterpreter;
 
+  String? get shorebirdManagedCocoaPodsRoot {
+    if (!shorebirdManagedAppleInterpreter) {
+      return null;
+    }
+    final Directory root = _rootOverride ?? _fileSystem.directory(flutterRoot);
+    final String bin = _fileSystem.path.join(root.path, 'packages', 'flutter_tools', 'bin');
+    shorebirdArtifactResolver.verifyProtectedApplePaths(<String>[
+      _fileSystem.path.join(bin, 'podhelper.rb'),
+      _fileSystem.path.join(bin, 'shorebird_podhelper.rb'),
+    ]);
+    return root.path;
+  }
+
   late final shorebirdArtifactStore = ShorebirdArtifactStore(
     resolver: shorebirdArtifactResolver,
     flutterRoot: _rootOverride ?? _fileSystem.directory(flutterRoot),
@@ -577,7 +590,8 @@ class Cache {
   }
 
   Directory _shorebirdWritableDirectory(String name) {
-    if (shorebirdManagedAppleInterpreter && name != 'state') {
+    final bool managedApple = shorebirdManagedAppleInterpreter;
+    if (managedApple && name != 'state') {
       throwToolExit('The protected Apple installation allocates only build state for writes.');
     }
     final Directory shorebird = getRoot().childDirectory('shorebird');
@@ -587,6 +601,9 @@ class Cache {
         _fileSystem.typeSync(directory.path, followLinks: false) !=
             FileSystemEntityType.directory) {
       throwToolExit('Managed Flutter cache $name is unavailable. Repair the installed SDK.');
+    }
+    if (managedApple) {
+      shorebirdArtifactResolver.verifyProtectedApplePaths(<String>[directory.path]);
     }
     return directory;
   }
