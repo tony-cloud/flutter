@@ -358,14 +358,14 @@ Map<String, Object> _derDictionary(List<_Der> entries, {required bool top}) {
   return result;
 }
 
-List<String> _strings(Object? value, String claim) {
+List<String> _strings(Object? value, String claim, {bool allowDuplicates = false}) {
   if (value is! List<Object> ||
       value.isEmpty ||
       value.any((Object v) => v is! String || v.isEmpty)) {
     _invalid('missing or invalid $claim');
   }
   final List<String> result = value.cast<String>();
-  if (result.toSet().length != result.length) {
+  if (!allowDuplicates && result.toSet().length != result.length) {
     _invalid('duplicate $claim');
   }
   return result;
@@ -485,7 +485,8 @@ String _matchProfile(
   }
   final bool limited = inner.containsKey('ProvisionedDevices');
   if (limited) {
-    _strings(inner['ProvisionedDevices'], 'ProvisionedDevices');
+    // Apple-issued profiles can repeat a device identifier in both signed lists.
+    _strings(inner['ProvisionedDevices'], 'ProvisionedDevices', allowDuplicates: true);
     if (all == true) {
       _invalid('conflicting device restrictions');
     }

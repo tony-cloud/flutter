@@ -215,6 +215,57 @@ void main() {
     }
   });
 
+  test('accepts repeated device identifiers in matching signed device lists', () {
+    final Map<String, Object> claims = _claims()
+      ..['ProvisionedDevices'] = <String>['one', 'two', 'one'];
+    expect(_match(claims), 'ios-device-limited-distribution');
+
+    for (final devices in <List<String>>[
+      <String>['one', 'other', 'one'],
+      <String>['one', 'two'],
+      <String>['one', 'one', 'two'],
+    ]) {
+      final Map<String, Object> outer = _claims()..['ProvisionedDevices'] = devices;
+      expect(
+        () => _match(claims, outer: outer),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            contains('signed XML and DER disagree on ProvisionedDevices'),
+          ),
+        ),
+      );
+    }
+  });
+
+  test('rejects invalid device lists and repeated values in other string lists', () {
+    for (final devices in <Object>[
+      'one',
+      <String>[],
+      <String>['one', ''],
+      <Object>['one', 1],
+    ]) {
+      final Map<String, Object> claims = _claims()..['ProvisionedDevices'] = devices;
+      expect(
+        () => _match(claims),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            contains('missing or invalid ProvisionedDevices'),
+          ),
+        ),
+      );
+    }
+
+    final Map<String, Object> claims = _claims()..['TeamIdentifier'] = <String>[_team, _team];
+    expect(() => _match(claims), throwsFormatException);
+    claims['TeamIdentifier'] = <String>[_team];
+    _ents(claims)['keychain-access-groups'] = <String>['$_prefix.*', '$_prefix.*'];
+    expect(() => _match(claims), throwsFormatException);
+  });
+
   test('refuses contradictory XML, development, duplicate keys and malformed DER', () {
     final Map<String, Object> claims = _claims();
     final Map<String, Object> conflict = _claims()..['ProvisionedDevices'] = <String>['one'];
