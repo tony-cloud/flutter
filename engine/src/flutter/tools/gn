@@ -553,6 +553,13 @@ def to_gn_args(args):
       gn_args['use_ios_simulator'] = False
     gn_args['ios_use_simulator'] = gn_args['use_ios_simulator']
     gn_args.update(setup_apple_sdks())
+    if args.mac_sdk_path is not None:
+      toolchain = gn_args.get('mac_host_toolchain_path')
+      if not toolchain:
+        raise Exception('--mac-sdk-path requires the synced Xcode toolchain.')
+      gn_args['mac_sdk_path'] = args.mac_sdk_path
+      # The external SDK has no Xcode toolchain beside it for Swift to discover.
+      gn_args['swift_toolchain_path'] = toolchain
 
   # Make the Dart VM include a simulator, even though it is generating arm64
   # code on an arm64 device, so that it can fall back to interpreting the arm64
@@ -969,6 +976,7 @@ def parse_args(args):
   parser.add_argument('--ios', dest='target_os', action='store_const', const='ios')
   parser.add_argument('--mac', dest='target_os', action='store_const', const='mac')
   parser.add_argument('--mac-cpu', type=str, choices=['x64', 'arm64'], default='x64')
+  parser.add_argument('--mac-sdk-path', help='Absolute path to the SDK for a macOS build.')
   parser.add_argument('--simulator', action='store_true', default=False)
   parser.add_argument('--linux', dest='target_os', action='store_const', const='linux')
   parser.add_argument('--fuchsia', dest='target_os', action='store_const', const='fuchsia')
@@ -1305,6 +1313,14 @@ def parse_args(args):
 
 def validate_args(args):
   valid = True
+  if args.mac_sdk_path is not None:
+    if get_host_os() != 'mac' or args.target_os not in (None, 'mac') or args.web:
+      print('--mac-sdk-path requires a macOS host and target.')
+      valid = False
+    elif not re.fullmatch(r'/[A-Za-z0-9+/=:._-]+', args.mac_sdk_path):
+      print('--mac-sdk-path requires an absolute path without spaces or special characters.')
+      valid = False
+
   if args.simulator:
     if args.mac_cpu != 'x64':
       print(

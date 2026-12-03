@@ -5,6 +5,7 @@
 import imp
 import os
 import unittest
+from unittest import mock
 
 SKY_TOOLS = os.path.dirname(os.path.abspath(__file__))
 gn = imp.load_source('gn', os.path.join(SKY_TOOLS, 'gn'))
@@ -40,6 +41,37 @@ class GNTestCase(unittest.TestCase):
         self._gn_args(['--ios', '--simulator', '--simulator-cpu', 'x64'])['target_cpu'], 'x64'
     )
     self.assertEqual(self._gn_args(['--ios'])['target_cpu'], 'arm64')
+
+  def test_mac_sdk_path_preserves_the_discovered_xcode_toolchain(self):
+    sdk = '/Library/Developer/CommandLineTools/SDKs/MacOSX14.0.sdk'
+    apple_args = {
+        'mac_sdk_path': '/prebuilts/SDKs/MacOSX27.0.sdk',
+        'mac_platform_path': '/prebuilts/Platforms/MacOSX.platform',
+        'mac_host_toolchain_path': '/prebuilts/SDKs/XcodeDefault.xctoolchain',
+        'mac_deployment_target': '12.0.0',
+    }
+    with mock.patch.multiple(
+        gn,
+        get_host_os=mock.Mock(return_value='mac'),
+        setup_git_versions=mock.Mock(return_value={'dart_version': 'a' * 40}),
+        setup_rbe=mock.Mock(return_value={}),
+        setup_apple_sdks=mock.Mock(return_value=apple_args),
+    ):
+      options = ['--mac', '--mac-cpu=arm64', '--no-prebuilt-dart-sdk']
+      default = self._gn_args(options)
+      override = self._gn_args(options + ['--mac-sdk-path=' + sdk])
+
+    self.assertEqual(override, {
+        **default,
+        'mac_sdk_path': sdk,
+        'swift_toolchain_path': apple_args['mac_host_toolchain_path'],
+    })
+    self.assertEqual(default['mac_sdk_path'], apple_args['mac_sdk_path'])
+    self.assertNotIn('swift_toolchain_path', default)
+    self.assertEqual(
+        [arg for arg in gn.to_command_line(override) if arg.startswith('mac_sdk_path=')],
+        ['mac_sdk_path="' + sdk + '"'],
+    )
 
   def test_cannot_use_android_and_enable_unittests(self):
     with self.assertRaises(Exception):
