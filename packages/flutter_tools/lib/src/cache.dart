@@ -262,6 +262,10 @@ class Cache {
     warn: (String message) => _logger.printWarning(message),
   );
 
+  bool get shorebirdManagedAppleInterpreter =>
+      (_rootOverride != null || flutterRoot != null) &&
+      shorebirdArtifactResolver.isManagedAppleInterpreter;
+
   late final shorebirdArtifactStore = ShorebirdArtifactStore(
     resolver: shorebirdArtifactResolver,
     flutterRoot: _rootOverride ?? _fileSystem.directory(flutterRoot),
@@ -416,11 +420,22 @@ class Cache {
   }
 
   Future<void> verifyShorebirdHostEngine() async {
+    if (shorebirdManagedAppleInterpreter) {
+      _verifyImmutableAppleArtifacts();
+      return;
+    }
     if (shorebirdArtifactResolver.isHardened) {
       await _installHardenedEngineArtifacts(<DevelopmentArtifact>{
         DevelopmentArtifact.universal,
       }, offline: shorebirdArtifactResolver.offlineByDefault);
     }
+  }
+
+  void _verifyImmutableAppleArtifacts() {
+    if (context.get<Artifacts>()?.localEngineInfo != null) {
+      throwToolExit('The protected Apple installation requires its pinned engine.');
+    }
+    shorebirdArtifactStore.verifyAppleInstallation();
   }
 
   Future<Iterable<Uri>?> shorebirdDoctorArtifacts() async {
@@ -562,6 +577,9 @@ class Cache {
   }
 
   Directory _shorebirdWritableDirectory(String name) {
+    if (shorebirdManagedAppleInterpreter && name != 'state') {
+      throwToolExit('The protected Apple installation allocates only build state for writes.');
+    }
     final Directory shorebird = getRoot().childDirectory('shorebird');
     final Directory directory = shorebird.childDirectory(name);
     if (_fileSystem.typeSync(shorebird.path, followLinks: false) !=
@@ -574,9 +592,14 @@ class Cache {
   }
 
   /// Allocated writable parent for temporary build projects used by precache.
-  Directory get workingDirectory => shorebirdArtifactResolver.isManagedInstallation
-      ? _shorebirdWritableDirectory('working')
-      : getRoot();
+  Directory get workingDirectory {
+    if (shorebirdManagedAppleInterpreter) {
+      return _shorebirdWritableDirectory('state');
+    }
+    return shorebirdArtifactResolver.isManagedInstallation
+        ? _shorebirdWritableDirectory('working')
+        : getRoot();
+  }
 
   File _managedStateFile(String name) {
     final File file = _shorebirdWritableDirectory('state').childFile(name);
@@ -884,7 +907,9 @@ class Cache {
   }
 
   /// Return the top-level directory for artifact downloads.
-  Directory getDownloadDir() => getCacheDir('downloads');
+  Directory getDownloadDir() => shorebirdManagedAppleInterpreter
+      ? _shorebirdWritableDirectory('state')
+      : getCacheDir('downloads');
 
   /// Return the top-level mutable directory in the cache; this is `bin/cache/artifacts`.
   Directory getCacheArtifacts() => getCacheDir('artifacts');
@@ -1051,6 +1076,20 @@ class Cache {
 
   /// Update the cache to contain all `requiredArtifacts`.
   Future<void> updateAll(Set<DevelopmentArtifact> requiredArtifacts, {bool offline = false}) async {
+    if (shorebirdManagedAppleInterpreter) {
+      const supported = <DevelopmentArtifact>{
+        DevelopmentArtifact.universal,
+        DevelopmentArtifact.informative,
+        DevelopmentArtifact.macOS,
+      };
+      if (!supported.containsAll(requiredArtifacts) ||
+          includeAllPlatforms ||
+          useUnsignedMacBinaries) {
+        throwToolExit('The protected Apple installation supplies the macOS release toolchain.');
+      }
+      _verifyImmutableAppleArtifacts();
+      return;
+    }
     if (!_lockEnabled) {
       return;
     }

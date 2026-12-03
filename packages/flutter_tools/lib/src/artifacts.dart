@@ -15,6 +15,7 @@ import 'base/utils.dart';
 import 'build_info.dart';
 import 'cache.dart';
 import 'globals.dart' as globals;
+import 'shorebird/shorebird_artifact_store.dart';
 
 //////////////////////////////////////////////////////////////////////
 //                                                                  //
@@ -369,6 +370,9 @@ class CachedArtifacts implements Artifacts {
   final Platform _platform;
   final Cache _cache;
   final OperatingSystemUtils _operatingSystemUtils;
+
+  ShorebirdArtifactStore? get shorebirdManagedAppleStore =>
+      _cache.shorebirdManagedAppleInterpreter ? _cache.shorebirdArtifactStore : null;
 
   @override
   LocalEngineInfo? get localEngineInfo => null;

@@ -55,6 +55,43 @@ void main() {
 
     group('run', () {
       testUsingContext(
+        'managed Apple assemble refuses Xcode local engine settings before cache work',
+        () async {
+          final verificationCache = globals.cache as _AppleVerificationCache;
+          fileSystem.file('$_kFlutterRoot/bin/cache/shorebird/state/cli-precache.stamp')
+            ..createSync(recursive: true)
+            ..writeAsStringSync('forged');
+          final CommandRunner<void> runner = createTestCommandRunner(
+            DummyFlutterCommand(name: 'assemble'),
+          );
+          for (final args in <List<String>>[
+            <String>['--local-engine-src-path=/external', '--local-engine=host', 'assemble'],
+            <String>['--local-engine-host=external', 'assemble'],
+          ]) {
+            await expectLater(
+              runner.run(args),
+              throwsToolExit(message: 'requires its pinned engine'),
+            );
+          }
+          platform.environment['LOCAL_ENGINE'] = 'external';
+          await expectLater(
+            runner.run(<String>['assemble']),
+            throwsToolExit(message: 'requires its pinned engine'),
+          );
+          expect(verificationCache.updates, isEmpty);
+        },
+        overrides: <Type, Generator>{
+          Cache: _AppleVerificationCache.new,
+          FileSystem: () => fileSystem,
+          ProcessManager: () => FakeProcessManager.any(),
+          Platform: () => platform,
+          FlutterVersion: () => FakeFlutterVersion(),
+          BotDetector: () => const FakeBotDetector(false),
+          OutputPreferences: () => OutputPreferences.test(),
+        },
+      );
+
+      testUsingContext(
         'Shorebird verification skips artifact and version updates',
         () async {
           final verificationCache = globals.cache as _VerificationCache;
@@ -442,6 +479,11 @@ class _VerificationCache extends FakeCache {
   Future<void> updateAll(Set<DevelopmentArtifact> requiredArtifacts, {bool offline = false}) async {
     updates.add(requiredArtifacts);
   }
+}
+
+class _AppleVerificationCache extends _VerificationCache {
+  @override
+  bool get shorebirdManagedAppleInterpreter => true;
 }
 
 class FakeFlutterCommand extends FlutterCommand {

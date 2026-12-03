@@ -155,7 +155,7 @@ shorebird_bootstrap_read_lock() {
   local lock="$SB_INTERNAL/shorebird_dart_sdk.pins" line key value a b c d extra
   local seen=' ' assets=' ' schema= version= profile= identity= lineage= scope= count=0
   SB_ENGINE= SB_DART= SB_UPSTREAM= SB_CATALOG= SB_FLAT= SB_ARCHIVE_SHA= SB_ARCHIVE_SIZE=
-  SB_MEMBERS_SHA= SB_MEMBERS_SIZE= SB_LOCAL_SCOPE_SHA=
+  SB_MEMBERS_SHA= SB_MEMBERS_SIZE= SB_LOCAL_SCOPE_SHA= SB_LOCAL_SCOPE=
   [[ -f "$lock" ]] || shorebird_bootstrap_error 'The installed SDK pins are missing.'
   [[ "$(wc -c < "$lock" | tr -d '[:space:]')" == \
     "$(LC_ALL=C tr -d '\000' < "$lock" | wc -c | tr -d '[:space:]')" ]] ||
@@ -190,7 +190,7 @@ shorebird_bootstrap_read_lock() {
       security_profile) profile="$value" ;;
       toolchain_id) identity="$value" ;;
       diversification_profile_id) lineage="$value" ;;
-      local_scope) scope="$value" ;;
+      local_scope) scope="$value"; SB_LOCAL_SCOPE="$value" ;;
       local_scope_sha256) SB_LOCAL_SCOPE_SHA="$value" ;;
       base_url) SB_FLAT="$(shorebird_bootstrap_base "$value")" ||
         shorebird_bootstrap_error 'Invalid immutable SDK release base.' ;;
@@ -206,7 +206,9 @@ shorebird_bootstrap_read_lock() {
     2) [[ "$count" == 6 && -z "$scope$SB_LOCAL_SCOPE_SHA" ]] ||
         shorebird_bootstrap_error 'SDK lock v2 requires all six host pins.' ;;
     3) [[ "$count" == 1 && "$SB_HOST" == darwin-arm64 && "$(/usr/bin/uname -m)" == arm64 &&
-          "$SB_PROFILE" == hardened && "$scope" == darwin-arm64-android-arm64-native-runtime &&
+          "$SB_PROFILE" == hardened &&
+          ( "$scope" == darwin-arm64-android-arm64-native-runtime ||
+            "$scope" == darwin-arm64-macos-arm64-interpreter-full ) &&
           "$SB_LOCAL_SCOPE_SHA" =~ ^[0-9a-f]{64}$ && -z "$SB_FLAT" ]] ||
         shorebird_bootstrap_error 'SDK lock v3 requires the protected native Darwin arm64 P4 scope.' ;;
     *) shorebird_bootstrap_error 'Unsupported installed SDK lock version.' ;;
@@ -227,7 +229,17 @@ shorebird_bootstrap_verify_installation() {
   local args=()
   if [[ -n "$SB_LOCAL_SCOPE_SHA" ]]; then
     args=("$SB_LOCAL_SCOPE_SHA" "$SB_TOOLCHAIN" "$SB_CATALOG" "$SB_ENGINE" "$SB_UPSTREAM" "$SB_DART"
-      "$SB_RELEASE_ROOT" "$SB_FLOOR" "$SB_ARCHIVE_SHA" "$SB_ARCHIVE_SIZE" "$SB_MEMBERS_SHA" "$SB_MEMBERS_SIZE")
+      "$SB_RELEASE_ROOT" "$SB_FLOOR" "$SB_ARCHIVE_SHA" "$SB_ARCHIVE_SIZE" "$SB_MEMBERS_SHA" "$SB_MEMBERS_SIZE"
+      "$SB_LOCAL_SCOPE")
+  fi
+  if [[ "$SB_LOCAL_SCOPE" == darwin-arm64-macos-arm64-interpreter-full ]]; then
+    [[ -z "${FLUTTER_TOOL_ARGS:-}${DART_VM_OPTIONS:-}" ]] ||
+      shorebird_bootstrap_error 'The protected Apple toolchain uses its installed Dart and Flutter tool inputs.'
+    export SHOREBIRD_ARTIFACT_OFFLINE=1
+    /usr/bin/env -i LC_ALL=C \
+      /usr/bin/perl "$SB_INTERNAL/shorebird_sdk_members.pl" "$root" "${args[@]}" ||
+      shorebird_bootstrap_error 'Apple toolchain verification failed. Select the protected installation and enrolled build account.'
+    return
   fi
   perl "$SB_INTERNAL/shorebird_sdk_members.pl" "$root" ${args[@]+"${args[@]}"} ||
     shorebird_bootstrap_error 'Installed toolchain verification failed. Repair it with the authenticated installer.'

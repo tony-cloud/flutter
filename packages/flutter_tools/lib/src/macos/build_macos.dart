@@ -92,14 +92,26 @@ Future<void> buildMacOS({
   List<DarwinArch>? darwinArchitectures,
 }) async {
   // Shorebird: preserve the requested architecture set, including no selection.
-  if (shorebirdUsesFullReplacement(
+  final bool fullReplacement = shorebirdUsesFullReplacement(
     globals.fs,
     'macos',
     projectDirectory: flutterProject.directory,
-  )) {
-    shorebirdValidateMacOSReplacementArchitectures(darwinArchitectures ?? <DarwinArch>[]);
+  );
+  final bool managedApple = globals.cache.shorebirdManagedAppleInterpreter;
+  if (managedApple && (!fullReplacement || globals.artifacts?.localEngineInfo != null)) {
+    throwToolExit(
+      'The protected macOS interpreter installation requires full replacement and its pinned engine.',
+    );
+  }
+  if (fullReplacement) {
+    final String arch = shorebirdValidateMacOSReplacementArchitectures(
+      darwinArchitectures ?? <DarwinArch>[],
+    );
     if (!buildInfo.isRelease) {
       throwToolExit('Full replacement requires a PRODUCT release build');
+    }
+    if (managedApple && arch != 'arm64') {
+      throwToolExit('The protected macOS interpreter installation requires explicit darwin-arm64.');
     }
   }
   if (globals.xcodeProjectInterpreter?.isInstalled != true) {

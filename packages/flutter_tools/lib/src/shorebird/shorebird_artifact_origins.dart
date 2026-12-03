@@ -214,6 +214,31 @@ class ShorebirdArtifactResolver {
 
   bool get isManagedInstallation => shorebirdIsManagedInstallation(_fileSystem, _flutterRoot);
 
+  bool get isManagedAppleInterpreter {
+    if (!isManagedInstallation) {
+      return false;
+    }
+    final File lock = _internal.childFile('shorebird_dart_sdk.pins');
+    final File authority = _internal.parent.parent.parent
+        .childDirectory('.shorebird-install')
+        .childFile('cache-authority.json');
+    final bool appleLock =
+        lock.existsSync() &&
+        lock.lengthSync() <= 16 * 1024 &&
+        lock.readAsLinesSync().contains('local_scope $shorebirdAppleInterpreterScope');
+    final bool appleAuthority =
+        authority.existsSync() &&
+        authority.lengthSync() <= 1024 &&
+        authority.readAsStringSync().contains('"layout":"shorebird-apple-immutable-v1"');
+    if (!appleLock && !appleAuthority) {
+      return false;
+    }
+    if (!pins.appleInterpreter) {
+      throw ShorebirdOriginException('The protected Apple authority requires its installed scope.');
+    }
+    return true;
+  }
+
   bool get isHardened =>
       isManagedInstallation ||
       _securityProfile == 'hardened' ||
@@ -239,6 +264,7 @@ class ShorebirdArtifactResolver {
   }
 
   bool get offlineByDefault =>
+      isManagedAppleInterpreter ||
       const <String>{'1', 'true'}.contains(_environment['SHOREBIRD_ARTIFACT_OFFLINE']);
 
   late final ShorebirdArtifactPins pins = ShorebirdArtifactPins.load(
@@ -309,6 +335,54 @@ class ShorebirdArtifactResolver {
     return route;
   }
 
+  ShorebirdArtifactCatalog _verifyPinnedCatalog(List<int> bytes, List<int>? signature) {
+    final File trust = _internal.childFile('shorebird_artifact_trust.json');
+    final ShorebirdReleaseTrust releaseTrust = pins.releaseTrust();
+    final ShorebirdArtifactCatalog result = verifyShorebirdArtifactCatalog(
+      catalogBytes: bytes,
+      signatureBytes: signature,
+      trustBytes: trust.readAsBytesSync(),
+      securityProfile: pins.profile,
+      engineRevision: pins.engineRevision,
+      releaseTrust: releaseTrust,
+      diversificationProfileId: pins.lineage,
+      expectedToolchainId: pins.toolchainId,
+      expectedCatalogSha256: pins.catalogSha256,
+      expectedUpstreamEngineRevision: pins.upstreamEngineRevision,
+    ).$1;
+    pins.checkSdk(result);
+    if (isManagedInstallation &&
+        !result.artifacts.keys.toSet().containsAll(shorebirdBootstrapRoutes)) {
+      throw ShorebirdOriginException(
+        'The managed toolchain catalog lacks its signed source or package archive.',
+      );
+    }
+    return result;
+  }
+
+  ShorebirdArtifactCatalog _readPinnedPair(File catalog) {
+    final File signature = _fileSystem.file('${catalog.path}.sig');
+    if (!catalog.existsSync() ||
+        !signature.existsSync() ||
+        catalog.lengthSync() > 8 * 1024 * 1024 ||
+        signature.lengthSync() > 16 * 1024) {
+      throw ShorebirdOriginException(
+        'Missing or oversized signed catalog pair at ${catalog.path}.',
+      );
+    }
+    return _verifyPinnedCatalog(catalog.readAsBytesSync(), signature.readAsBytesSync());
+  }
+
+  // Assemble can run in a separate process from the original Flutter build.
+  late final ShorebirdArtifactCatalog protectedAppleCatalog = _readProtectedAppleCatalog();
+
+  ShorebirdArtifactCatalog _readProtectedAppleCatalog() {
+    if (!isManagedAppleInterpreter) {
+      throw ShorebirdOriginException('Select the protected macOS ARM64 interpreter installation.');
+    }
+    return _readPinnedPair(_internal.childFile(kShorebirdPinnedCatalogFileName));
+  }
+
   Future<ShorebirdArtifactCatalog> _loadPinnedCatalog(
     ShorebirdFetch fetch, {
     required bool offline,
@@ -316,52 +390,18 @@ class ShorebirdArtifactResolver {
     if (origins.mode != ShorebirdOriginMode.split) {
       throw ShorebirdOriginException('Hardened Flutter requires split artifact origins.');
     }
-    final File trust = _internal.childFile('shorebird_artifact_trust.json');
-    final ShorebirdReleaseTrust releaseTrust = pins.releaseTrust();
-    ShorebirdArtifactCatalog verify(List<int> bytes, List<int>? signature) {
-      final ShorebirdArtifactCatalog result = verifyShorebirdArtifactCatalog(
-        catalogBytes: bytes,
-        signatureBytes: signature,
-        trustBytes: trust.readAsBytesSync(),
-        securityProfile: pins.profile,
-        engineRevision: pins.engineRevision,
-        releaseTrust: releaseTrust,
-        diversificationProfileId: pins.lineage,
-        expectedToolchainId: pins.toolchainId,
-        expectedCatalogSha256: pins.catalogSha256,
-        expectedUpstreamEngineRevision: pins.upstreamEngineRevision,
-      ).$1;
-      pins.checkSdk(result);
-      if (isManagedInstallation &&
-          !result.artifacts.keys.toSet().containsAll(shorebirdBootstrapRoutes)) {
-        throw ShorebirdOriginException(
-          'The managed toolchain catalog lacks its signed source or package archive.',
-        );
-      }
-      return result;
-    }
-
-    ShorebirdArtifactCatalog readPair(File catalog) {
-      final File signature = _fileSystem.file('${catalog.path}.sig');
-      if (!catalog.existsSync() ||
-          !signature.existsSync() ||
-          catalog.lengthSync() > 8 * 1024 * 1024 ||
-          signature.lengthSync() > 16 * 1024) {
-        throw ShorebirdOriginException(
-          'Missing or oversized signed catalog pair at ${catalog.path}.',
-        );
-      }
-      return verify(catalog.readAsBytesSync(), signature.readAsBytesSync());
+    if (isManagedAppleInterpreter) {
+      return protectedAppleCatalog;
     }
 
     final String? explicit = _environment['SHOREBIRD_ARTIFACT_CATALOG'];
     if (explicit != null) {
-      return readPair(_fileSystem.file(explicit));
+      return _readPinnedPair(_fileSystem.file(explicit));
     }
     final File installed = _internal.childFile(kShorebirdPinnedCatalogFileName);
     if (installed.existsSync() ||
         _internal.childFile('$kShorebirdPinnedCatalogFileName.sig').existsSync()) {
-      return readPair(installed);
+      return _readPinnedPair(installed);
     }
 
     final Directory cache = _fileSystem.directory(
@@ -378,7 +418,7 @@ class ShorebirdArtifactResolver {
     _ensureCatalogDirectory(cache.parent);
     final FileSystemEntityType cacheType = _fileSystem.typeSync(cache.path, followLinks: false);
     if (cacheType == FileSystemEntityType.directory) {
-      return readPair(cache.childFile(kShorebirdPinnedCatalogFileName));
+      return _readPinnedPair(cache.childFile(kShorebirdPinnedCatalogFileName));
     }
     if (cacheType != FileSystemEntityType.notFound) {
       throw ShorebirdOriginException('Invalid catalog cache directory ${cache.path}.');
@@ -394,7 +434,7 @@ class ShorebirdArtifactResolver {
       throw ShorebirdOriginException('The pinned toolchain catalog is missing at $url.');
     }
     final List<int>? signature = await fetch(Uri.parse('$url.sig'));
-    final ShorebirdArtifactCatalog result = verify(bytes, signature);
+    final ShorebirdArtifactCatalog result = _verifyPinnedCatalog(bytes, signature);
     final Directory stage = cache.parent.createTempSync('.catalog-');
     try {
       stage.childFile(kShorebirdPinnedCatalogFileName).writeAsBytesSync(bytes, flush: true);
@@ -407,7 +447,7 @@ class ShorebirdArtifactResolver {
         if (!cache.existsSync()) {
           rethrow;
         }
-        return readPair(cache.childFile(kShorebirdPinnedCatalogFileName));
+        return _readPinnedPair(cache.childFile(kShorebirdPinnedCatalogFileName));
       }
     } finally {
       if (stage.existsSync()) {
@@ -436,6 +476,11 @@ class ShorebirdArtifactResolver {
     String? host,
     String? target,
   }) {
+    if (route == shorebirdAppleInterpreterRoute && !isManagedAppleInterpreter) {
+      throw ShorebirdOriginException(
+        'The macOS full interpreter archive requires the protected local P4 scope.',
+      );
+    }
     final ShorebirdCatalogArtifact? artifact = catalog.artifacts[route];
     if (artifact != null) {
       if ((host != null && artifact.host != 'any' && artifact.host != host) ||
@@ -463,6 +508,9 @@ class ShorebirdArtifactResolver {
         size: artifact.size,
         members: artifact.members,
       );
+    }
+    if (isManagedAppleInterpreter) {
+      throw ShorebirdOriginException('No installed Apple artifact route $route.');
     }
     if (shorebirdKnownOfficialArtifact(route)) {
       return ShorebirdResolvedDownload(

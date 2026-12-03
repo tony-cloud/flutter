@@ -9,10 +9,15 @@ import 'package:flutter_tools/src/base/logger.dart';
 import 'package:flutter_tools/src/base/platform.dart';
 import 'package:flutter_tools/src/build_info.dart';
 import 'package:flutter_tools/src/build_system/build_system.dart';
+import 'package:flutter_tools/src/cache.dart';
+import 'package:flutter_tools/src/compile.dart';
+import 'package:flutter_tools/src/shorebird/shorebird_artifact_store.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_replacement_host.dart';
+import 'package:package_config/package_config.dart';
 
 import '../../src/common.dart';
-import '../../src/fake_process_manager.dart';
+import '../../src/context.dart';
+import '../../src/fakes.dart';
 import '../../src/shorebird_replacement.dart';
 
 const _releaseArgs = '''
@@ -26,7 +31,126 @@ use_ios_simulator = false
 ios_use_simulator = false
 ''';
 
+class _ManagedStore implements ShorebirdArtifactStore {
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _ManagedCache extends FakeCache {
+  @override
+  bool get shorebirdManagedAppleInterpreter => true;
+}
+
+class _ManagedArtifacts implements CachedArtifacts {
+  @override
+  final shorebirdManagedAppleStore = _ManagedStore();
+
+  @override
+  LocalEngineInfo? get localEngineInfo => null;
+
+  @override
+  String getArtifactPath(
+    Artifact artifact, {
+    TargetPlatform? platform,
+    BuildMode? mode,
+    EnvironmentType? environmentType,
+  }) {
+    expect(artifact, Artifact.flutterPatchedSdkPath);
+    expect(mode, BuildMode.release);
+    return '/managed-product';
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 void main() {
+  testUsingContext('managed compiler authority cannot be bypassed by alternate Artifacts', () {
+    final fs = MemoryFileSystem.test();
+    fs.file('/engine/release/args.gn')
+      ..createSync(recursive: true)
+      ..writeAsStringSync(shorebirdMacOSReplacementArgs);
+    for (final artifacts in <Artifacts>[
+      Artifacts.testLocalEngine(localEngine: '/engine/release', localEngineHost: '/engine/host'),
+      Artifacts.test(),
+    ]) {
+      expect(
+        () => shorebirdReplacementSdkRoot(artifacts, fs, targetOS: 'macos'),
+        throwsA(
+          isA<FormatException>().having(
+            (FormatException error) => error.message,
+            'message',
+            contains('pinned ARM64 compiler inputs'),
+          ),
+        ),
+      );
+    }
+  }, overrides: <Type, Generator>{Cache: _ManagedCache.new});
+
+  testUsingContext('managed macOS kernel compilation refuses foreign compiler inputs', () async {
+    final fs = MemoryFileSystem.test();
+    final Directory project = fs.directory('/project')..createSync();
+    project.childFile('shorebird.yaml').writeAsStringSync('''
+aot_patch_runtime_mode: dart-bytecode-interpreter
+aot_patch_full_replacement: true
+''');
+    fs.file('/managed-product/platform_strong.dill')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('compatible kernel bytes');
+    fs.file('/managed-product/platform_strong.dill').copySync('/foreign.dill');
+    final artifacts = _ManagedArtifacts();
+    final compiler = KernelCompiler(
+      fileSystem: fs,
+      logger: BufferLogger.test(),
+      processManager: FakeProcessManager.empty(),
+      artifacts: artifacts,
+      fileSystemRoots: <String>[],
+      projectDirectory: project,
+    );
+    Future<CompilerOutput?> compile({String? starter, String? dill, List<String>? extra}) =>
+        compiler.compile(
+          sdkRoot: '/managed-product',
+          packagesPath: null,
+          buildMode: BuildMode.release,
+          trackWidgetCreation: false,
+          dartDefines: <String>[],
+          packageConfig: PackageConfig.empty,
+          aot: true,
+          targetOS: 'macos',
+          frontendServerStarterPath: starter,
+          platformDill: dill,
+          extraFrontEndOptions: extra,
+        );
+    final Matcher expected = throwsA(
+      isA<FormatException>().having(
+        (FormatException error) => error.message,
+        'message',
+        contains('requires its pinned'),
+      ),
+    );
+    await expectLater(compile(starter: '/custom_starter.dart'), expected);
+    await expectLater(compile(dill: '/foreign.dill'), expected);
+    for (final options in <List<String>>[
+      <String>['--platform=/foreign.dill'],
+      <String>['--platform', '/foreign.dill'],
+      <String>['--sdk-root=/foreign'],
+      <String>['--sdk-root', '/foreign'],
+      <String>['--filesystem-root=/foreign'],
+      <String>['--filesystem-scheme', 'file'],
+    ]) {
+      await expectLater(compile(extra: options), expected);
+    }
+    shorebirdValidateManagedAppleCompilerInputs(
+      artifacts,
+      fs,
+      targetOS: 'darwin',
+      targetArch: 'arm64',
+      starterPath: '',
+      platformDill: '/managed-product/platform_strong.dill',
+      extraOptions: <String>['--verbosity=error'],
+    );
+  });
+
   testWithoutContext('host ABI uses the agreed length-prefixed descriptor', () {
     expect(
       shorebirdReplacementHostAbi(
@@ -63,7 +187,7 @@ void main() {
     );
   });
 
-  testWithoutContext('macOS requires verified local release interpreter args', () {
+  testUsingContext('macOS requires verified local release interpreter args', () {
     final fileSystem = MemoryFileSystem.test();
     expect(
       () => shorebirdReplacementSdkRoot(Artifacts.test(), fileSystem, targetOS: 'macos'),
@@ -121,7 +245,7 @@ void main() {
     }
   });
 
-  testWithoutContext('macOS x64 binds exact local SDK, compiler and architecture stamp', () {
+  testUsingContext('macOS x64 binds exact local SDK, compiler and architecture stamp', () {
     final fileSystem = MemoryFileSystem.test();
     final artifacts = Artifacts.testLocalEngine(
       localEngine: '/engine/macos_release_x64',

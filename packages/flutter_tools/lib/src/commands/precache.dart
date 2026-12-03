@@ -35,6 +35,7 @@ class PrecacheCommand extends FlutterCommand {
       negatable: false,
       help: 'Force re-downloading of artifacts.',
     );
+    argParser.addFlag('offline', negatable: false, help: 'Use installed artifacts only.');
     argParser.addFlag(
       'android',
       help: 'Precache artifacts for Android development.',
@@ -156,6 +157,9 @@ class PrecacheCommand extends FlutterCommand {
 
   @override
   Future<FlutterCommandResult> runCommand() async {
+    if (_cache.shorebirdManagedAppleInterpreter && boolArg('force')) {
+      throwToolExit('Repair the protected Apple SDK with the authenticated installer.');
+    }
     // Re-lock the cache.
     if (_platform.environment['FLUTTER_ALREADY_LOCKED'] != 'true') {
       await _cache.lock();
@@ -193,7 +197,7 @@ class PrecacheCommand extends FlutterCommand {
       }
     }
     if (!await _cache.isUpToDate()) {
-      await _cache.updateAll(requiredArtifacts);
+      await _cache.updateAll(requiredArtifacts, offline: boolArg('offline'));
     } else {
       _logger.printStatus('Already up-to-date.');
     }

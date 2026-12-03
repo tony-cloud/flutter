@@ -11,10 +11,57 @@ use JSON::PP;
 sub fail { die "Shorebird installed members: $_[0]\n"; }
 my ($root, @scope_pins) = @ARGV;
 my $manifest = '.shorebird-install/members.tsv';
+my $apple_kind = 'darwin-arm64-macos-arm64-interpreter-full';
+if (@scope_pins == 1 && $scope_pins[0] eq '--apple') {
+    # Direct consumers derive the same inputs as the public bootstrap launcher.
+    my $internal = "$root/flutter/bin/internal";
+    -s "$internal/shorebird_dart_sdk.pins" && -s _ <= 16384 &&
+        -s "$internal/toolchain_security.json" && -s _ <= 16384 or fail('Missing or oversized Apple pins.');
+    open my $lock, '<:raw', "$internal/shorebird_dart_sdk.pins" or fail('Missing Apple SDK lock.');
+    my (%fields, @sdk);
+    while (my $line = <$lock>) {
+        next if $line =~ /\A(?:#.*|\s*)\n?\z/;
+        if ($line =~ /\Aasset dart-sdk-darwin-arm64\.zip ([a-f0-9]{64}) ([1-9][0-9]*) ([a-f0-9]{64}) ([1-9][0-9]*)\n\z/) {
+            @sdk == 0 or fail('Duplicate Apple SDK archive pin.');
+            @sdk = ($1, $2, $3, $4);
+        } else {
+            $line =~ /\A([a-z0-9_]+) ([^\s]+)\n\z/ && !exists $fields{$1} or fail('Invalid Apple SDK lock.');
+            $fields{$1} = $2;
+        }
+    }
+    close $lock;
+    my @keys = qw(schema contract_version engine_revision dart_sdk_revision upstream_engine_revision catalog_sha256
+        toolchain_id security_profile diversification_profile_id local_scope local_scope_sha256);
+    @sdk == 4 && keys(%fields) == @keys && !grep { !exists $fields{$_} } @keys
+        or fail('Incomplete Apple SDK lock.');
+    $fields{schema} eq 'open-shorebird.dart-sdk-lock' && $fields{contract_version} eq '3' &&
+        $fields{local_scope} eq $apple_kind && $fields{security_profile} eq 'hardened' &&
+        $fields{diversification_profile_id} eq 'none' or fail('Invalid Apple SDK lock scope.');
+    open my $config, '<:raw', "$internal/toolchain_security.json" or fail('Missing Apple toolchain descriptor.');
+    my $text = do { local $/; <$config> };
+    close $config;
+    my $descriptor = JSON::PP->new->utf8(1)->decode($text);
+    ref($descriptor) eq 'HASH' && $descriptor->{schema} eq 'open-shorebird.toolchain-security' &&
+        $descriptor->{contract_version} == 2 && $descriptor->{security_profile} eq 'hardened' &&
+        !$descriptor->{development_exceptions} && $descriptor->{toolchain_id} eq $fields{toolchain_id} &&
+        $descriptor->{release_root} =~ /\A[A-Za-z0-9+\/=]+\z/ &&
+        $descriptor->{min_delegations_version} =~ /\A[1-9][0-9]*\z/ or fail('Invalid Apple toolchain descriptor.');
+    @scope_pins = (@fields{qw(local_scope_sha256 toolchain_id catalog_sha256 engine_revision upstream_engine_revision dart_sdk_revision)},
+        @$descriptor{qw(release_root min_delegations_version)}, @sdk, $apple_kind);
+}
+my $apple = @scope_pins == 13 && $scope_pins[-1] eq $apple_kind;
+my $state = 'flutter/bin/cache/shorebird/state';
+if (!$apple && -e "$root/.shorebird-install/cache-authority.json") {
+    open my $authority, '<:raw', "$root/.shorebird-install/cache-authority.json" or fail('Cannot read cache authority.');
+    read $authority, my $hint, 1024;
+    close $authority;
+    $hint !~ /shorebird-apple-immutable-v1/ or fail('Apple cache authority requires the protected Apple SDK lock.');
+}
 my %mutable = map { $_ => 1 } (
     'bin/cache', 'flutter/bin/cache/artifacts',
     'flutter/bin/cache/downloads', 'flutter/bin/cache/shorebird',
 );
+%mutable = ($state => 1) if $apple;
 my $marker = "$root/.shorebird-install";
 -d $marker && !-l $marker && -f "$root/$manifest" && !-l "$root/$manifest"
     or fail('Missing protected member manifest.');
@@ -34,6 +81,53 @@ while (my $line = <$index>) {
 }
 close $index;
 
+my ($apple_owner, $apple_device, $build_uid, @acl_paths, @ancestor_acl_paths);
+if ($apple) {
+    my $authority = '.shorebird-install/cache-authority.json';
+    my $row = $expected{$authority};
+    my @root_info = lstat $root;
+    @root_info && -d _ && !-l _ && ($root_info[2] & 07777) == 0755 or fail('Invalid protected Apple install directory.');
+    $apple_owner = $root_info[4];
+    $apple_device = $root_info[0];
+    $apple_owner == 0 or fail('The protected Apple installation must be owned by root.');
+    my $id = $scope_pins[1];
+    $id =~ /\Asha256:([a-f0-9]{64})\z/ && $root =~ m{/\Q$1\E/darwin-arm64\z}
+        or fail('Invalid protected Apple installation identity.');
+    open my $uname, '-|', '/usr/bin/uname', '-m' or fail('Cannot check Apple process architecture.');
+    my $arch = <$uname>;
+    close $uname && defined($arch) && $arch eq "arm64\n" or fail('Use a native Darwin arm64 process.');
+    for my $name ($manifest, $authority) {
+        my @info = lstat "$root/$name";
+        @info && -f _ && $info[0] == $apple_device && $info[4] == $apple_owner && ($info[2] & 07777) == 0644
+            or fail("Invalid protected Apple metadata $name.");
+    }
+    $row && $row->[0] eq 'F' && $row->[1] <= 1024 or fail('Missing protected Apple cache authority.');
+    open my $file, '<:raw', "$root/$authority" or fail('Cannot read protected Apple cache authority.');
+    my $data = do { local $/; <$file> };
+    close $file;
+    length($data) == $row->[1] && Digest::SHA::sha256_hex($data) eq $row->[2]
+        or fail('Apple cache authority differs from the protected inventory.');
+    $data =~ /\A\{"build_uid":([1-9][0-9]*),"layout":"shorebird-apple-immutable-v1","schema_version":1\}\z/
+        or fail('Invalid Apple cache authority.');
+    $build_uid = $1;
+    $build_uid != $apple_owner && $build_uid == $> && $build_uid == $<
+        or fail('Use the enrolled non-root Apple build account.');
+    my @state_info = lstat "$root/$state";
+    @state_info && -d _ && $state_info[0] == $apple_device && $state_info[4] == $build_uid &&
+        ($state_info[2] & 07777) == 0700
+        or fail('Invalid writable Apple build state.');
+    my $parent = $root;
+    push @acl_paths, $root, "$root/$manifest", "$root/$state";
+    while ($parent =~ s{/[^/]+\z}{}) {
+        my $path = $parent || '/';
+        my @info = lstat $path;
+        @info && -d _ && ($info[4] == 0 || $info[4] == $apple_owner)
+            && (!($info[2] & 0022) || ($info[2] & 01000))
+            or fail('Unprotected ancestor of the Apple managed installation.');
+        push @ancestor_acl_paths, $path;
+    }
+}
+
 for my $path (keys %mutable) {
     -d "$root/$path" && !-l "$root/$path" or fail("Invalid writable destination $path.");
     $directories{$path} = 1;
@@ -51,6 +145,12 @@ find({
         return if $name eq $manifest;
         my @info = lstat $path;
         @info or fail("Cannot inspect $name.");
+        if ($apple) {
+            my $mode = -d _ ? 0755 : $expected{$name} && $expected{$name}->[0] eq 'X' ? 0755 : 0644;
+            $info[0] == $apple_device && $info[4] == $apple_owner && (-l _ || ($info[2] & 07777) == $mode)
+                or fail("Invalid owner or mode of protected Apple member $name.");
+            push @acl_paths, $path unless -l _;
+        }
         if (-d _ && !-l _) {
             $directories{$name} or fail("Unexpected installed directory $name.");
             return;
@@ -78,10 +178,50 @@ find({
 for my $name (keys %expected) {
     $visited{$name} or fail("Missing installed member $name.");
 }
+for my $group ([\@acl_paths, qr/\A\s+\d+: /], [\@ancestor_acl_paths,
+    qr/\A\s+\d+: .*\ballow\b.*\b(?:write\w*|append|delete\w*|add_file|add_subdirectory|chown)\b/]) {
+    my ($paths, $rejected) = @$group;
+    while (@$paths) {
+        my @batch = splice @$paths, 0, 160;
+        open my $acl, '-|', '/bin/ls', '-lde', @batch or fail('Cannot check protected Apple ACLs.');
+        while (my $line = <$acl>) {
+            $line !~ $rejected or fail('Invalid extended ACL on protected Apple paths.');
+        }
+        close $acl or fail('Cannot check protected Apple ACLs.');
+    }
+}
+if ($apple) {
+    for my $dir ('flutter/bin/cache/dart-sdk', 'flutter/bin/cache/artifacts/engine/common',
+        'flutter/bin/cache/artifacts/engine/darwin-x64', 'flutter/bin/cache/artifacts/engine/darwin-x64-release',
+        'flutter/bin/cache/artifacts/material_fonts', 'flutter/bin/cache/pkg/sky_engine',
+        'flutter/bin/cache/pkg/flutter_gpu', 'bin/internal/tools/patch') {
+        $directories{$dir} or fail("Missing protected Apple projection $dir.");
+    }
+    my $sdk = 'flutter/bin/cache/dart-sdk/bin';
+    my $engine = 'flutter/bin/cache/artifacts/engine';
+    my $release = "$engine/darwin-x64-release";
+    my @executables = ('bin/internal/tools/patch/patch', "$sdk/dart", "$sdk/dartaotruntime",
+        "$release/gen_snapshot_arm64", "$release/analyze_snapshot_arm64", "$engine/darwin-x64/font-subset");
+    my @regular = ("$sdk/snapshots/dart2bytecode.dart.snapshot", "$sdk/snapshots/frontend_server_aot.dart.snapshot",
+        "$engine/common/flutter_patched_sdk_product/platform_strong.dill",
+        "$release/FlutterMacOS.xcframework/Info.plist",
+        "$release/FlutterMacOS.xcframework/macos-arm64/FlutterMacOS.framework/Versions/A/FlutterMacOS");
+    for my $name (@executables, @regular) {
+        my $row = $expected{$name};
+        $row && $row->[0] ne 'L' && $row->[1] > 0 or fail("Missing protected Apple member $name.");
+    }
+    for my $name (@executables) {
+        $expected{$name}->[0] eq 'X' or fail("Missing protected Apple executable permission for $name.");
+    }
+}
 
 if (@scope_pins) {
     my ($scope_sha, $id, $catalog_sha, $engine, $upstream, $dart, $release_root, $floor,
-        $sdk_sha, $sdk_size, $index_sha, $index_size) = @scope_pins;
+        $sdk_sha, $sdk_size, $index_sha, $index_size, $scope_kind) = @scope_pins;
+    $scope_kind //= 'darwin-arm64-android-arm64-native-runtime';
+    my $apple = $scope_kind eq 'darwin-arm64-macos-arm64-interpreter-full';
+    $apple || $scope_kind eq 'darwin-arm64-android-arm64-native-runtime'
+        or fail('Unsupported local P4 scope.');
     my $metadata = '.shorebird-install';
     my $owner = (lstat "$root/$manifest")[4];
     for my $path ($root, "$root/$metadata", "$root/$manifest") {
@@ -106,9 +246,9 @@ if (@scope_pins) {
     my $scope = $json->decode($encoded);
     ref($scope) eq 'HASH' && $json->encode($scope) eq $encoded
         or fail('Invalid canonical local P4 scope.');
-    my %fixed = (schema => 'open-shorebird.p4-local-producer-scope', contract_version => 1,
-        scope => 'darwin-arm64-android-arm64-native-runtime', provenance => 'locally-controlled-build',
-        host => 'darwin-arm64', target => 'android-arm64', execution => 'native', security_profile => 'hardened',
+    my %fixed = (schema => 'open-shorebird.p4-local-producer-scope', contract_version => ($apple ? 2 : 1),
+        scope => $scope_kind, provenance => 'locally-controlled-build',
+        host => 'darwin-arm64', target => ($apple ? 'macos-arm64' : 'android-arm64'), execution => 'native', security_profile => 'hardened',
         toolchain_id => $id, catalog_sha256 => $catalog_sha);
     my @digests = qw(selection_sha256 signer_policy_sha256 release_trust_sha256 producer_record_sha256);
     keys(%$scope) == keys(%fixed) + @digests + 1 && exists($scope->{diversification_profile_id})

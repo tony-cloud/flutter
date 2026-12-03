@@ -52,6 +52,24 @@ void main() {
     expect(cache.locked, true);
   });
 
+  testUsingContext('precache --macos --offline selects the immutable Apple closure', () async {
+    cache.shorebirdManagedAppleInterpreter = true;
+    final command = PrecacheCommand(
+      cache: cache,
+      logger: BufferLogger.test(),
+      platform: FakePlatform(operatingSystem: 'macos'),
+      featureFlags: TestFeatureFlags(isMacOSEnabled: true),
+    );
+    await createTestCommandRunner(command).run(<String>['precache', '--macos', '--offline']);
+    expect(cache.offline, isTrue);
+    expect(cache.clearedStampFiles, isFalse);
+    expect(cache.artifacts, <DevelopmentArtifact>{
+      DevelopmentArtifact.universal,
+      DevelopmentArtifact.informative,
+      DevelopmentArtifact.macOS,
+    });
+  });
+
   testUsingContext('precache should not re-entrantly acquire lock', () async {
     final Platform platform = FakePlatform(
       operatingSystem: 'windows',
@@ -534,6 +552,10 @@ class FakeCache extends Fake implements Cache {
   bool clearedStampFiles = false;
   bool locked = false;
   Set<DevelopmentArtifact>? artifacts;
+  bool? offline;
+
+  @override
+  bool shorebirdManagedAppleInterpreter = false;
 
   @override
   Future<void> lock() async {
@@ -551,6 +573,7 @@ class FakeCache extends Fake implements Cache {
   @override
   Future<void> updateAll(Set<DevelopmentArtifact> requiredArtifacts, {bool offline = false}) async {
     artifacts = requiredArtifacts;
+    this.offline = offline;
   }
 
   @override

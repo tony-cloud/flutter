@@ -315,12 +315,21 @@ class KernelCompiler {
       throw const FormatException('Full replacement requires a PRODUCT release AOT build');
     }
     if (fullReplacement) {
+      shorebirdValidateManagedAppleCompilerInputs(
+        _artifacts,
+        _fileSystem,
+        targetOS: targetOS!,
+        targetArch: targetArch,
+        starterPath: frontendServerStarterPath,
+        platformDill: platformDill,
+        extraOptions: extraFrontEndOptions,
+      );
       final inputs = ShorebirdReplacementInputs.read(_fileSystem, _platform.environment);
       ShorebirdReplacementHost.read(
         _fileSystem,
         _artifacts,
         buildMode: buildMode,
-        targetOS: targetOS!,
+        targetOS: targetOS,
         targetArch: targetArch,
         processManager: _processManager,
       ).validate(inputs.hostAbi);

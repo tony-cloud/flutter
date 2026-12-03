@@ -930,4 +930,7 @@ class FakeXcode extends Fake implements Xcode {}
 
 class FakeArtifacts extends Fake implements Artifacts {}
 
-class FakeCache extends Fake implements Cache {}
+class FakeCache extends Fake implements Cache {
+  @override
+  bool get shorebirdManagedAppleInterpreter => false;
+}

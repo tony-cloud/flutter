@@ -3,6 +3,10 @@
 // found in the LICENSE file.
 
 const shorebirdEngineRoute = r'flutter_infra_release/flutter/$engine/';
+const shorebirdAppleInterpreterArchive = 'darwin-arm64-release/shorebird-interpreter-full.zip';
+const shorebirdAppleInterpreterRoute = '$shorebirdEngineRoute$shorebirdAppleInterpreterArchive';
+const shorebirdAppleInterpreterEngine =
+    'FlutterMacOS.xcframework/macos-arm64/FlutterMacOS.framework/Versions/A/FlutterMacOS';
 const shorebirdMavenRoute = 'download.flutter.io/io/flutter/';
 const shorebirdArtifactHosts = <String>{
   'darwin-arm64',
@@ -131,6 +135,9 @@ bool shorebirdValidV4Route(
       if (suffix == 'dart-sdk-$sdkHost.zip') {
         return custom && host == sdkHost && platform == sdkHost;
       }
+    }
+    if (path == shorebirdAppleInterpreterRoute) {
+      return custom && requiredArtifact && host == 'darwin-arm64' && platform == host;
     }
     return true;
   }

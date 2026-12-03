@@ -21,6 +21,7 @@ import 'dart/pub.dart';
 import 'globals.dart' as globals;
 import 'project.dart';
 import 'shorebird/shorebird_artifact_origins.dart';
+import 'shorebird/shorebird_artifact_routes.dart';
 
 /// An implementation of the [Cache] which provides all of Flutter's default artifacts.
 class FlutterCache extends Cache {
@@ -38,7 +39,9 @@ class FlutterCache extends Cache {
     }
     registerArtifact(AndroidGenSnapshotArtifacts(this, platform: platform));
     registerArtifact(AndroidInternalBuildArtifacts(this));
-    if (Cache.flutterRoot != null && shorebirdArtifactResolver.isHardened) {
+    if (Cache.flutterRoot != null &&
+        shorebirdArtifactResolver.isHardened &&
+        !shorebirdManagedAppleInterpreter) {
       registerArtifact(AndroidMavenArtifacts(this, java: () => globals.java, platform: platform));
     }
     registerArtifact(IOSEngineArtifacts(this, platform: platform));
@@ -53,8 +56,10 @@ class FlutterCache extends Cache {
     registerArtifact(MacOSFuchsiaSDKArtifacts(this, platform: platform));
     registerArtifact(FlutterRunnerSDKArtifacts(this, platform: platform));
     registerArtifact(FlutterRunnerDebugSymbols(this, platform: platform));
-    for (final String artifactName in IosUsbArtifacts.artifactNames) {
-      registerArtifact(IosUsbArtifacts(artifactName, this, platform: platform));
+    if (!shorebirdManagedAppleInterpreter) {
+      for (final String artifactName in IosUsbArtifacts.artifactNames) {
+        registerArtifact(IosUsbArtifacts(artifactName, this, platform: platform));
+      }
     }
     registerArtifact(FontSubsetArtifacts(this, platform: platform));
     registerArtifact(
@@ -402,6 +407,11 @@ class MacOSEngineArtifacts extends EngineCachedArtifact {
   @override
   List<List<String>> getBinaryDirs() {
     if (_platform.isMacOS || ignorePlatformFiltering) {
+      if (cache.shorebirdManagedAppleInterpreter) {
+        return const <List<String>>[
+          <String>['darwin-x64-release', shorebirdAppleInterpreterArchive],
+        ];
+      }
       return _macOSDesktopBinaryDirs;
     }
     return const <List<String>>[];

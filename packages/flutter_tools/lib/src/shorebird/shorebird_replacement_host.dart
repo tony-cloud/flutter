@@ -9,9 +9,12 @@ import 'package:crypto/crypto.dart';
 import 'package:process/process.dart';
 
 import '../artifacts.dart';
+import '../base/context.dart';
 import '../base/file_system.dart';
 import '../base/io.dart';
 import '../build_info.dart';
+import '../cache.dart';
+import 'shorebird_artifact_store.dart';
 import 'shorebird_interpreter.dart';
 
 /// Resolves the exact PRODUCT platform consumed by the full-profile compiler.
@@ -23,17 +26,19 @@ String shorebirdReplacementSdkRoot(
 }) {
   targetOS = _targetOS(targetOS);
   _validateArchitecture(targetOS, targetArch);
+  final ShorebirdArtifactStore? managed = targetOS == 'macos'
+      ? _managedAppleStore(artifacts, targetArch)
+      : null;
   final LocalEngineInfo? local = artifacts.localEngineInfo;
   if (local == null) {
-    if (targetOS == 'macos') {
+    if (targetOS == 'macos' && managed == null) {
       throw const FormatException(
-        'macOS full replacement requires a verified local interpreter engine; '
-        'hosted engine capability verification is not yet available',
+        'macOS full replacement requires the protected ARM64 interpreter installation.',
       );
     }
     return artifacts.getArtifactPath(
       Artifact.flutterPatchedSdkPath,
-      platform: TargetPlatform.ios,
+      platform: targetOS == 'macos' ? TargetPlatform.darwin : TargetPlatform.ios,
       mode: BuildMode.release,
     );
   }
@@ -70,6 +75,56 @@ String shorebirdReplacementSdkRoot(
   // GN writes flutter_patched_sdk for release too; only archive packaging
   // renames this directory to flutter_patched_sdk_product.
   return fileSystem.path.join(local.targetOutPath, 'flutter_patched_sdk');
+}
+
+ShorebirdArtifactStore? _managedAppleStore(Artifacts artifacts, String targetArch) {
+  final Cache? installation = context.get<Cache>();
+  final ShorebirdArtifactStore? selected = artifacts is CachedArtifacts
+      ? artifacts.shorebirdManagedAppleStore
+      : null;
+  if ((installation?.shorebirdManagedAppleInterpreter ?? false) &&
+      (targetArch != 'arm64' ||
+          selected == null ||
+          !identical(selected, installation!.shorebirdArtifactStore) ||
+          artifacts.localEngineInfo != null)) {
+    throw const FormatException(
+      'The protected Apple installation requires its pinned ARM64 compiler inputs.',
+    );
+  }
+  return targetArch == 'arm64' ? selected : null;
+}
+
+/// Keeps the compiler invocation on the same inputs as the managed host ABI.
+void shorebirdValidateManagedAppleCompilerInputs(
+  Artifacts artifacts,
+  FileSystem fileSystem, {
+  required String targetOS,
+  required String targetArch,
+  required String? starterPath,
+  required String? platformDill,
+  required List<String>? extraOptions,
+}) {
+  if (shorebirdTargetOS(targetOS) != 'macos' || _managedAppleStore(artifacts, targetArch) == null) {
+    return;
+  }
+  if (starterPath?.isNotEmpty ?? false) {
+    throw const FormatException(
+      'The managed macOS interpreter requires its pinned frontend server.',
+    );
+  }
+  final String sdk = shorebirdReplacementSdkRoot(
+    artifacts,
+    fileSystem,
+    targetOS: targetOS,
+    targetArch: targetArch,
+  );
+  final overrides = RegExp(r'^--(?:platform|sdk-root|filesystem-root|filesystem-scheme)(?:=|$)');
+  if ((platformDill != null && platformDill != fileSystem.path.join(sdk, 'platform_strong.dill')) ||
+      (extraOptions?.any(overrides.hasMatch) ?? false)) {
+    throw const FormatException(
+      'The managed macOS interpreter requires its pinned PRODUCT platform dill.',
+    );
+  }
 }
 
 String _targetOS(String targetOS) {
@@ -171,8 +226,15 @@ class ShorebirdReplacementHost {
       platform: targetOS == 'ios' ? TargetPlatform.ios : TargetPlatform.darwin,
       mode: BuildMode.release,
     );
+    final ShorebirdArtifactStore? managed = targetOS == 'macos' && artifacts.localEngineInfo == null
+        ? _managedAppleStore(artifacts, targetArch)
+        : null;
     final paths = <String, String>{
-      'engine': fileSystem.path.join(framework, targetOS == 'ios' ? 'Flutter' : 'FlutterMacOS'),
+      'engine': fileSystem.path.joinAll(<String>[
+        framework,
+        if (managed != null) ...<String>['Versions', 'A'],
+        if (targetOS == 'ios') 'Flutter' else 'FlutterMacOS',
+      ]),
       'genSnapshot': genSnapshot,
       'platform': fileSystem.path.join(sdkRoot, 'platform_strong.dill'),
       // These tools do not define the frozen-host ABI, but replacing either
@@ -180,14 +242,15 @@ class ShorebirdReplacementHost {
       'runtime': artifacts.getArtifactPath(Artifact.engineDartAotRuntime),
       'frontend': artifacts.getArtifactPath(Artifact.frontendServerSnapshotForEngineDartSdk),
     };
-    final hashes = <String, String>{};
-    for (final MapEntry<String, String> entry in paths.entries) {
-      final File file = fileSystem.file(entry.value);
-      if (!file.existsSync()) {
-        throw FormatException('Missing full replacement host artifact: ${entry.key}');
-      }
-      hashes[entry.key] = sha256.convert(file.readAsBytesSync()).toString();
-    }
+    final Map<String, String> hashes =
+        managed?.verifyAppleBuildArtifacts(paths) ??
+        paths.map((String key, String path) {
+          final File file = fileSystem.file(path);
+          if (!file.existsSync()) {
+            throw FormatException('Missing full replacement host artifact: $key');
+          }
+          return MapEntry<String, String>(key, sha256.convert(file.readAsBytesSync()).toString());
+        });
     if (processManager != null) {
       String version(String executable) {
         final ProcessResult result = processManager.runSync(<String>[executable, '--version']);

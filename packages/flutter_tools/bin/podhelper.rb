@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 require 'json'
+require_relative 'shorebird_podhelper'
 
 # Minimum CocoaPods Ruby version is 2.0.
 # Don't depend on features newer than that.
@@ -146,9 +147,15 @@ def flutter_additional_macos_build_settings(target)
   local_engine = application_path.nil? ?
     nil : flutter_get_local_engine_dir(File.join(application_path, 'Flutter', 'ephemeral', 'Flutter-Generated.xcconfig'))
 
-  unless Dir.exist?(debug_framework_dir)
+  flutter_root = File.expand_path(File.join('..', '..', '..', '..'), __FILE__)
+  release_only = shorebird_macos_release_only?(flutter_root)
+  if release_only && local_engine
+    raise 'The protected macOS interpreter installation uses its pinned engine.'
+  end
+  required_framework = release_only ? release_framework_dir : debug_framework_dir
+  unless Dir.exist?(required_framework)
     # macOS artifacts have not been downloaded.
-    raise "#{debug_framework_dir} must exist. If you're running pod install manually, make sure \"flutter precache --macos\" is executed first"
+    raise "#{required_framework} must exist. If you're running pod install manually, make sure \"flutter precache --macos\" is executed first"
   end
 
   target.build_configurations.each do |build_configuration|
@@ -162,13 +169,20 @@ def flutter_additional_macos_build_settings(target)
     # Skip other updates if it does not depend on Flutter (including transitive dependency)
     next unless depends_on_flutter(target, 'FlutterMacOS')
 
-    if local_engine
+    if release_only
+      configuration_engine_dir = release_framework_dir
+    elsif local_engine
       configuration_engine_dir = File.expand_path(File.join(local_engine, 'FlutterMacOS.xcframework'), __FILE__)
     else
       # Profile can't be derived from the CocoaPods build configuration. Use release framework (for linking only).
       configuration_engine_dir = (build_configuration.type == :debug ? debug_framework_dir : release_framework_dir)
     end
-    Dir.new(configuration_engine_dir).each_child do |xcframework_file|
+    framework_slices = Dir.entries(configuration_engine_dir).select { |entry| entry.start_with?('macos-') }
+    arm64_slice = File.join(configuration_engine_dir, 'macos-arm64')
+    if release_only && (framework_slices != ['macos-arm64'] || !File.lstat(arm64_slice).directory?)
+      raise 'The protected macOS interpreter installation requires its ARM64 release framework.'
+    end
+    framework_slices.each do |xcframework_file|
       if xcframework_file.start_with?('macos-') # Could be macos-arm64_x86_64, macos-arm64, macos-x86_64
         build_configuration.build_settings['FRAMEWORK_SEARCH_PATHS'] = "\"#{configuration_engine_dir}/#{xcframework_file}\" $(inherited)"
       end

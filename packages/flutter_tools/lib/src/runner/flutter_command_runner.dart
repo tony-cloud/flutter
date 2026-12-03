@@ -434,6 +434,29 @@ class FlutterCommandRunner extends CommandRunner<void> {
       WebServerDevice.showWebServerDevice = true;
     }
 
+    // Xcode forwards its local engine settings to a separate Flutter invocation.
+    const localEngineOptions = <String>[
+      FlutterGlobalOptions.kLocalEngineSrcPathOption,
+      FlutterGlobalOptions.kLocalEngineOption,
+      FlutterGlobalOptions.kLocalEngineHostOption,
+      FlutterGlobalOptions.kLocalWebSDKOption,
+    ];
+    const localEngineEnvironment = <String>[
+      'FLUTTER_ENGINE',
+      'LOCAL_ENGINE',
+      'LOCAL_ENGINE_HOST',
+      'FLUTTER_PREBUILT_ENGINE_VERSION',
+    ];
+    if ((localEngineOptions.any(topLevelResults.wasParsed) ||
+            localEngineEnvironment.any(
+              (String key) => globals.platform.environment[key]?.isNotEmpty ?? false,
+            )) &&
+        globals.cache.shorebirdManagedAppleInterpreter) {
+      throwToolExit(
+        'The protected Apple installation requires its pinned engine. Remove local engine overrides.',
+      );
+    }
+
     // Set up the tooling configuration.
     final EngineBuildPaths? engineBuildPaths = await globals.localEngineLocator?.findEnginePath(
       engineSourcePath: topLevelResults[FlutterGlobalOptions.kLocalEngineSrcPathOption] as String?,
@@ -443,6 +466,9 @@ class FlutterCommandRunner extends CommandRunner<void> {
       packagePath: topLevelResults[FlutterGlobalOptions.kPackagesOption] as String?,
     );
     if (engineBuildPaths != null) {
+      if (globals.cache.shorebirdManagedAppleInterpreter) {
+        throwToolExit('The protected Apple installation requires its pinned engine.');
+      }
       contextOverrides.addAll(<Type, Object?>{
         Artifacts: Artifacts.getLocalEngine(engineBuildPaths),
       });
@@ -486,7 +512,8 @@ class FlutterCommandRunner extends CommandRunner<void> {
             DevelopmentArtifact.informative,
           }, offline: offline);
           globals.flutterVersion.ensureVersionFile();
-          if (await _shouldCheckForUpdates(topLevelResults)) {
+          if (!globals.cache.shorebirdManagedAppleInterpreter &&
+              await _shouldCheckForUpdates(topLevelResults)) {
             await globals.flutterVersion.checkFlutterVersionFreshness();
           }
         }
