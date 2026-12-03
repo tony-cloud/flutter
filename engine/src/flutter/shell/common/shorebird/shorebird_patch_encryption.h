@@ -32,6 +32,21 @@ bool shorebird_set_patch_decryption_key_provider_v2(
 // Returns false after initialization. Requires strict signed-response policies.
 bool shorebird_set_patch_decryption_key_provider(
     FlutterShorebirdPatchDecryptionKeyProvider provider);
+
+// The callback table and ABI are defined in updater_engine.h.
+struct ShorebirdInstallationKeyProviderV3;
+bool shorebird_set_installation_key_provider_v3(
+    const struct ShorebirdInstallationKeyProviderV3* provider);
+
+// Begin after updater admission. Pass the returned public enrollment JSON
+// through the app's authenticated account flow and free it after copying.
+char* shorebird_begin_installation_enrollment_v3(void);
+void shorebird_free_string(const char* value);
+// Complete with the exact binding receipt returned by the authenticated app
+// backend. The bytes are borrowed for this call and limited to 8 KiB.
+bool shorebird_complete_installation_enrollment_v3(
+    const uint8_t* binding_receipt_json,
+    size_t length);
 #ifdef __cplusplus
 }
 #endif

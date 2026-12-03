@@ -24,7 +24,10 @@ void main() {
       expect(shorebirdUsesAotLinkMode('dart-bytecode-interpreter', 'ios'), isFalse);
       expect(shorebirdUsesAotLinkMode(null, 'ios'), isFalse);
       expect(() => shorebirdUsesAotLinkMode('ios-aot-link', 'macos'), throwsFormatException);
-      expect(() => shorebirdUsesAotLinkMode('ios-aot-link', 'android-arm64'), throwsFormatException);
+      expect(
+        () => shorebirdUsesAotLinkMode('ios-aot-link', 'android-arm64'),
+        throwsFormatException,
+      );
     });
 
     testWithoutContext('reads shorebird.yaml and is not the interpreter', () {
@@ -129,16 +132,23 @@ void main() {
       platform: FakePlatform(environment: environment),
     );
 
-    Future<int> build(AOTSnapshotter snapshotter, {bool obfuscate = false, BuildMode mode = BuildMode.release}) =>
-        snapshotter.build(
-          platform: TargetPlatform.ios,
-          buildMode: mode,
-          mainPath: 'main.dill',
-          outputPath: 'build/foo',
-          darwinArch: DarwinArch.arm64,
-          sdkRoot: 'path/to/sdk',
-          dartObfuscation: obfuscate,
-        );
+    Future<int> build(
+      AOTSnapshotter snapshotter, {
+      bool obfuscate = false,
+      BuildMode mode = BuildMode.release,
+    }) => snapshotter.build(
+      platform: TargetPlatform.ios,
+      buildMode: mode,
+      mainPath: 'main.dill',
+      outputPath: 'build/foo',
+      darwinArch: DarwinArch.arm64,
+      sdkRoot: 'path/to/sdk',
+      dartObfuscation: obfuscate,
+    );
+
+    // Give the Xcode fixture a deterministic Arm64 host. Using a failed
+    // sysctl probe leaves host detection dependent on the running Dart ABI.
+    const xcrun = <String>['/usr/bin/arch', '-arm64e', 'xcrun'];
 
     /// What flutter_tools runs after gen_snapshot for every iOS build.
     List<FakeCommand> frameworkCommands() => const <FakeCommand>[
@@ -146,19 +156,34 @@ void main() {
       kArmCheck,
       FakeCommand(
         command: <String>[
-          'xcrun', 'cc', '-arch', 'arm64', '-miphoneos-version-min=15.0', '-isysroot', 'path/to/sdk',
+          ...xcrun,
+          'cc',
+          '-arch',
+          'arm64',
+          '-miphoneos-version-min=15.0',
+          '-isysroot',
+          'path/to/sdk',
           '-c', 'build/foo/snapshot_assembly.S', '-o', 'build/foo/snapshot_assembly.o', //
         ],
       ),
-      FakeCommand(command: <String>['xcrun', 'clang', '-arch', 'arm64', ..._kClang]),
+      FakeCommand(command: <String>[...xcrun, 'clang', '-arch', 'arm64', ..._kClang]),
       FakeCommand(
         command: <String>[
-          'xcrun', 'dsymutil', '-o', 'build/foo/App.framework.dSYM', 'build/foo/App.framework/App', //
+          ...xcrun,
+          'dsymutil',
+          '-o',
+          'build/foo/App.framework.dSYM',
+          'build/foo/App.framework/App', //
         ],
       ),
       FakeCommand(
         command: <String>[
-          'xcrun', 'strip', '-x', 'build/foo/App.framework/App', '-o', 'build/foo/App.framework/App', //
+          ...xcrun,
+          'strip',
+          '-x',
+          'build/foo/App.framework/App',
+          '-o',
+          'build/foo/App.framework/App', //
         ],
       ),
     ];
@@ -232,7 +257,12 @@ void main() {
         FakeCommand(
           command: <String>[
             dart, '/tools/ios_linker.dart', 'dd-select', '--base', 'build/App.analysis.aot',
-            '--link', 'build/App.analysis.link', '--max-bytes', '10000', '--only-packages', 'my_app,my_pkg',
+            '--link',
+            'build/App.analysis.link',
+            '--max-bytes',
+            '10000',
+            '--only-packages',
+            'my_app,my_pkg',
             '--out', 'build/App.dd', //
           ],
         ),
@@ -250,73 +280,79 @@ void main() {
       expect(fileSystem.file('build/App.analysis.aot').existsSync(), isFalse);
     });
 
-    testWithoutContext('a patch builds two ELF passes with pool hints, then the framework', () async {
-      fileSystem.file('/rel/App.link').createSync(recursive: true);
-      fileSystem.file('build/App.link').createSync(recursive: true);
-      processManager.addCommands(<FakeCommand>[
-        elf('out.pass1.aot', <String>[
-          '--link_base=/rel/App.link',
-          '--print_link_info_to=build/out.pass1.link',
-        ]),
-        FakeCommand(
-          command: <String>[
-            dart, '/tools/ios_linker.dart', 'pool-hints', '--base-link', '/rel/App.link',
-            '--patch-link', 'build/out.pass1.link', '--out', 'build/constraints.link', //
-          ],
-        ),
-        elf('out.aot', <String>[
-          '--link_base=build/constraints.link',
-          '--print_link_info_to=build/out.link',
-        ]),
-        asm(<String>['--link_base=build/constraints.link']),
-        ...frameworkCommands(),
-      ]);
+    testWithoutContext(
+      'a patch builds two ELF passes with pool hints, then the framework',
+      () async {
+        fileSystem.file('/rel/App.link').createSync(recursive: true);
+        fileSystem.file('build/App.link').createSync(recursive: true);
+        processManager.addCommands(<FakeCommand>[
+          elf('out.pass1.aot', <String>[
+            '--link_base=/rel/App.link',
+            '--print_link_info_to=build/out.pass1.link',
+          ]),
+          FakeCommand(
+            command: <String>[
+              dart, '/tools/ios_linker.dart', 'pool-hints', '--base-link', '/rel/App.link',
+              '--patch-link', 'build/out.pass1.link', '--out', 'build/constraints.link', //
+            ],
+          ),
+          elf('out.aot', <String>[
+            '--link_base=build/constraints.link',
+            '--print_link_info_to=build/out.link',
+          ]),
+          asm(<String>['--link_base=build/constraints.link']),
+          ...frameworkCommands(),
+        ]);
 
-      final AOTSnapshotter snapshotter = make(<String, String>{
-        kShorebirdAotLinkBaseEnvVar: '/rel/App.link',
-        kShorebirdAotLinkToolEnvVar: '/tools/ios_linker.dart',
-      });
-      expect(await build(snapshotter), 0);
-      expect(processManager, hasNoRemainingExpectations);
-      // The release's files are not mixed into the patch's, and pass 1 is gone.
-      expect(fileSystem.file('build/App.link').existsSync(), isFalse);
-      expect(fileSystem.file('build/out.pass1.aot').existsSync(), isFalse);
-      expect(fileSystem.file('build/out.aot').existsSync(), isTrue);
-    });
+        final AOTSnapshotter snapshotter = make(<String, String>{
+          kShorebirdAotLinkBaseEnvVar: '/rel/App.link',
+          kShorebirdAotLinkToolEnvVar: '/tools/ios_linker.dart',
+        });
+        expect(await build(snapshotter), 0);
+        expect(processManager, hasNoRemainingExpectations);
+        // The release's files are not mixed into the patch's, and pass 1 is gone.
+        expect(fileSystem.file('build/App.link').existsSync(), isFalse);
+        expect(fileSystem.file('build/out.pass1.aot').existsSync(), isFalse);
+        expect(fileSystem.file('build/out.aot').existsSync(), isTrue);
+      },
+    );
 
-    testWithoutContext('a patch of a DD release passes the release targets on every pass', () async {
-      fileSystem.file('/rel/App.link').createSync(recursive: true);
-      fileSystem.file('/rel/App.dd').createSync(recursive: true);
-      const dd = '--link_dd_targets=/rel/App.dd';
-      processManager.addCommands(<FakeCommand>[
-        elf('out.pass1.aot', <String>[
-          '--link_base=/rel/App.link',
-          '--print_link_info_to=build/out.pass1.link',
-          dd,
-        ]),
-        FakeCommand(
-          command: <String>[
-            dart, '/tools/ios_linker.dart', 'pool-hints', '--base-link', '/rel/App.link',
-            '--patch-link', 'build/out.pass1.link', '--out', 'build/constraints.link', //
-          ],
-        ),
-        elf('out.aot', <String>[
-          '--link_base=build/constraints.link',
-          '--print_link_info_to=build/out.link',
-          dd,
-        ]),
-        asm(<String>['--link_base=build/constraints.link', dd]),
-        ...frameworkCommands(),
-      ]);
+    testWithoutContext(
+      'a patch of a DD release passes the release targets on every pass',
+      () async {
+        fileSystem.file('/rel/App.link').createSync(recursive: true);
+        fileSystem.file('/rel/App.dd').createSync(recursive: true);
+        const dd = '--link_dd_targets=/rel/App.dd';
+        processManager.addCommands(<FakeCommand>[
+          elf('out.pass1.aot', <String>[
+            '--link_base=/rel/App.link',
+            '--print_link_info_to=build/out.pass1.link',
+            dd,
+          ]),
+          FakeCommand(
+            command: <String>[
+              dart, '/tools/ios_linker.dart', 'pool-hints', '--base-link', '/rel/App.link',
+              '--patch-link', 'build/out.pass1.link', '--out', 'build/constraints.link', //
+            ],
+          ),
+          elf('out.aot', <String>[
+            '--link_base=build/constraints.link',
+            '--print_link_info_to=build/out.link',
+            dd,
+          ]),
+          asm(<String>['--link_base=build/constraints.link', dd]),
+          ...frameworkCommands(),
+        ]);
 
-      final AOTSnapshotter snapshotter = make(<String, String>{
-        kShorebirdAotLinkBaseEnvVar: '/rel/App.link',
-        kShorebirdAotLinkDdTargetsEnvVar: '/rel/App.dd',
-        kShorebirdAotLinkToolEnvVar: '/tools/ios_linker.dart',
-      });
-      expect(await build(snapshotter), 0);
-      expect(processManager, hasNoRemainingExpectations);
-    });
+        final AOTSnapshotter snapshotter = make(<String, String>{
+          kShorebirdAotLinkBaseEnvVar: '/rel/App.link',
+          kShorebirdAotLinkDdTargetsEnvVar: '/rel/App.dd',
+          kShorebirdAotLinkToolEnvVar: '/tools/ios_linker.dart',
+        });
+        expect(await build(snapshotter), 0);
+        expect(processManager, hasNoRemainingExpectations);
+      },
+    );
 
     testWithoutContext('a failing pool-hints pass fails the build before the framework', () async {
       fileSystem.file('/rel/App.link').createSync(recursive: true);
@@ -360,10 +396,7 @@ void main() {
     });
 
     testWithoutContext('refuses profile builds, obfuscation and simulators', () async {
-      expect(
-        () => build(make(<String, String>{}), mode: BuildMode.profile),
-        throwsFormatException,
-      );
+      expect(() => build(make(<String, String>{}), mode: BuildMode.profile), throwsFormatException);
       expect(() => build(make(<String, String>{}), obfuscate: true), throwsFormatException);
       expect(
         () => make(<String, String>{}).build(
@@ -392,7 +425,10 @@ void main() {
 }
 
 const kWhichSysctl = FakeCommand(command: <String>['which', 'sysctl']);
-const kArmCheck = FakeCommand(command: <String>['sysctl', 'hw.optional.arm64'], exitCode: 1);
+const kArmCheck = FakeCommand(
+  command: <String>['sysctl', 'hw.optional.arm64'],
+  stdout: 'hw.optional.arm64: 1',
+);
 const _kClang = <String>[
   '-miphoneos-version-min=15.0',
   '-isysroot',

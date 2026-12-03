@@ -23,6 +23,7 @@ import 'package:crypto/crypto.dart' show sha256;
 import '../base/file_system.dart';
 import 'shorebird_artifact_catalog.dart' show ShorebirdCatalogException, shorebirdCanonicalJson;
 import 'shorebird_ed25519.dart';
+import 'shorebird_json.dart';
 
 export 'shorebird_artifact_catalog.dart' show shorebirdCanonicalJson;
 
@@ -51,6 +52,17 @@ const int kShorebirdReleaseTrustMaxBytes = 32 * 1024;
 const kShorebirdDevelopmentRootPublicKeys = <String>[
   'iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=',
 ];
+
+/// Additional public roots from the selection protocol 3 corpus.
+const _developmentRootIds = <String>{
+  'sha256:157f2b10ae226c8018d84b362337ebac589b3d8c3e5ebf56e301a895760b08e8',
+  'sha256:34750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e',
+  'sha256:4ecffcf1d02a6468e1f016e9c2507ca54d29830e803d1bf3052b6e22d47077a3',
+  'sha256:7302c152e1883da63648525844fff567c61a4f0542f6b7948ca2e10d4f2a986d',
+  'sha256:aea5e3ecea9aa2528a221cde9b78b93fe5cc1bac58ae2ca5c7b2323c4038718a',
+  'sha256:bef60c6fb8ed0cee372bf3f5dee7a81e6ef562f6bddabdbb0612a04d087d5be5',
+  'sha256:f966fc50ffde3e77aac041c4ecd7d049b9b3b0ef56740f365bb029b3a8a436bd',
+};
 
 /// The signing roles a delegations document names.
 enum ShorebirdSigningRole {
@@ -141,7 +153,7 @@ DateTime _time(String value, String what) {
     _malformed('$what is not YYYY-MM-DDTHH:MM:SSZ');
   }
   final DateTime? parsed = DateTime.tryParse(value);
-  if (parsed == null) {
+  if (parsed == null || parsed.toIso8601String().replaceFirst('.000Z', 'Z') != value) {
     _malformed('$what is not a valid time');
   }
   return parsed;
@@ -171,7 +183,7 @@ List<_Key> _keys(Object? value, String what, {required bool delegated}) {
     );
     final String id = _string(map, 'key_id', what);
     final List<int> raw = _b64(map['public_key'], '$what.public_key');
-    if (raw.length != 32 || shorebirdReleaseKeyId(raw) != id) {
+    if (!ed25519PublicKeyIsValid(raw) || shorebirdReleaseKeyId(raw) != id) {
       _malformed('$what: $id does not match its public key');
     }
     if (keys.any((_Key k) => k.id == id)) {
@@ -381,7 +393,7 @@ ShorebirdReleaseTrust verifyShorebirdReleaseTrust(
   }
   final Object? decoded;
   try {
-    decoded = jsonDecode(utf8.decode(bundle));
+    decoded = decodeShorebirdJson(utf8.decode(bundle), document: 'release trust');
   } on FormatException {
     _malformed('release trust is not JSON');
   }
@@ -398,11 +410,16 @@ ShorebirdReleaseTrust verifyShorebirdReleaseTrust(
   if (chain is! List<Object?> || chain.length > _kMaxRootChain) {
     _malformed('root chain');
   }
-  for (final Object? envelope in chain) {
+  for (final (int index, Object? envelope) in chain.indexed) {
     final (List<int> payload, Map<String, List<int>> signatures) = _open(envelope, 'root chain');
     final _Root next = _parseRoot(payload);
-    rootHistory.add(next);
     if (next.version <= root.version) {
+      if (index != 0 ||
+          base64.encode(payload) != base64.encode(pinnedRoot) ||
+          _countValid(kShorebirdReleaseRootSignatureDomain, payload, signatures, root.keys) <
+              root.threshold) {
+        _fail('trust_unverified', 'invalid pinned or repeated root');
+      }
       continue;
     }
     if (next.version != root.version + 1) {
@@ -415,6 +432,7 @@ ShorebirdReleaseTrust verifyShorebirdReleaseTrust(
       _fail('trust_unverified', 'root rotation');
     }
     root = next;
+    rootHistory.add(next);
   }
   final (List<int> payload, Map<String, List<int>> signatures) = _open(
     map['delegations'],
@@ -462,17 +480,16 @@ ShorebirdReleaseTrust verifyShorebirdReleaseTrust(
     _malformed('revoked key IDs');
   }
   final List<String> revokedIds = revoked.cast<String>();
-  final rootIds = <String>[for (final _Key key in root.keys) key.id];
+  final rootIds = <String>{
+    for (final _Root entry in rootHistory)
+      for (final _Key key in entry.keys) key.id,
+  };
   final seen = <String>{};
   for (final _Key key in roles.values.expand((List<_Key> keys) => keys)) {
     if (!seen.add(key.id) || rootIds.contains(key.id) || revokedIds.contains(key.id)) {
       _malformed('role separation');
     }
   }
-  final developmentIds = <String>[
-    for (final String key in kShorebirdDevelopmentRootPublicKeys)
-      shorebirdReleaseKeyId(base64.decode(key)),
-  ];
   return ShorebirdReleaseTrust._(
     rootVersion: root.version,
     rootSha256: 'sha256:${sha256.convert(root.payload)}',
@@ -482,12 +499,10 @@ ShorebirdReleaseTrust verifyShorebirdReleaseTrust(
     rootExpiresAt: root.expiresAt,
     issuedAt: _time(_string(delegations, 'issued_at', 'delegations'), 'issued_at'),
     expiresAt: _time(_string(delegations, 'expires_at', 'delegations'), 'expires_at'),
-    rootKeyIds: rootIds,
+    rootKeyIds: rootIds.toList(),
     roles: roles,
     revoked: revokedIds,
-    development: rootHistory
-        .expand((_Root root) => root.keys)
-        .any((_Key key) => developmentIds.contains(key.id)),
+    development: rootIds.any(_developmentRootIds.contains),
   );
 }
 

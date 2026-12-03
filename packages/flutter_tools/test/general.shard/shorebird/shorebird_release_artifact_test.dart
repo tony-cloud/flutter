@@ -18,6 +18,7 @@ import 'package:flutter_tools/src/ios/plist_parser.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_artifact_signature.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_build_manifest.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_ed25519.dart';
+import 'package:flutter_tools/src/shorebird/shorebird_native_selection.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_release_artifact.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_release_trust.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_yaml.dart';
@@ -668,6 +669,106 @@ void main() {
       refusedWith('verification_reached'),
     );
   }, overrides: <Type, Generator>{FileSystem: () => fs, ProcessManager: FakeProcessManager.empty});
+
+  testUsingContext(
+    'protocol 3 reports only the baseline and policy from the verified snapshot',
+    () {
+      const original = '/out/Host.apk';
+      const app = '00000000-0000-4000-8000-000000000001';
+      const version = '1.0.0+1';
+      const yamlPath = 'assets/flutter_assets/shorebird.yaml';
+      const scopePath = 'assets/flutter_assets/shorebird_release_scope_android_aarch64.json';
+      const imagePath = 'lib/arm64-v8a/libapp.so';
+      const enginePath = 'lib/arm64-v8a/libflutter.so';
+      final Uint8List engine = _elf(0xb7);
+      final Uint8List baseline = _elf(0xb7, salt: 1);
+      final Uint8List replacement = _elf(0xb7, salt: 2);
+      final String engineJar = zip('/android-engine.jar', <String, List<int>>{enginePath: engine});
+      const input = '/private/selection.json';
+      const originalImage = '/private/libapp.so';
+      Map<String, Object?> scope(List<int> image) => <String, Object?>{
+        'app_id': app,
+        'release_version': version,
+        'platform': 'android',
+        'arch': 'aarch64',
+        'base_artifact_hash': sha256.convert(image).toString(),
+        'host_abi_hash': null,
+        'runtime_profile': 'native-aot',
+      };
+      write(originalImage, baseline);
+      write(
+        input,
+        utf8.encode(
+          jsonEncode(<String, Object?>{
+            'version': 1,
+            'mode': 'sealed',
+            'app_id': app,
+            'release_version': version,
+            'platform': 'android',
+            'arches': <String>['aarch64'],
+            'entries': <Object>[
+              <String, Object?>{'scope': scope(baseline), 'original_baseline_path': originalImage},
+            ],
+          }),
+        ),
+      );
+      final String yaml = signedYaml(
+        TargetPlatform.android,
+        appId: app,
+        extra: <String, String>{
+          kShorebirdSelectionProtocolEnvVar: '3',
+          kShorebirdNativeSelectionManifest: input,
+          kShorebirdAndroidEngineJarsEnvVar: jsonEncode(<String>[engineJar]),
+          kShorebirdAndroidSigningCertEnvVar: 'a' * 64,
+        },
+      );
+      void replaceOriginal(List<int> image) => zip(original, <String, List<int>>{
+        yamlPath: utf8.encode(yaml),
+        scopePath: utf8.encode(jsonEncode(scope(image))),
+        enginePath: engine,
+        imagePath: image,
+      });
+
+      replaceOriginal(baseline);
+      final String manifest = verify(original, 'android').manifests.values.single;
+      final ShorebirdArtifactReport verified = verifyShorebirdHostSnapshot(
+        original,
+        const <String>[],
+        'android',
+        (String staged, List<String> _) => verify(
+          staged,
+          'android',
+          stage: ShorebirdArtifactStage.finalHost,
+          record: <String>{manifest},
+          distribution: (ShorebirdDistributionInput input) {
+            expect(input.artifactPath, staged);
+            replaceOriginal(replacement);
+            expect(input.entries[imagePath]!(), baseline);
+            return const <String, Object?>{'status': 'verified'};
+          },
+        ),
+      );
+      expect(verified.toJson()['publication_targets'], <Object>[
+        <String, Object?>{
+          'manifest_sha256': manifest,
+          'compiled_yaml_sha256': sha256.convert(utf8.encode(yaml)).toString(),
+          'scope': scope(baseline),
+          'baseline_sha256': sha256.convert(baseline).toString(),
+        },
+      ]);
+      expect(
+        verify(
+          original,
+          'android',
+          stage: ShorebirdArtifactStage.finalHost,
+          record: <String>{manifest},
+          distribution: (_) => const <String, Object?>{'status': 'verified'},
+        ).publicationTargets.single['scope'],
+        scope(replacement),
+      );
+    },
+    overrides: <Type, Generator>{FileSystem: () => fs, ProcessManager: FakeProcessManager.empty},
+  );
 
   testUsingContext(
     'refuses IPA names that alias on a case-insensitive filesystem',

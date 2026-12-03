@@ -508,7 +508,7 @@ bool FlutterWindowsEngine::Run(std::string_view entrypoint) {
       loaded = load_base();
 #else
       loaded = !shorebird::Updater::IsCheckedStartup(shorebird_attempt) &&
-               !updater.RequiresSelectionV2() &&
+               !updater.RequiresPreparedSelection() &&
                LoadPatchOrBase(patch_path, base_path_utf8, load_path);
 #endif
     }

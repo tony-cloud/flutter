@@ -76,6 +76,7 @@ class FakeApi : public InterpreterPatchApi {
   std::vector<std::string> calls;
   std::vector<uint8_t> plaintext = {1, 2, 3, 4};
   bool expect_decrypted_payload = true;
+  bool expect_zeroized_key = false;
   const uint8_t* reloaded_payload = nullptr;
   intptr_t reloaded_length = 0;
 
@@ -114,6 +115,10 @@ class FakeApi : public InterpreterPatchApi {
     intptr_t key_length = 0;
     EXPECT_FALSE(callback("wrong-key", key.data(), key.size(), &key_length));
     if (!callback("test-key", key.data(), key.size(), &key_length)) {
+      if (expect_zeroized_key) {
+        EXPECT_EQ(key, (std::array<uint8_t, 32>{}));
+        EXPECT_EQ(key_length, 0);
+      }
       *error = "key unavailable";
       *status = kDartAotPatchInstallKeyUnavailable;
       return false;
@@ -223,7 +228,7 @@ class InterpreterSelectionV2Test : public InterpreterPatchTest {
  protected:
   void SetUp() override {
     InterpreterPatchTest::SetUp();
-    config.selection_protocol_v2 = true;
+    config.selection_protocol = 2;
     config.selection_id = 42;
     config.patch_number = 2;
     config.release_version = "1.0+1";
@@ -255,7 +260,7 @@ class InterpreterSelectionV2Test : public InterpreterPatchTest {
           return true;
         }));
   }
-  bool ApplyV2() {
+  bool ApplyPrepared() {
     return ApplyInterpreterPatch(config, *config.owned_artifact, api, &error,
                                  &status);
   }
@@ -263,10 +268,108 @@ class InterpreterSelectionV2Test : public InterpreterPatchTest {
   int key_calls = 0;
   bool begin_ok = true;
 };
+class InterpreterSelectionV3Test : public InterpreterSelectionV2Test {
+ protected:
+  void SetUp() override {
+    InterpreterSelectionV2Test::SetUp();
+    config.selection_protocol = 3;
+    artifact_ = V2Envelope();
+    artifact_.insert(1, R"("format":"open-aot-vmcode-encrypted-v1",)");
+    SetArtifact(artifact_);
+    const auto hash = ArtifactDigest(artifact_);
+    const auto prior = V2Context(hash);
+    constexpr std::string_view old_selection = "\"selection\":";
+    const auto offset = prior.find(old_selection) + old_selection.size();
+    const auto descriptor = prior.substr(offset, prior.size() - offset - 1);
+    const std::string digest(64, 'a');
+    config.verified_selection_json =
+        R"({"version":3,"grant_sha256":")" + digest +
+        R"(","grant":{"generation":"3","delegation_sha256":")" + digest +
+        R"(","target_id":")" + digest +
+        R"(","installation_key_id":"p256-sha256:)" + digest +
+        R"(","statement_sha256":")" + digest + R"(","descriptor":)" +
+        descriptor + R"(},"statement":)" +
+        R"({"schema":"open-shorebird.patch-artifact","version":3,"release":{"app_id":"app","release_version":"1.0+1"},"target_id":")" +
+        digest +
+        R"(","platform":"ios","arch":"aarch64","runtime_profile":"interpreter-structural","base_artifact_hash":")" +
+        digest +
+        R"(","host_abi_hash":null,"patch_number":"2","variant_id":"pro","license_type":"pro","format":"open-aot-vmcode-encrypted-v1","encryption":"artifact-aes-256-gcm","artifact_key_id":"test-key","offline_expires_at":null,"artifact":{"sha256":")" +
+        hash + R"(","size":")" + std::to_string(artifact_.size()) +
+        R"("},"transport":{},"issued_at":"1","signer_key_id":"test"}})";
+  }
+
+  void BindGrantResolver() {
+    config.resolve_installation_key =
+        [&](const InterpreterArtifactDigest& digest,
+            std::string_view key_id, uint8_t* out) {
+          EXPECT_EQ(begins, 1);
+          EXPECT_EQ(key_id, "test-key");
+          InterpreterArtifactDigest expected{};
+          SHA256(reinterpret_cast<const uint8_t*>(artifact_.data()),
+                 artifact_.size(), expected.data());
+          EXPECT_EQ(digest, expected);
+          ++key_calls;
+          std::memset(out, 7, 32);
+          return true;
+        };
+  }
+
+  std::string artifact_;
+};
+
+TEST_F(InterpreterSelectionV3Test, ResolvesKeyOnlyForTheExactOwnedEnvelope) {
+  BindGrantResolver();
+  EXPECT_TRUE(ApplyPrepared()) << error;
+  EXPECT_EQ(key_calls, 1);
+  EXPECT_EQ(begins, 1);
+}
+
+TEST_F(InterpreterSelectionV3Test, NeverUsesLegacyKeyProviders) {
+  int legacy_calls = 0;
+  ASSERT_TRUE(RegisterInterpreterKeyProviderV2(
+      [&](const char*, const std::string&, uint8_t*, intptr_t, intptr_t*) {
+        ++legacy_calls;
+        return false;
+      }));
+  EXPECT_FALSE(ApplyPrepared());
+  EXPECT_EQ(status, kDartAotPatchInstallKeyUnavailable);
+  EXPECT_EQ(legacy_calls, 0);
+}
+
+TEST_F(InterpreterSelectionV3Test, WrongProtocolAndArtifactRefuseBeforeVm) {
+  BindGrantResolver();
+  const auto verified_context = config.verified_selection_json;
+  config.verified_selection_json = V2Context(ArtifactDigest(artifact_));
+  EXPECT_FALSE(ApplyPrepared());
+  config.verified_selection_json = verified_context;
+  config.owned_artifact = std::make_shared<Artifact>(artifact_ + " ");
+  EXPECT_FALSE(ApplyPrepared());
+  EXPECT_EQ(key_calls, 0);
+  EXPECT_EQ(begins, 0);
+  EXPECT_TRUE(api.calls.empty());
+}
+
+TEST_F(InterpreterSelectionV3Test, RefusalDuringResolutionClearsKey) {
+  bool allowed = true;
+  api.expect_zeroized_key = true;
+  config.allow_operation = [&] { return allowed; };
+  config.resolve_installation_key =
+      [&](const InterpreterArtifactDigest&, std::string_view, uint8_t* out) {
+        ++key_calls;
+        std::memset(out, 7, 32);
+        allowed = false;
+        return true;
+      };
+  EXPECT_FALSE(ApplyPrepared());
+  EXPECT_EQ(status, kDartAotPatchInstallKeyUnavailable);
+  EXPECT_EQ(key_calls, 1);
+  EXPECT_EQ(api.calls, (std::vector<std::string>{"callback", "install"}));
+}
+
 TEST_F(InterpreterSelectionV2Test,
        BeginsSameTokenBeforeSelectionAwareKeyRelease) {
   RegisterV2();
-  EXPECT_TRUE(ApplyV2()) << error;
+  EXPECT_TRUE(ApplyPrepared()) << error;
   EXPECT_EQ(begins, 1);
   EXPECT_EQ(key_calls, 1);
   std::array<uint8_t, 32> key;
@@ -275,7 +378,7 @@ TEST_F(InterpreterSelectionV2Test,
 }
 TEST_F(InterpreterSelectionV2Test, V2NeverFallsBackToLegacyProvider) {
   RegisterKey();
-  EXPECT_FALSE(ApplyV2());
+  EXPECT_FALSE(ApplyPrepared());
   EXPECT_EQ(status, kDartAotPatchInstallKeyUnavailable);
   EXPECT_EQ(begins, 1);
   EXPECT_EQ(key_calls, 0);
@@ -283,7 +386,7 @@ TEST_F(InterpreterSelectionV2Test, V2NeverFallsBackToLegacyProvider) {
 TEST_F(InterpreterSelectionV2Test, StaleTokenDoesNotReleaseKeyOrTouchVm) {
   RegisterV2();
   begin_ok = false;
-  EXPECT_FALSE(ApplyV2());
+  EXPECT_FALSE(ApplyPrepared());
   EXPECT_EQ(begins, 1);
   EXPECT_EQ(key_calls, 0);
   EXPECT_TRUE(api.calls.empty());
@@ -292,7 +395,7 @@ TEST_F(InterpreterSelectionV2Test,
        MissingContextNeverBeginsOrCallsKeyProvider) {
   RegisterV2();
   config.verified_selection_json.clear();
-  EXPECT_FALSE(ApplyV2());
+  EXPECT_FALSE(ApplyPrepared());
   EXPECT_EQ(begins, 0);
   EXPECT_TRUE(api.calls.empty());
 }
@@ -301,7 +404,7 @@ TEST_F(InterpreterSelectionV2Test,
   RegisterV2();
   auto changed = V2Envelope() + " ";
   config.owned_artifact = std::make_shared<Artifact>(changed);
-  EXPECT_FALSE(ApplyV2());
+  EXPECT_FALSE(ApplyPrepared());
   EXPECT_EQ(begins, 0);
   EXPECT_TRUE(api.calls.empty());
 }
@@ -324,7 +427,7 @@ TEST_F(InterpreterSelectionV2Test,
     ASSERT_NE(position, std::string::npos);
     config.verified_selection_json.replace(position, pair.first.size(),
                                            pair.second);
-    EXPECT_FALSE(ApplyV2()) << pair.second;
+    EXPECT_FALSE(ApplyPrepared()) << pair.second;
     EXPECT_EQ(begins, 0);
     EXPECT_TRUE(api.calls.empty());
   }
@@ -334,7 +437,7 @@ TEST_F(InterpreterSelectionV2Test, WireAarch64NeverAcceptsX64EnvelopeMetadata) {
   auto bytes = V2Envelope();
   bytes.replace(bytes.find("arm64"), 5, "x64");
   SetArtifact(bytes);
-  EXPECT_FALSE(ApplyV2());
+  EXPECT_FALSE(ApplyPrepared());
   EXPECT_EQ(begins, 0);
   EXPECT_TRUE(api.calls.empty());
 }
@@ -377,7 +480,7 @@ class MacInterpreterSelectionV2Test
 TEST_P(MacInterpreterSelectionV2Test,
        FullProfileBeginsBeforeMatchingKeyRelease) {
   RegisterV2();
-  EXPECT_TRUE(ApplyV2()) << error;
+  EXPECT_TRUE(ApplyPrepared()) << error;
   EXPECT_EQ(begins, 1);
   EXPECT_EQ(key_calls, 1);
   EXPECT_EQ(api.calls, (std::vector<std::string>{"callback", "install",
@@ -396,7 +499,7 @@ TEST_P(MacInterpreterSelectionV2Test,
             "\"arch\":\"" + EnvelopeArch() + "\""}}) {
     config.verified_selection_json = original;
     ReplaceContext(field.first, field.second);
-    EXPECT_FALSE(ApplyV2());
+    EXPECT_FALSE(ApplyPrepared());
     EXPECT_EQ(begins, 0);
     EXPECT_EQ(key_calls, 0);
     EXPECT_TRUE(api.calls.empty());
@@ -411,7 +514,7 @@ TEST_P(MacInterpreterSelectionV2Test,
     // Update the authorized digest too: rejection must be the target mismatch,
     // rather than an incidental artifact hash failure.
     SetMacArtifact(bytes);
-    EXPECT_FALSE(ApplyV2());
+    EXPECT_FALSE(ApplyPrepared());
     EXPECT_EQ(begins, 0);
     EXPECT_EQ(key_calls, 0);
     EXPECT_TRUE(api.calls.empty());
@@ -428,7 +531,7 @@ TEST_P(MacInterpreterSelectionV2Test,
                    "\"host_abi_hash\":null");
     config.full_replacement = false;
     config.runtime_profile = profile;
-    EXPECT_FALSE(ApplyV2());
+    EXPECT_FALSE(ApplyPrepared());
     EXPECT_EQ(begins, 0);
     EXPECT_EQ(key_calls, 0);
     EXPECT_TRUE(api.calls.empty());
@@ -447,7 +550,7 @@ TEST_F(InterpreterSelectionV2Test, BegunAuthorityKeepsLaterEnginesCoherent) {
   config.boot_source_begun->store(true);
   config.verified_selection_json =
       V2Context(ArtifactDigest(V2Envelope()), "\"1\"");
-  EXPECT_TRUE(ApplyV2()) << error;
+  EXPECT_TRUE(ApplyPrepared()) << error;
   EXPECT_EQ(begins, 1);
 }
 
@@ -608,7 +711,7 @@ TEST_F(InterpreterSelectionV2Test,
   config.owned_artifact_read_failed = false;
   EXPECT_FALSE(
       IsInterpreterPatchRetryableFailure(config, kDartAotPatchInstallRejected));
-  config.selection_protocol_v2 = false;
+  config.selection_protocol = 1;
   config.owned_artifact_read_failed = true;
   EXPECT_FALSE(
       IsInterpreterPatchRetryableFailure(config, kDartAotPatchInstallRejected));
@@ -616,7 +719,7 @@ TEST_F(InterpreterSelectionV2Test,
 TEST_F(InterpreterSelectionV2Test, WrongProvisionedKeyRetainsTypedDeferral) {
   RegisterV2();
   api.install_ok = false;
-  EXPECT_FALSE(ApplyV2());
+  EXPECT_FALSE(ApplyPrepared());
   EXPECT_EQ(status, kDartAotPatchInstallAuthenticationFailed);
   EXPECT_TRUE(IsInterpreterPatchKeyFailure(status));
   EXPECT_EQ(api.calls.back(), "free");

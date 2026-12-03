@@ -12,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace flutter {
@@ -20,6 +21,10 @@ namespace shorebird {
 
 class CheckedStartupState;
 using CheckedStartupAttempt = std::shared_ptr<CheckedStartupState>;
+
+// Read the flat compiled marker after raw admission. Zero denotes an invalid
+// or duplicate marker. Rust independently checks the admitted policy.
+uint32_t CompiledSelectionProtocol(std::string_view yaml);
 
 /// File callbacks for iOS patch loading.
 /// Mirrors the FileCallbacks struct from the Rust updater.
@@ -104,8 +109,10 @@ struct AppConfig {
 
   // Compiled release scope plus an independent stream over the ORIGINAL
   // interpreter bytecode. Native Mach-O snapshot callbacks are not bytecode.
-  bool selection_protocol_v2 = false;
+  uint32_t selection_protocol = 1;
+  bool UsesPreparedSelection() const { return selection_protocol > 1; }
   std::string release_scope_json;
+  std::string installation_key_app_id;
   FileCallbacks release_baseline_callbacks = {};
   std::shared_ptr<const std::vector<uint8_t>> release_baseline;
 
@@ -278,12 +285,19 @@ class Updater {
   virtual bool SupportsPreparedBootSources() const { return false; }
   void RequireCheckedStartup(const CheckedStartupAttempt& attempt);
   void RequirePreparedBootSource(const CheckedStartupAttempt& attempt);
-  void RequireSelectionV2(const CheckedStartupAttempt& attempt);
-  bool RequiresSelectionV2() const;
+  void RequireSelectionProtocol(const CheckedStartupAttempt& attempt,
+                                uint32_t protocol);
+  bool RequiresPreparedSelection() const;
   bool UsesPreparedBootSource() const;
   virtual std::unique_ptr<PreparedBootSource> PrepareBootSource();
   std::unique_ptr<PreparedBootSource> PrepareStartupSource(
       const CheckedStartupAttempt& attempt);
+  virtual bool ResolveInterpreterKeyV3(uint64_t,
+                                       const uint8_t*,
+                                       std::string_view,
+                                       uint8_t*) {
+    return false;
+  }
   bool BeginBootSource(uint64_t selection_id,
                        const CheckedStartupAttempt& attempt);
   // Opaque loader failures are retryable; they never condemn signed bytes.
@@ -364,7 +378,7 @@ class Updater {
 
   // Once-per-process guards for launch lifecycle.
   static std::atomic<bool> prepared_sources_;
-  static std::atomic<bool> selection_v2_required_;
+  static std::atomic<uint32_t> required_selection_protocol_;
   static std::atomic<bool> prepared_recovery_failed_;
   static std::atomic<bool> launch_started_;
   static std::atomic<bool> launch_completed_;
@@ -385,7 +399,7 @@ class NoOpUpdater : public Updater {
   ~NoOpUpdater() override = default;
 
   bool DoInit(const AppConfig& config) override {
-    return config.max_native_image_bytes == 0 && !config.selection_protocol_v2;
+    return config.max_native_image_bytes == 0 && !config.UsesPreparedSelection();
   }
   void ValidateNextBootPatch() override {}
   std::string NextBootPatchPath() override { return ""; }
@@ -427,6 +441,10 @@ class RealUpdater : public Updater {
   bool DoInitWithHost(const AppConfig& config,
                       const EstablishShorebirdHost& establish_host) override;
   std::unique_ptr<PreparedBootSource> PrepareBootSource() override;
+  bool ResolveInterpreterKeyV3(uint64_t selection_id,
+                               const uint8_t* sha256,
+                               std::string_view key_id,
+                               uint8_t* out) override;
   bool DoBeginBootSource(uint64_t selection_id) override;
   bool DoAbortBootSource(uint64_t selection_id) override;
   bool DoAbortInvalidBootSource(uint64_t selection_id) override;

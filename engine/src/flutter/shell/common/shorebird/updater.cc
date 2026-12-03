@@ -6,7 +6,7 @@
 
 #include "flutter/common/settings.h"
 
-#include <sstream>
+#include <algorithm>
 #include <utility>
 
 #include "flutter/fml/build_config.h"
@@ -17,6 +17,7 @@
 #endif
 
 #if SHOREBIRD_PLATFORM_SUPPORTED
+#include "flutter/shell/common/shorebird/shorebird_installation_key_provider.h"
 #include "third_party/updater/library/include/updater_admission.h"
 #include "third_party/updater/library/include/updater_engine.h"
 #endif
@@ -196,7 +197,7 @@ std::atomic<uint64_t> Updater::loaded_selection_id_{0};
 std::mutex Updater::startup_mutex_;
 CheckedStartupAttempt Updater::current_startup_;
 std::atomic<bool> Updater::prepared_sources_{false};
-std::atomic<bool> Updater::selection_v2_required_{false};
+std::atomic<uint32_t> Updater::required_selection_protocol_{1};
 std::atomic<bool> Updater::prepared_recovery_failed_{false};
 std::atomic<bool> Updater::launch_started_{false};
 std::atomic<bool> Updater::launch_completed_{false};
@@ -229,7 +230,7 @@ void Updater::ResetInstanceForTesting() {
 void Updater::ResetLaunchStateForTesting() {
   loaded_selection_id_.store(0);
   prepared_sources_.store(false);
-  selection_v2_required_.store(false);
+  required_selection_protocol_.store(1);
   {
     std::lock_guard<std::mutex> lock(startup_mutex_);
     current_startup_.reset();
@@ -281,6 +282,40 @@ bool Updater::DoInitWithHost(const AppConfig& config,
   return DoInit(config);
 }
 
+uint32_t CompiledSelectionProtocol(std::string_view yaml) {
+  constexpr std::string_view marker = "selection_protocol:";
+  uint32_t protocol = 1;
+  bool found = false;
+  while (!yaml.empty()) {
+    const auto end = yaml.find('\n');
+    const auto line = yaml.substr(0, end);
+    yaml = end == std::string_view::npos ? std::string_view()
+                                        : yaml.substr(end + 1);
+    if (!line.starts_with(marker)) {
+      continue;
+    }
+    if (found) {
+      return 0;
+    }
+    found = true;
+    auto value = line.substr(marker.size());
+    const auto begin = value.find_first_not_of(" \t\r");
+    if (begin == std::string_view::npos) {
+      return 0;
+    }
+    value = value.substr(begin, value.find_last_not_of(" \t\r") - begin + 1);
+    if (value.size() == 3 && value.front() == value.back() &&
+        (value.front() == '"' || value.front() == '\'')) {
+      value = value.substr(1, 1);
+    }
+    if (value.size() != 1 || value.front() < '1' || value.front() > '3') {
+      return 0;
+    }
+    protocol = value.front() - '0';
+  }
+  return protocol;
+}
+
 StartupResult Updater::InitForStartup(
     const AppConfig& config,
     const EstablishShorebirdHost& establish_host) {
@@ -294,34 +329,21 @@ StartupResult Updater::InitForStartup(
   if (admission != StartupResult::kAdmitted) {
     return admission;
   }
-  if (RequiresSelectionV2() || config.max_native_image_bytes != 0 ||
-      config.selection_protocol_v2) {
+  const auto protocol = CompiledSelectionProtocol(config.yaml_config);
+  if (RequiresPreparedSelection() || config.max_native_image_bytes != 0 ||
+      protocol != 1 || config.UsesPreparedSelection()) {
     RequireCheckedStartup(attempt);
   }
-  // A compiled protocol marker cannot be ignored by an older initializer or
-  // by a later independently created engine after failed v2 configuration.
-  std::stringstream lines(config.yaml_config);
-  std::string line;
-  size_t protocol_keys = 0;
-  while (std::getline(lines, line)) {
-    if (line.compare(0, 19, "selection_protocol:") != 0)
-      continue;
-    ++protocol_keys;
-    const auto begin = line.find_first_not_of(" \t\r", 19);
-    const auto end = line.find_last_not_of(" \t\r");
-    const auto value =
-        begin == std::string::npos ? "" : line.substr(begin, end - begin + 1);
-    if (value != "1" && value != "\"1\"" && value != "'1'")
-      RequireSelectionV2(attempt);
+  // A later engine may correct the checked scope with a fresh attempt, but
+  // cannot choose a weaker route after an admitted protocol declaration.
+  if (protocol != 1) {
+    RequireSelectionProtocol(attempt, protocol);
   }
-  if (protocol_keys > 1)
-    RequireSelectionV2(attempt);
-  if (config.selection_protocol_v2)
-    RequireSelectionV2(attempt);
-  if (config.max_native_image_bytes != 0 || config.selection_protocol_v2) {
+  if (config.max_native_image_bytes != 0 || config.UsesPreparedSelection()) {
     RequirePreparedBootSource(attempt);
   }
-  if (selection_v2_required_.load() && !config.selection_protocol_v2) {
+  if (protocol == 0 || config.selection_protocol != protocol ||
+      protocol < required_selection_protocol_.load()) {
     RecordConfigurationRefusal();
     return FinishCheckedStartup(attempt, StartupResult::kConfigurationRefused);
   }
@@ -339,8 +361,8 @@ StartupResult Updater::InitForStartup(
   return FinishCheckedStartup(attempt, StartupResult::kAdmitted);
 }
 
-bool Updater::RequiresSelectionV2() const {
-  return selection_v2_required_.load();
+bool Updater::RequiresPreparedSelection() const {
+  return required_selection_protocol_.load() > 1;
 }
 
 CheckedStartupAttempt Updater::NewStartupAttempt() {
@@ -552,8 +574,14 @@ void Updater::BindLaunchCallbacks(Settings& settings) {
   }
 }
 
-void Updater::RequireSelectionV2(const CheckedStartupAttempt& attempt) {
-  selection_v2_required_.store(true);
+void Updater::RequireSelectionProtocol(const CheckedStartupAttempt& attempt,
+                                       uint32_t protocol) {
+  const auto required = std::max(protocol, 2u);
+  auto previous = required_selection_protocol_.load();
+  while (previous < required &&
+         !required_selection_protocol_.compare_exchange_weak(previous,
+                                                             required)) {
+  }
   RequirePreparedBootSource(attempt);
 }
 
@@ -612,87 +640,115 @@ bool Updater::LoadPreparedBootSource(
   if (!AllowsStartupWork(attempt)) {
     return false;
   }
+  const bool hardened = EnforcesInstalledPolicy();
   if (prepared_recovery_failed_.load()) {
     // Retain the unresolved breadcrumb for crash recovery. A later engine
     // must not try the candidate again in this process.
-    return loaded_selection_id_.load() == 0 && AllowsStartupWork(attempt) &&
-           load_base();
+    return !hardened && loaded_selection_id_.load() == 0 &&
+           AllowsStartupWork(attempt) && load_base();
   }
   auto source = PrepareStartupSource(attempt);
-  if (!source) {
-    return false;
-  }
   std::unique_lock<std::mutex> lock(prepared_load_mutex_);
   if (!AllowsStartupWork(attempt)) {
     return false;
   }
-  const auto loaded_id = loaded_selection_id_.load();
-  const auto run_patch = [&] {
-    if (EnforcesInstalledPolicy() &&
-        source->kind() == PreparedBootSource::Kind::kPath) {
+  enum class PatchLoad { kLoaded, kCommitRefused, kLoaderFailed };
+  const auto run_patch = [&]() -> PatchLoad {
+    if (hardened && source->kind() == PreparedBootSource::Kind::kPath) {
       // The PATH consumer commits the digest of its owned bytes.
-      return AllowsStartupWork(attempt) && load_patch(*source);
+      return AllowsStartupWork(attempt) && load_patch(*source)
+                 ? PatchLoad::kLoaded
+                 : PatchLoad::kLoaderFailed;
     }
     const auto identity = PreparedSourceIdentity(source->selection_id());
-    if (EnforcesInstalledPolicy()) {
+    if (hardened) {
       if (!CommitStartupSource(attempt, false, identity)) {
-        return false;
+        return PatchLoad::kCommitRefused;
       }
       if (!load_patch(*source)) {
         if (loaded_selection_id_.load() == 0) {
           ReportLaunchFailure(attempt);
         }
-        return false;
+        return PatchLoad::kLoaderFailed;
       }
-      return true;
+      return PatchLoad::kLoaded;
     }
-    return AllowsStartupWork(attempt) && load_patch(*source) &&
-           CommitStartupSource(attempt, false, identity);
+    const bool loaded = AllowsStartupWork(attempt) && load_patch(*source) &&
+                        CommitStartupSource(attempt, false, identity);
+    return loaded ? PatchLoad::kLoaded : PatchLoad::kLoaderFailed;
   };
   const auto run_base = [&] {
-    if (EnforcesInstalledPolicy()) {
+    if (hardened) {
       return AllowsStartupWork(attempt) && load_base();
     }
     return AllowsStartupWork(attempt) && load_base() &&
            CommitStartupSource(attempt, true, "B");
   };
+  const auto can_retry_base = [&] {
+    if (loaded_selection_id_.load() != 0 || prepared_recovery_failed_.load() ||
+        !AllowsStartupWork(attempt)) {
+      return false;
+    }
+    if (!hardened) {
+      return true;
+    }
+    std::lock_guard<std::mutex> startup_lock(startup_mutex_);
+    return attempt && attempt == current_startup_ &&
+           attempt->admission_ == CheckedStartupState::Admission::kAdmitted &&
+           !attempt->consuming_ && !attempt->confirmed_source_;
+  };
+  const auto retry_base = [&] {
+    if (!can_retry_base()) {
+      return false;
+    }
+    // Release the old lease before asking Rust for the current process choice.
+    // A committed choice stays pinned there. Only an explicit BASE can recover.
+    lock.unlock();
+    source.reset();
+    auto fallback = PrepareStartupSource(attempt);
+    lock.lock();
+    return fallback && fallback->kind() == PreparedBootSource::Kind::kBase &&
+           can_retry_base() &&
+           BeginBootSource(fallback->selection_id(), attempt) &&
+           run_base();
+  };
+  if (!source) {
+    // A Windows memory lease can become unavailable after preparation and
+    // before it is acquired. Reopen the selection once without retrying a patch.
+    return hardened && retry_base();
+  }
+  const auto loaded_id = loaded_selection_id_.load();
   if (loaded_id != 0) {
     // A running process cannot switch images when a later engine fails to
     // consume its frozen PATH/FD. Refuse that engine without aborting the
     // selection or executing bundled instructions alongside the loaded patch.
     return source->kind() != PreparedBootSource::Kind::kBase &&
            source->selection_id() == loaded_id &&
-           BeginBootSource(loaded_id, attempt) && run_patch();
+           BeginBootSource(loaded_id, attempt) &&
+           run_patch() == PatchLoad::kLoaded;
   }
   if (prepared_recovery_failed_.load()) {
-    return AllowsStartupWork(attempt) && load_base();
+    return !hardened && AllowsStartupWork(attempt) && load_base();
   }
   if (BeginBootSource(source->selection_id(), attempt)) {
     if (source->kind() == PreparedBootSource::Kind::kBase) {
       return run_base();
     }
-    if (run_patch()) {
+    const auto result = run_patch();
+    if (result == PatchLoad::kLoaded) {
       loaded_selection_id_.store(source->selection_id());
       return true;
     }
-#if SHOREBIRD_SECURITY_HARDENED
-    // The native loader was granted a process source. Its failure is terminal
-    // for this boot attempt, even if a legacy loader could try another image.
-    if (EnforcesInstalledPolicy()) {
-      return false;
+    if (hardened) {
+      // Once the loader runs it can have executed instructions from the
+      // committed source. Only refusal before dispatch permits BASE recovery.
+      return result == PatchLoad::kCommitRefused && retry_base();
     }
-#endif
     if (!AbortBootSource(source->selection_id())) {
       return AllowsStartupWork(attempt) && load_base();
     }
   }
-  // A stale token or returned loader failure invalidates the old selection.
-  // Never retry it, ask for a different patch, or fall through to legacy APIs.
-  lock.unlock();
-  source = PrepareStartupSource(attempt);
-  lock.lock();
-  return source && source->kind() == PreparedBootSource::Kind::kBase &&
-         BeginBootSource(source->selection_id(), attempt) && run_base();
+  return retry_base();
 }
 
 void Updater::ReportLaunchStart(const CheckedStartupAttempt& attempt) {
@@ -913,6 +969,12 @@ bool RealUpdater::DoInitWithHost(const AppConfig& config,
     return Updater::DoInitWithHost(config, establish_host);
   }
 #endif
+  if (config.selection_protocol == 3 &&
+      !EnsurePlatformInstallationKeyProvider(config.app_storage_dir,
+                                             config.installation_key_app_id)) {
+    RecordConfigurationRefusal();
+    return false;
+  }
   // Convert paths to C strings
   std::vector<const char*> c_paths;
   c_paths.reserve(config.original_libapp_paths.size());
@@ -936,7 +998,7 @@ bool RealUpdater::DoInitWithHost(const AppConfig& config,
 
   if (establish_host) {
     const ::FileCallbacks baseline =
-        config.selection_protocol_v2
+        config.UsesPreparedSelection()
             ? ::FileCallbacks{config.release_baseline_callbacks.open,
                               config.release_baseline_callbacks.read,
                               config.release_baseline_callbacks.seek,
@@ -953,9 +1015,12 @@ bool RealUpdater::DoInitWithHost(const AppConfig& config,
         config.macos_resource
             ? std::optional(MacOSResourceLocator(*config.macos_resource))
             : std::nullopt;
-    return shorebird_init_with_host(
+    const auto initialize = config.selection_protocol == 3
+                                ? shorebird_init_selection_v3_with_host
+                                : shorebird_init_with_host;
+    return initialize(
         &params, rust_callbacks, config.yaml_config.c_str(), &options,
-        config.selection_protocol_v2 ? config.release_scope_json.c_str()
+        config.UsesPreparedSelection() ? config.release_scope_json.c_str()
                                      : nullptr,
         baseline,
         [](void* context, uint8_t* fingerprint) {
@@ -969,7 +1034,7 @@ bool RealUpdater::DoInitWithHost(const AppConfig& config,
         &attempt, locator ? &*locator : nullptr);
   }
 
-  if (config.selection_protocol_v2) {
+  if (config.UsesPreparedSelection()) {
     ::FileCallbacks baseline = {config.release_baseline_callbacks.open,
                                 config.release_baseline_callbacks.read,
                                 config.release_baseline_callbacks.seek,
@@ -982,7 +1047,10 @@ bool RealUpdater::DoInitWithHost(const AppConfig& config,
     options.native_source_capability = 1;
 #endif
     options.max_native_image_bytes = config.max_native_image_bytes;
-    return shorebird_init_selection_v2(
+    const auto initialize = config.selection_protocol == 3
+                                ? shorebird_init_selection_v3
+                                : shorebird_init_selection_v2;
+    return initialize(
         &params, rust_callbacks, config.yaml_config.c_str(), &options,
         config.release_scope_json.c_str(), baseline);
   }
@@ -1008,6 +1076,15 @@ bool RealUpdater::DoInitWithHost(const AppConfig& config,
 #endif
   }
   return shorebird_init(&params, rust_callbacks, config.yaml_config.c_str());
+}
+
+bool RealUpdater::ResolveInterpreterKeyV3(uint64_t selection_id,
+                                          const uint8_t* sha256,
+                                          std::string_view key_id,
+                                          uint8_t* out) {
+  return shorebird_resolve_interpreter_key_v3(
+      selection_id, sha256, 32,
+      reinterpret_cast<const uint8_t*>(key_id.data()), key_id.size(), out, 32);
 }
 
 std::unique_ptr<PreparedBootSource> RealUpdater::PrepareBootSource() {

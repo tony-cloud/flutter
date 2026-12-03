@@ -37,6 +37,24 @@ TEST(UpdaterV2Marker, DirectConfigurationCannotIgnoreCompiledProtocol) {
   Updater::ResetLaunchStateForTesting();
 }
 
+TEST(UpdaterV3Marker, RefusalCannotDowngradeToEitherEarlierRoute) {
+  Updater::ResetLaunchStateForTesting();
+  MockUpdater updater;
+  AppConfig config;
+  config.yaml_config = "selection_protocol: 3\n";
+  EXPECT_FALSE(updater.Init(config));
+  config.selection_protocol = 2;
+  EXPECT_FALSE(updater.Init(config));
+  config.yaml_config = "selection_protocol: 2\n";
+  EXPECT_FALSE(updater.Init(config));
+  EXPECT_EQ(updater.init_count(), 0);
+
+  config.selection_protocol = 3;
+  config.yaml_config = "selection_protocol: 3\n";
+  EXPECT_TRUE(updater.Init(config));
+  EXPECT_EQ(updater.init_count(), 1);
+  Updater::ResetLaunchStateForTesting();
+}
 TEST(UpdaterSecurityProfile, EngineProfileIsOneOfTheContractProfiles) {
   const std::string profile = EngineSecurityProfile();
 #if SHOREBIRD_SECURITY_DIVERSIFIED
@@ -376,6 +394,8 @@ class StartupCheckpoint {
 
 class CheckedUpdater : public MockUpdater {
  public:
+  enum class RepreparedSource { kSamePatch, kBase, kDifferentPatch };
+
   bool EnforcesInstalledPolicy() const override { return true; }
 
   StartupResult AdmitInstalledYaml(const std::string& yaml) override {
@@ -409,12 +429,21 @@ class CheckedUpdater : public MockUpdater {
 
   std::unique_ptr<PreparedBootSource> PrepareBootSource() override {
     ++preparations;
+    if (std::exchange(refuse_memory_lease_once, false)) {
+      RefreshPreparedSelection();
+      return nullptr;
+    }
+    if (selected_base_) {
+      return std::make_unique<PreparedBootSource>(
+          PreparedBootSource::Kind::kBase, selection_id, 0, 0, -1, "");
+    }
     return std::make_unique<PreparedBootSource>(
         PreparedBootSource::Kind::kMemory, selection_id, 7, 1, -1, "",
         std::make_shared<const uint8_t>(0x62));
   }
 
   bool DoBeginBootSource(uint64_t id) override {
+    ++begins;
     if (before_reservation) {
       before_reservation->Pause();
     }
@@ -428,10 +457,15 @@ class CheckedUpdater : public MockUpdater {
     if (during_commit) {
       during_commit->Pause();
     }
-    if (sticky_ || !commit_result || bundled_base ||
-        independently_proven_base ||
-        identity != PreparedSourceIdentity(selection_id) ||
+    const auto expected =
+        bundled_base ? "Bbundled" : PreparedSourceIdentity(selection_id);
+    if (sticky_ || bundled_base != selected_base_ || independently_proven_base ||
+        identity != expected ||
         (!source_identity_.empty() && source_identity_ != identity)) {
+      return false;
+    }
+    if (!bundled_base && !commit_result) {
+      RefreshPreparedSelection();
       return false;
     }
     source_identity_ = identity;
@@ -441,12 +475,23 @@ class CheckedUpdater : public MockUpdater {
   StartupCheckpoint* before_reservation = nullptr;
   StartupCheckpoint* during_commit = nullptr;
   bool commit_result = true;
+  bool refuse_memory_lease_once = false;
+  RepreparedSource reprepare = RepreparedSource::kSamePatch;
   uint64_t selection_id = 41;
   std::atomic<int> preparations = 0;
+  std::atomic<int> begins = 0;
   std::atomic<int> commits = 0;
 
  private:
+  void RefreshPreparedSelection() {
+    if (reprepare != RepreparedSource::kSamePatch) {
+      ++selection_id;
+      selected_base_ = reprepare == RepreparedSource::kBase;
+    }
+  }
+
   std::atomic<bool> sticky_ = false;
+  bool selected_base_ = false;
   std::string source_identity_;
 };
 
@@ -469,8 +514,15 @@ class CheckedStartupAttemptTest : public ::testing::Test {
     AppConfig config;
     config.startup_attempt = Updater::NewStartupAttempt();
     config.yaml_config = "selection_protocol: 2\n";
-    config.selection_protocol_v2 = true;
+    config.selection_protocol = 2;
     config.release_scope_json = valid_scope ? "accepted scope" : "bad scope";
+    return config;
+  }
+
+  static AppConfig V3Configuration() {
+    auto config = Configuration();
+    config.yaml_config = "selection_protocol: 3\n";
+    config.selection_protocol = 3;
     return config;
   }
 
@@ -493,11 +545,16 @@ class CheckedStartupAttemptTest : public ::testing::Test {
           ++loads_;
           return loader_result;
         },
-        [] { return false; });
+        [&] {
+          ++base_loads_;
+          return updater_->CommitStartupSource(config.startup_attempt, true,
+                                               "Bbundled");
+        });
   }
 
   CheckedUpdater* updater_;
   std::atomic<int> loads_ = 0;
+  std::atomic<int> base_loads_ = 0;
 };
 
 }  // namespace
@@ -602,6 +659,92 @@ TEST_F(CheckedStartupAttemptTest, RefusedCommitCannotCreateLaunchReceipt) {
   EXPECT_EQ(updater_->launch_failure_count(), 0);
 }
 
+TEST_F(CheckedStartupAttemptTest, RefusedNativeCommitLoadsOnlyFreshBase) {
+  const auto admitted = V3Configuration();
+  ASSERT_TRUE(updater_->Init(admitted));
+  updater_->commit_result = false;
+  updater_->reprepare = CheckedUpdater::RepreparedSource::kBase;
+
+  EXPECT_TRUE(Load(admitted));
+  EXPECT_EQ(updater_->preparations.load(), 2);
+  EXPECT_EQ(updater_->begins.load(), 2);
+  EXPECT_EQ(updater_->commits.load(), 2);
+  EXPECT_EQ(loads_.load(), 0);
+  EXPECT_EQ(base_loads_.load(), 1);
+  EXPECT_TRUE(
+      BindSettings(admitted).shorebird_checked_main_result_callback(true));
+  EXPECT_EQ(updater_->launch_success_count(), 1);
+  EXPECT_EQ(updater_->launch_failure_count(), 0);
+}
+
+TEST_F(CheckedStartupAttemptTest, RefusedInitialMemoryLeaseLoadsOnlyFreshBase) {
+  const auto admitted = V3Configuration();
+  ASSERT_TRUE(updater_->Init(admitted));
+  updater_->refuse_memory_lease_once = true;
+  updater_->reprepare = CheckedUpdater::RepreparedSource::kBase;
+
+  EXPECT_TRUE(Load(admitted));
+  EXPECT_EQ(updater_->preparations.load(), 2);
+  EXPECT_EQ(updater_->begins.load(), 1);
+  EXPECT_EQ(updater_->commits.load(), 1);
+  EXPECT_EQ(loads_.load(), 0);
+  EXPECT_EQ(base_loads_.load(), 1);
+}
+
+TEST_F(CheckedStartupAttemptTest, RefusedNativeCommitNeverRetriesAnotherPatch) {
+  const auto admitted = V3Configuration();
+  ASSERT_TRUE(updater_->Init(admitted));
+  updater_->commit_result = false;
+  updater_->reprepare = CheckedUpdater::RepreparedSource::kDifferentPatch;
+
+  EXPECT_FALSE(Load(admitted));
+  EXPECT_EQ(updater_->preparations.load(), 2);
+  EXPECT_EQ(updater_->begins.load(), 1);
+  EXPECT_EQ(updater_->commits.load(), 1);
+  EXPECT_EQ(loads_.load(), 0);
+  EXPECT_EQ(base_loads_.load(), 0);
+}
+
+TEST_F(CheckedStartupAttemptTest, StickyRefusalDuringCommitStopsBaseRecovery) {
+  const auto admitted = V3Configuration();
+  ASSERT_TRUE(updater_->Init(admitted));
+  StartupCheckpoint checkpoint;
+  updater_->during_commit = &checkpoint;
+  updater_->commit_result = false;
+  updater_->reprepare = CheckedUpdater::RepreparedSource::kBase;
+  bool loaded;
+  std::thread loader([&] { loaded = Load(admitted); });
+  checkpoint.WaitForPause();
+  auto changed = V3Configuration();
+  changed.yaml_config = "changed installed bytes";
+  EXPECT_EQ(updater_->InitForStartup(changed),
+            StartupResult::kIntegrityRefused);
+  checkpoint.Release();
+  loader.join();
+
+  EXPECT_FALSE(loaded);
+  EXPECT_EQ(updater_->preparations.load(), 1);
+  EXPECT_EQ(updater_->begins.load(), 1);
+  EXPECT_EQ(updater_->commits.load(), 1);
+  EXPECT_EQ(loads_.load(), 0);
+  EXPECT_EQ(base_loads_.load(), 0);
+  EXPECT_EQ(updater_->launch_failure_count(), 0);
+}
+
+TEST_F(CheckedStartupAttemptTest, LostMemoryLeaseCannotReplaceLoadedImage) {
+  const auto admitted = V3Configuration();
+  ASSERT_TRUE(updater_->Init(admitted));
+  ASSERT_TRUE(Load(admitted));
+  updater_->refuse_memory_lease_once = true;
+  updater_->reprepare = CheckedUpdater::RepreparedSource::kBase;
+
+  EXPECT_FALSE(Load(admitted));
+  EXPECT_EQ(updater_->preparations.load(), 2);
+  EXPECT_EQ(updater_->begins.load(), 1);
+  EXPECT_EQ(loads_.load(), 1);
+  EXPECT_EQ(base_loads_.load(), 0);
+}
+
 TEST_F(CheckedStartupAttemptTest,
        ReservedCommitSurvivesOrdinaryRefusalAndReportsItsOwnMain) {
   const auto admitted = Configuration();
@@ -648,14 +791,23 @@ TEST_F(CheckedStartupAttemptTest,
 }
 
 TEST_F(CheckedStartupAttemptTest, ActualLoaderFailureReportsWithoutAShell) {
-  const auto admitted = Configuration();
+  const auto admitted = V3Configuration();
   ASSERT_TRUE(updater_->Init(admitted));
   EXPECT_FALSE(Load(admitted, false));
+  EXPECT_EQ(updater_->preparations.load(), 1);
   EXPECT_EQ(loads_.load(), 1);
+  EXPECT_EQ(base_loads_.load(), 0);
   EXPECT_EQ(updater_->launch_failure_count(), 1);
   BindSettings(admitted).shorebird_launch_failure_callback();
   EXPECT_EQ(updater_->launch_failure_count(), 1);
   EXPECT_EQ(updater_->launch_success_count(), 0);
+
+  updater_->refuse_memory_lease_once = true;
+  updater_->reprepare = CheckedUpdater::RepreparedSource::kBase;
+  EXPECT_FALSE(Load(admitted));
+  EXPECT_EQ(updater_->preparations.load(), 2);
+  EXPECT_EQ(loads_.load(), 1);
+  EXPECT_EQ(base_loads_.load(), 0);
 }
 
 TEST_F(CheckedStartupAttemptTest,

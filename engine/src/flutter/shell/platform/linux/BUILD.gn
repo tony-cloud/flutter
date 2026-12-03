@@ -32,10 +32,16 @@ config("disable_fatal_link_warnings") {
   ldflags = [ "-Wl,--no-fatal-warnings" ]
 }
 
+_private_admission_exports =
+    "//flutter/shell/common/shorebird/private_admission_elf.map"
+
 if (build_glfw_shell) {
   shared_library("flutter_linux_glfw") {
     deps = [ "//flutter/shell/platform/glfw:flutter_glfw" ]
 
+    inputs = [ _private_admission_exports ]
+    ldflags = [ "-Wl,--version-script=" +
+                rebase_path(_private_admission_exports, root_build_dir) ]
     configs += [ ":disable_fatal_link_warnings" ]
 
     public_configs = [ "//flutter:config" ]
@@ -328,8 +334,6 @@ executable("flutter_linux_unittests") {
 shared_library("flutter_linux_gtk") {
   deps = [ ":flutter_linux" ]
 
-  _private_admission_exports =
-      "//flutter/shell/common/shorebird/private_admission_elf.map"
   inputs = [ _private_admission_exports ]
   ldflags = [
     "-Wl,-rpath,\$ORIGIN",

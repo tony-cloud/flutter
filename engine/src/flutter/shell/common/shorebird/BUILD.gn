@@ -6,6 +6,16 @@ if (is_ios || is_mac) {
   import("//build/config/darwin/darwin_sdk.gni")
 }
 
+if (is_linux) {
+  import("//build/config/linux/pkg_config.gni")
+  import("//flutter/shell/platform/glfw/config.gni")
+  if (!is_minimal_linux) {
+    pkg_config("installation_key_store_gio") {
+      packages = [ "gio-2.0" ]
+    }
+  }
+}
+
 source_set("snapshots_data_handle") {
   sources = [
     "snapshots_data_handle.cc",
@@ -151,11 +161,44 @@ source_set("updater") {
   include_dirs = [ "//flutter" ]
 
   if (shorebird_updater_supported) {
-    deps += [ ":build_rust_updater" ]
+    sources += [
+      "shorebird_installation_key_provider.cc",
+      "shorebird_installation_key_provider.h",
+    ]
+    deps += [
+      ":build_rust_updater",
+      "//flutter/third_party/boringssl",
+    ]
     libs = [ shorebird_updater_output_lib ]
 
     if (is_win) {
-      libs += [ "userenv.lib" ]
+      sources += [ "shorebird_installation_key_provider_win.cc" ]
+      libs += [
+        "advapi32.lib",
+        "crypt32.lib",
+        "ncrypt.lib",
+        "ole32.lib",
+        "shell32.lib",
+        "tbs.lib",
+        "userenv.lib",
+      ]
+    } else if (is_mac || is_ios) {
+      sources += [ "shorebird_installation_key_provider_apple.mm" ]
+      cflags_objcc = flutter_cflags_objcc
+      frameworks = [
+        "Foundation.framework",
+        "LocalAuthentication.framework",
+        "Security.framework",
+      ]
+    } else if (is_android) {
+      sources += [
+        "//flutter/shell/platform/android/shorebird_installation_key_provider_android.cc",
+        "//flutter/shell/platform/android/shorebird_installation_key_provider_android.h",
+      ]
+    } else if (is_linux && !is_minimal_linux) {
+      sources += [ "shorebird_installation_key_provider_linux.cc" ]
+      configs += [ ":installation_key_store_gio" ]
+      defines = [ "SHOREBIRD_HAS_LINUX_INSTALLATION_KEYS=1" ]
     }
   }
 }
@@ -196,6 +239,9 @@ if (enable_unittests) {
       "snapshots_data_handle_unittests.cc",
       "updater_unittests.cc",
     ]
+    if (shorebird_updater_supported) {
+      sources += [ "shorebird_installation_key_provider_unittests.cc" ]
+    }
 
     deps = [
       ":shorebird",

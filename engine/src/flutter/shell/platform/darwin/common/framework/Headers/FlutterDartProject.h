@@ -39,6 +39,16 @@ bool shorebird_set_patch_decryption_key_provider_v2(
 // Returns false after initialization. Requires strict signed-response policies.
 bool shorebird_set_patch_decryption_key_provider(
     FlutterShorebirdPatchDecryptionKeyProvider _Nullable provider);
+struct ShorebirdInstallationKeyProviderV3;
+bool shorebird_set_installation_key_provider_v3(
+    const struct ShorebirdInstallationKeyProviderV3* _Nonnull provider);
+// Begin on an admitted release, then pass the public JSON through the app's
+// authenticated account flow. Free the returned copy when it is no longer used.
+char* _Nullable shorebird_begin_installation_enrollment_v3(void);
+void shorebird_free_string(const char* _Nullable value);
+bool shorebird_complete_installation_enrollment_v3(
+    const uint8_t* _Nonnull binding_receipt_json,
+    size_t length);
 #ifdef __cplusplus
 }
 #endif

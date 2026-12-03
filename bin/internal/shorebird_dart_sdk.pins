@@ -4,4 +4,4 @@
 schema open-shorebird.dart-sdk-lock
 contract_version 1
 engine_revision 44a553c3b3c7797c7f0f20961d46a8b17e06444c
-dart_sdk_revision 839054e060cdeb1b5ece11d10be9a1f1dfa2c105
+dart_sdk_revision b92ddc2879809ef39957e0427f355391098bd4e1

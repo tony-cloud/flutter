@@ -4,10 +4,12 @@
 #ifndef FLUTTER_RUNTIME_SHOREBIRD_INTERPRETER_PATCH_H_
 #define FLUTTER_RUNTIME_SHOREBIRD_INTERPRETER_PATCH_H_
 
+#include <array>
 #include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "flutter/fml/mapping.h"
 #include "third_party/dart/runtime/include/dart_api.h"
@@ -19,6 +21,8 @@ enum class InterpreterPatchTarget { kIOSArm64, kMacOSArm64, kMacOSX64 };
 
 // Immutable expectations from the signed application bundle. The future patch
 // hash comes from the authenticated envelope, never from baseline settings.
+using InterpreterArtifactDigest = std::array<uint8_t, 32>;
+
 struct InterpreterPatchConfig {
   std::string path;
   InterpreterPatchTarget target = InterpreterPatchTarget::kIOSArm64;
@@ -35,9 +39,10 @@ struct InterpreterPatchConfig {
   bool strict_verification = false;
   bool full_replacement = false;
   std::string host_abi;
-  // V2 authority is copied from the prepared updater token, never from YAML
+  // Checked authority is copied from the prepared updater token, never from YAML
   // or envelope strings. Keep the exact bytes alive across later engines.
-  bool selection_protocol_v2 = false;
+  uint32_t selection_protocol = 1;
+  bool UsesPreparedSelection() const { return selection_protocol > 1; }
   std::string release_version;
   std::string runtime_profile;
   std::string verified_selection_json;
@@ -46,6 +51,9 @@ struct InterpreterPatchConfig {
   std::shared_ptr<const fml::Mapping> owned_artifact;
   bool owned_artifact_read_failed = false;
   std::function<bool()> allow_operation;
+  std::function<bool(const InterpreterArtifactDigest&, std::string_view,
+                     uint8_t*)>
+      resolve_installation_key;
   std::function<bool()> begin_boot_source;
   std::function<bool(bool)> abort_boot_source;
   // Authorization is checked at cold process begin. Later engines reuse the
@@ -69,6 +77,8 @@ struct InterpreterReplacementBaseConfig {
 
 inline constexpr char kInterpreterBaseAsset[] =
     "shorebird_interpreter_base.bytecode";
+inline constexpr size_t kMaxInterpreterArtifactBytes = 256 * 1024 * 1024;
+inline constexpr size_t kMaxV3InterpreterArtifactBytes = 128 * 1024 * 1024;
 
 using InterpreterKeyProviderV2 = std::function<
     bool(const char*, const std::string&, uint8_t*, intptr_t, intptr_t*)>;
@@ -126,7 +136,8 @@ class InterpreterPatchApi {
 // Reads a bounded file into owned storage. Verification and VM installation
 // consume these same immutable bytes, independent of future path mutations.
 std::shared_ptr<const fml::Mapping> LoadOwnedInterpreterArtifact(
-    const std::string& path);
+    const std::string& path,
+    size_t max_bytes = kMaxInterpreterArtifactBytes);
 std::string ImageSourceIdentity(char kind, const fml::Mapping& image);
 
 // Called inside the base root isolate's Dart scope, after libraries exist and

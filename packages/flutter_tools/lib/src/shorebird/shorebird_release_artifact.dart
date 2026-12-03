@@ -18,6 +18,9 @@ import 'shorebird_deployment_trust.dart';
 import 'shorebird_ed25519.dart';
 import 'shorebird_json.dart';
 import 'shorebird_release_trust.dart';
+import 'shorebird_replacement.dart';
+import 'shorebird_selection.dart';
+import 'shorebird_update_service_trust.dart';
 
 /// The platforms whose distributables can be re-verified.
 const kShorebirdVerifiablePlatforms = <String>['android', 'ios', 'macos', 'windows', 'linux'];
@@ -309,6 +312,11 @@ ShorebirdVerifiedManifest verifyShorebirdBuildManifest(
     _fail('manifest_policy_mismatch', 'the YAML declaration differs from the toolchain');
   }
   _verifyConfigFloor(yaml, expected);
+  try {
+    verifyShorebirdSignedUpdateServiceTrust(yaml, config, verificationTime ?? DateTime.now());
+  } on FormatException catch (error) {
+    _fail('manifest_policy_mismatch', error.message);
+  }
   final Object? appId = yaml['app_id'];
   final Object? selectionProtocol = yaml['selection_protocol'];
   final Object? releaseBuildId = yaml['aot_patch_app_build_id'];
@@ -321,10 +329,13 @@ ShorebirdVerifiedManifest verifyShorebirdBuildManifest(
                 multiLine: true,
               ).hasMatch(config))) ||
       (yaml.containsKey('selection_protocol') &&
-          (selectionProtocol is! int || !const <int>{1, 2}.contains(selectionProtocol))) ||
-      (platform == 'linux' &&
-          selectionProtocol == 2 &&
-          (releaseBuildId is! String || releaseBuildId.isEmpty))) {
+          (selectionProtocol is! int || !const <int>{1, 2, 3}.contains(selectionProtocol))) ||
+      ((selectionProtocol == 3 || (platform == 'linux' && selectionProtocol == 2)) &&
+          (releaseBuildId is! String || releaseBuildId.isEmpty)) ||
+      (selectionProtocol == 3 &&
+          (expected.developmentExceptions ||
+              yaml['patch_verification'] != 'strict' ||
+              yaml['patch_response_verification'] != 'required'))) {
     _fail(
       'manifest_policy_mismatch',
       'invalid authenticated app ID, update policy or selection protocol',
@@ -382,16 +393,19 @@ Map<(String, String), String> _manifestModules(Object? value) {
 }
 
 void _verifyConfigFloor(YamlMap yaml, ShorebirdExpectedPolicy expected) {
-  final Object? key = yaml['patch_public_key'];
-  if (key is! String || key.trim().isEmpty) {
-    _fail('manifest_policy_mismatch', 'missing authenticated patch public key');
-  }
-  try {
-    if (base64.encode(base64.decode(key.trim())) != key.trim()) {
-      throw const FormatException('noncanonical key');
+  if (yaml['selection_protocol'] != 3 || yaml.containsKey('patch_public_key')) {
+    final Object? key = yaml['patch_public_key'];
+    if (key is! String || key.trim().isEmpty) {
+      _fail('manifest_policy_mismatch', 'missing authenticated patch public key');
     }
-  } on FormatException {
-    _fail('manifest_policy_mismatch', 'invalid authenticated patch public key');
+    try {
+      final String encoded = yaml['selection_protocol'] == 3 ? key : key.trim();
+      if (base64.encode(base64.decode(encoded)) != encoded) {
+        throw const FormatException('noncanonical key');
+      }
+    } on FormatException {
+      _fail('manifest_policy_mismatch', 'invalid authenticated patch public key');
+    }
   }
   final Object? url = yaml['base_url'];
   final Uri? uri = url is String ? Uri.tryParse(url) : null;
@@ -670,6 +684,113 @@ void _verifyMacosAliases(FileSystem fs, String root) {
   check('Contents/Frameworks/App.framework/Resources/flutter_assets/$_yamlName', _macosYaml);
 }
 
+/// Collects publication facts from the exact loader and baseline bytes used
+/// for final-host verification. Linux also passes these file hashes to its
+/// privileged deployment evidence check.
+List<Map<String, Object?>> _publicationTargets({
+  required String platform,
+  required Map<String, Uint8List Function()> entries,
+  required Map<String, Uint8List Function()> androidImages,
+  required Map<String, String> observedHashes,
+  required Map<String, ShorebirdVerifiedManifest> policies,
+  required Map<String, Set<String>> loaderArches,
+}) {
+  final targets = <Map<String, Object?>>[];
+  final bool native = const <String>{'android', 'linux', 'windows'}.contains(platform);
+  for (final MapEntry<String, ShorebirdVerifiedManifest> entry in policies.entries) {
+    final ShorebirdVerifiedManifest policy = entry.value;
+    if (policy.selectionProtocol != 3) {
+      continue;
+    }
+    final String prefix = entry.key.substring(0, entry.key.lastIndexOf('/') + 1);
+    final List<String> arches = loaderArches[entry.key]!.toList()..sort();
+    const scopeFields = <String>{
+      'app_id',
+      'release_version',
+      'platform',
+      'arch',
+      'base_artifact_hash',
+      'host_abi_hash',
+      'runtime_profile',
+    };
+    final assigned = <String>{};
+    for (final arch in arches) {
+      final name = '${prefix}shorebird_release_scope_${platform}_$arch.json';
+      assigned.add(name);
+      final Uint8List? bytes = entries[name]?.call();
+      if (bytes == null || bytes.isEmpty || bytes.length > 4096) {
+        _fail('artifact_scope', 'missing or oversized final-host release scope');
+      }
+      final Object? decoded;
+      try {
+        decoded = decodeShorebirdJson(utf8.decode(bytes), document: 'release scope');
+      } on FormatException {
+        _fail('artifact_scope', 'invalid final-host release scope');
+      }
+      if (decoded is! Map<String, Object?> ||
+          decoded.length != scopeFields.length ||
+          !decoded.keys.toSet().containsAll(scopeFields) ||
+          decoded['app_id'] != policy.appId ||
+          decoded['release_version'] != policy.releaseBuildId ||
+          decoded['platform'] != platform ||
+          decoded['arch'] != arch) {
+        _fail('artifact_scope', 'final-host release scope differs from the build manifest');
+      }
+      final Object? runtime = decoded['runtime_profile'];
+      final Object? hostAbi = decoded['host_abi_hash'];
+      final bool supported = switch (runtime) {
+        'native-aot' => native && hostAbi == null,
+        'interpreter-body' || 'interpreter-structural' => platform == 'ios' && hostAbi == null,
+        'interpreter-full' =>
+          !native && hostAbi is String && shorebirdLowerHexDigest.hasMatch(hostAbi),
+        _ => false,
+      };
+      if (!supported) {
+        _fail('artifact_scope', 'unsupported final-host runtime profile');
+      }
+      final String baseline = switch (platform) {
+        'android' =>
+          'lib/${kShorebirdAndroidAbiArches.entries.singleWhere((MapEntry<String, String> abi) => abi.value == arch).key}/libapp.so',
+        'linux' => 'lib/libapp.so',
+        'windows' => 'data/app.so',
+        _ =>
+          prefix +
+              (runtime == 'interpreter-full'
+                  ? kShorebirdReplacementBaseAsset
+                  : kShorebirdInterpreterBaseAsset),
+      };
+      final Uint8List? image = (platform == 'android' ? androidImages : entries)[baseline]?.call();
+      if (image == null || image.isEmpty) {
+        _fail('artifact_scope', 'missing final-host application baseline');
+      }
+      final digest = sha256.convert(image).toString();
+      if (digest != decoded['base_artifact_hash']) {
+        _fail('artifact_scope', 'final-host application baseline differs from its scope');
+      }
+      if (platform == 'linux') {
+        observedHashes[name] = sha256.convert(bytes).toString();
+        observedHashes[baseline] = digest;
+      }
+      targets.add(<String, Object?>{
+        'manifest_sha256': policy.manifestSha256,
+        'compiled_yaml_sha256': observedHashes[entry.key],
+        'scope': decoded,
+        'baseline_sha256': digest,
+      });
+    }
+    if (entries.keys.any(
+          (String name) =>
+              name.startsWith('${prefix}shorebird_release_scope_') &&
+              name.endsWith('.json') &&
+              !assigned.contains(name),
+        ) ||
+        platform == 'android' && androidImages.length != arches.length) {
+      _fail('artifact_scope', 'final-host targets differ from the requested architecture set');
+    }
+  }
+  return targets;
+}
+
 /// The verified content and, for final-host requests, native platform evidence.
 class ShorebirdArtifactReport {
   ShorebirdArtifactReport(
@@ -677,14 +798,16 @@ class ShorebirdArtifactReport {
     this.manifests,
     this.modules,
     this.policies,
-    this.distribution,
-  );
+    this.distribution, {
+    this.publicationTargets = const <Map<String, Object?>>[],
+  });
 
   final ShorebirdArtifactStage stage;
   final Map<String, String> manifests;
   final Map<(String, String), String> modules;
   final Map<String, ShorebirdVerifiedManifest> policies;
   final Map<String, Object?> distribution;
+  final List<Map<String, Object?>> publicationTargets;
 
   Map<String, Object?> toJson() => <String, Object?>{
     'verified': true,
@@ -692,6 +815,7 @@ class ShorebirdArtifactReport {
     'distribution_verified': stage == ShorebirdArtifactStage.finalHost,
     'stage': stage.cliName,
     'distribution': distribution,
+    if (publicationTargets.isNotEmpty) 'publication_targets': publicationTargets,
     'manifests': <Object>[
       for (final MapEntry<String, String> m in manifests.entries)
         <String, Object?>{
@@ -768,13 +892,14 @@ ShorebirdArtifactReport verifyShorebirdReleaseArtifact({
   }
   final policies = <String, ShorebirdVerifiedManifest>{};
   final observedHashes = <String, String>{};
+  final loaderArches = <String, Set<String>>{};
   for (final String path in paths.keys) {
     final Uint8List Function()? read = entries[path];
     if (read == null) {
       _fail('artifact_no_config', '$path is missing at its loader location');
     }
     final Uint8List bytes = read();
-    if (platform == 'linux' && stage == ShorebirdArtifactStage.finalHost) {
+    if (stage == ShorebirdArtifactStage.finalHost) {
       observedHashes[path] = sha256.convert(bytes).toString();
     }
     final String text;
@@ -900,10 +1025,27 @@ ShorebirdArtifactReport verifyShorebirdReleaseArtifact({
     }
   }
 
+  final androidImages = <String, Uint8List Function()>{};
+  void collectAndroidBaselines(Map<String, Uint8List Function()> files) {
+    for (final MapEntry<String, Uint8List Function()> file in files.entries) {
+      if (RegExp(r'^lib/[^/]+/libapp[.]so$').hasMatch(file.key)) {
+        if (androidImages.containsKey(file.key)) {
+          _fail('artifact_ambiguous', 'multiple Android application baselines');
+        }
+        androidImages[file.key] = file.value;
+      }
+    }
+  }
+
   if (android) {
     final String path = paths.keys.single;
     final ShorebirdVerifiedManifest manifest = policies[path]!;
     final Set<String> arches = verifyEngines(entries, manifest, null, artifactPath);
+    final bool publication =
+        stage == ShorebirdArtifactStage.finalHost && manifest.selectionProtocol == 3;
+    if (publication) {
+      collectAndroidBaselines(entries);
+    }
     final files = <String>{fileSystem.path.absolute(artifactPath)};
     for (final apk in splitApks) {
       if (!apk.endsWith('.apk') || !files.add(fileSystem.path.absolute(apk))) {
@@ -917,13 +1059,18 @@ ShorebirdArtifactReport verifyShorebirdReleaseArtifact({
         }
       }
       arches.addAll(verifyEngines(split, manifest, null, apk));
+      if (publication) {
+        collectAndroidBaselines(split);
+      }
     }
     checkCoverage(arches, manifest, path);
+    loaderArches[path] = arches;
   } else {
     for (final MapEntry<String, String?> path in paths.entries) {
       final ShorebirdVerifiedManifest manifest = policies[path.key]!;
       final Set<String> arches = verifyEngines(entries, manifest, path.value, artifactPath);
       checkCoverage(arches, manifest, path.key);
+      loaderArches[path.key] = arches;
     }
   }
   for (final String path in entries.keys) {
@@ -937,6 +1084,7 @@ ShorebirdArtifactReport verifyShorebirdReleaseArtifact({
   }
 
   final Map<String, Object?> distribution;
+  var publicationTargets = const <Map<String, Object?>>[];
   if (stage == ShorebirdArtifactStage.finalHost) {
     if (expected.developmentExceptions || verifyDistribution == null) {
       _fail(
@@ -944,6 +1092,14 @@ ShorebirdArtifactReport verifyShorebirdReleaseArtifact({
         'the final-host stage requires a native production verifier',
       );
     }
+    publicationTargets = _publicationTargets(
+      platform: platform,
+      entries: entries,
+      androidImages: androidImages,
+      observedHashes: observedHashes,
+      policies: policies,
+      loaderArches: loaderArches,
+    );
     distribution = verifyDistribution(
       ShorebirdDistributionInput(
         platform: platform,
@@ -963,6 +1119,18 @@ ShorebirdArtifactReport verifyShorebirdReleaseArtifact({
   } else {
     distribution = <String, Object?>{
       'status': 'pending',
+      if (appleApp || stage == ShorebirdArtifactStage.component && platform == 'ios')
+        if (policies.values.any(
+          (ShorebirdVerifiedManifest policy) => policy.selectionProtocol == 3,
+        ))
+          'installation_key_requirements': <String>[
+            if (platform == 'ios')
+              'Set ShorebirdInstallationKeyAccessGroup in the main Info.plist to '
+                  r'$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER).'
+            else
+              'The main macOS executable must claim com.apple.application-identifier.',
+            'Verify the authorized distribution signer and matching embedded profile, or the Apple-processed app.',
+          ],
       'reason': switch ((stage, platform, fileSystem.path.extension(artifactPath))) {
         (ShorebirdArtifactStage.component, _, _) =>
           modules.isEmpty ? 'host-engine-and-signature-pending' : 'host-signature-pending',
@@ -981,5 +1149,6 @@ ShorebirdArtifactReport verifyShorebirdReleaseArtifact({
     modules,
     policies,
     distribution,
+    publicationTargets: publicationTargets,
   );
 }

@@ -28,6 +28,8 @@ BigInt _inv(BigInt x) => x.modPow(_p - _two, _p);
 /// A point in extended twisted Edwards coordinates (X, Y, Z, T).
 typedef _Point = (BigInt, BigInt, BigInt, BigInt);
 
+final _Point _identity = (BigInt.zero, BigInt.one, BigInt.one, BigInt.zero);
+
 _Point _add(_Point p1, _Point p2) {
   final BigInt a = ((p1.$2 - p1.$1) * (p2.$2 - p2.$1)) % _p;
   final BigInt b = ((p1.$2 + p1.$1) * (p2.$2 + p2.$1)) % _p;
@@ -38,7 +40,7 @@ _Point _add(_Point p1, _Point p2) {
 }
 
 _Point _mul(BigInt scalar, _Point point) {
-  _Point result = (BigInt.zero, BigInt.one, BigInt.one, BigInt.zero);
+  _Point result = _identity;
   var s = scalar;
   var q = point;
   while (s > BigInt.zero) {
@@ -104,6 +106,14 @@ _Point? _decompress(List<int> bytes) {
   return (x, y, BigInt.one, (x * y) % _p);
 }
 
+bool _primeOrder(_Point point) => !_equal(point, _identity) && _equal(_mul(_l, point), _identity);
+
+/// A canonical, nonidentity Ed25519 point in the prime-order subgroup.
+bool ed25519PublicKeyIsValid(List<int> bytes) {
+  final _Point? point = _decompress(bytes);
+  return point != null && _primeOrder(point);
+}
+
 /// Whether [signature] is a valid Ed25519 signature of [message] by the
 /// 32-byte [publicKey].
 bool ed25519Verify(List<int> publicKey, List<int> message, List<int> signature) {
@@ -112,7 +122,7 @@ bool ed25519Verify(List<int> publicKey, List<int> message, List<int> signature) 
   }
   final _Point? a = _decompress(publicKey);
   final _Point? r = _decompress(signature.sublist(0, 32));
-  if (a == null || r == null) {
+  if (a == null || r == null || !_primeOrder(a) || !_primeOrder(r)) {
     return false;
   }
   final BigInt s = _littleEndian(signature.sublist(32));

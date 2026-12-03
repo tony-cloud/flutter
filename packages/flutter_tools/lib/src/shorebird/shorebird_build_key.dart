@@ -41,6 +41,8 @@ mixin ShorebirdPublicKeyBuildKey on Target {
     final String? publicKey = environment.platform.environment[kShorebirdPublicKeyEnvVar];
     return _withShorebirdDigest(super.buildKeyFor(environment), <String, String>{
       kShorebirdPublicKeyEnvVar: ?publicKey,
+      kShorebirdSelectionProtocolEnvVar:
+          ?environment.platform.environment[kShorebirdSelectionProtocolEnvVar],
       kShorebirdReleaseScopeEnvVar: ?environment.platform.environment[kShorebirdReleaseScopeEnvVar],
       if (environment.platform.environment[kShorebirdInterpreterBaseEnvVar] case final String path)
         'shorebirdInterpreterBaseSha256': sha256

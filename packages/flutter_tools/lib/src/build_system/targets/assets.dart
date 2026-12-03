@@ -142,10 +142,12 @@ Future<Depfile> copyAssets(
   );
   if (shorebirdConfiguration?.content case final DevFSFileContent content) {
     final Object? config = loadYaml(await (content.file as File).readAsString());
-    if (config is YamlMap && config['selection_protocol'] == 2) {
+    if (config is YamlMap &&
+        (const <int>{2, 3}.contains(config['selection_protocol']) ||
+            environment.platform.environment[kShorebirdSelectionProtocolEnvVar] == '3')) {
       if (buildMode != BuildMode.release || shorebirdConfiguration!.transformers.isNotEmpty) {
         throw const FormatException(
-          'Protocol 2 requires a release build and untransformed shorebird.yaml',
+          'The selection protocol requires a release build and untransformed shorebird.yaml',
         );
       }
       final Map<String, dynamic> compiled = compileShorebirdYaml(

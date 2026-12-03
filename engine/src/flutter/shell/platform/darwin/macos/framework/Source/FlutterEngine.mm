@@ -977,7 +977,7 @@ static void SetThreadPriority(FlutterThreadPriority priority) {
     }
     flutterArguments.aot_data = preparedPatch;
 #else
-    if (!updaterConfigured && flutter::shorebird::Updater::Instance().RequiresSelectionV2()) {
+    if (!updaterConfigured && flutter::shorebird::Updater::Instance().RequiresPreparedSelection()) {
       return NO;
     }
     if (_embedderAPI.RunsAOTCompiledDartCode()) {

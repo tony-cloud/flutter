@@ -3,6 +3,9 @@
 // found in the LICENSE file.
 
 import 'dart:convert';
+import 'dart:ffi' show Abi;
+
+import 'package:crypto/crypto.dart' show sha256;
 
 import '../base/file_system.dart';
 import 'shorebird_artifact_catalog.dart';
@@ -13,6 +16,8 @@ final shorebirdDigestPattern = RegExp(r'^[0-9a-f]{64}$');
 final _id = RegExp(r'^sha256:[0-9a-f]{64}$');
 final _revision = RegExp(r'^[0-9a-f]{40}$');
 final _size = RegExp(r'^[1-9][0-9]*$');
+const _localHost = 'darwin-arm64';
+const _localScope = 'darwin-arm64-android-arm64-native-runtime';
 
 typedef _SdkPin = ({String sha256, int size, ShorebirdMemberPin members});
 
@@ -31,6 +36,7 @@ class ShorebirdArtifactPins {
     this.lineage,
     this._root,
     this._floor,
+    this._localReleaseTrustSha,
   );
 
   factory ShorebirdArtifactPins.load(
@@ -95,6 +101,8 @@ class ShorebirdArtifactPins {
       'upstream_engine_revision',
       'catalog_sha256',
       'base_url',
+      'local_scope',
+      'local_scope_sha256',
     };
     for (final String line in lock.readAsLinesSync()) {
       if (line.isEmpty || line.startsWith('#')) {
@@ -129,8 +137,9 @@ class ShorebirdArtifactPins {
     final String? upstream = values['upstream_engine_revision'];
     final String? digest = values['catalog_sha256'];
     final String? baseUrl = values['base_url'];
+    final local = values['contract_version'] == '3';
     if (values['schema'] != 'open-shorebird.dart-sdk-lock' ||
-        values['contract_version'] != '2' ||
+        (values['contract_version'] != '2' && !local) ||
         values['engine_revision'] != actualEngine ||
         !_revision.hasMatch(actualEngine) ||
         !_revision.hasMatch(values['dart_sdk_revision'] ?? '') ||
@@ -141,9 +150,26 @@ class ShorebirdArtifactPins {
         !_revision.hasMatch(upstream) ||
         digest == null ||
         !shorebirdDigestPattern.hasMatch(digest) ||
-        sdk.length != shorebirdArtifactHosts.length ||
+        (!local &&
+            (sdk.length != shorebirdArtifactHosts.length ||
+                values.containsKey('local_scope') ||
+                values.containsKey('local_scope_sha256'))) ||
         (baseUrl != null && !shorebirdPermittedOrigin(Uri.parse(baseUrl)))) {
       _fail('The installed SDK pins do not match the hardened Flutter toolchain.');
+    }
+    String? localReleaseTrustSha;
+    if (local) {
+      final _SdkPin? localSdk = sdk['dart-sdk-$_localHost.zip'];
+      if (Abi.current() != Abi.macosArm64 ||
+          profile != 'hardened' ||
+          baseUrl != null ||
+          sdk.length != 1 ||
+          localSdk == null ||
+          values['local_scope'] != _localScope ||
+          !shorebirdDigestPattern.hasMatch(values['local_scope_sha256'] ?? '')) {
+        _fail('SDK lock v3 requires the protected native Darwin arm64 P4 scope.');
+      }
+      localReleaseTrustSha = _checkLocalScope(internal, values, id, root, floor, localSdk);
     }
     final String? pinnedLineage = lineage is String ? lineage : null;
     for (final MapEntry<String, String?> assertion in <String, String?>{
@@ -169,6 +195,7 @@ class ShorebirdArtifactPins {
       pinnedLineage,
       root,
       floor,
+      localReleaseTrustSha,
     );
   }
 
@@ -183,9 +210,161 @@ class ShorebirdArtifactPins {
   final String? lineage;
   final String _root;
   final int _floor;
+  final String? _localReleaseTrustSha;
   String get toolchainHex => toolchainId.substring('sha256:'.length);
 
   static Never _fail(String message) => throw ShorebirdCatalogException(message);
+
+  static String _checkLocalScope(
+    Directory internal,
+    Map<String, String> pins,
+    String id,
+    String releaseRoot,
+    int floor,
+    _SdkPin sdk,
+  ) {
+    final Directory flutter = internal.parent.parent;
+    final Directory root = flutter.parent;
+    final Directory protected = root.childDirectory('.shorebird-install');
+    final FileSystem fs = root.fileSystem;
+    bool protectedType(FileSystemEntity entity, FileSystemEntityType type) =>
+        fs.typeSync(entity.path, followLinks: false) == type && entity.statSync().mode & 0x12 == 0;
+    final File manifest = protected.childFile('members.tsv');
+    final File marker = internal.childFile('shorebird_install.tsv');
+    if (flutter.basename != 'flutter' ||
+        root.basename != _localHost ||
+        root.parent.basename != id.substring('sha256:'.length) ||
+        !protectedType(root, FileSystemEntityType.directory) ||
+        !protectedType(protected, FileSystemEntityType.directory) ||
+        !protectedType(manifest, FileSystemEntityType.file) ||
+        manifest.lengthSync() > 16 * 1024 * 1024 ||
+        !protectedType(marker, FileSystemEntityType.file) ||
+        marker.lengthSync() > 256 ||
+        marker.readAsStringSync() != '$id\t$_localHost\n') {
+      _fail('Select the protected native Darwin arm64 P4 installation.');
+    }
+    final List<String> inventory = manifest.readAsLinesSync();
+    List<int> pinnedFile(String path, int limit, {String? digest, int? size}) {
+      final File file = fs.file(fs.path.join(root.path, path));
+      if (!protectedType(file, FileSystemEntityType.file) || file.lengthSync() > limit) {
+        _fail('Invalid protected local P4 file $path.');
+      }
+      final List<int> bytes = file.readAsBytesSync();
+      final hash = sha256.convert(bytes).toString();
+      if ((digest != null && digest != hash) ||
+          (size != null && size != bytes.length) ||
+          !inventory.contains('F\t${bytes.length}\t$hash\t$path')) {
+        _fail('The protected local P4 pin differs for $path.');
+      }
+      return bytes;
+    }
+
+    for (final name in <String>[
+      'toolchain_security.json',
+      'shorebird_dart_sdk.pins',
+      'shorebird_install.tsv',
+    ]) {
+      pinnedFile('flutter/bin/internal/$name', 16 * 1024);
+    }
+    final List<int> scopeBytes = pinnedFile(
+      '.shorebird-install/local-scope.json',
+      16 * 1024,
+      digest: pins['local_scope_sha256'],
+    );
+    final Object? scope = jsonDecode(utf8.decode(scopeBytes));
+    const digestFields = <String>{
+      'selection_sha256',
+      'producer_record_sha256',
+      'signer_policy_sha256',
+      'release_trust_sha256',
+    };
+    final fixed = <String, Object?>{
+      'schema': 'open-shorebird.p4-local-producer-scope',
+      'contract_version': 1,
+      'scope': _localScope,
+      'provenance': 'locally-controlled-build',
+      'host': _localHost,
+      'target': 'android-arm64',
+      'execution': 'native',
+      'security_profile': 'hardened',
+      'diversification_profile_id': null,
+      'toolchain_id': id,
+      'catalog_sha256': pins['catalog_sha256'],
+    };
+    if (scope is! Map<String, Object?> ||
+        scope.length != fixed.length + digestFields.length ||
+        scope['contract_version'] is! int ||
+        fixed.entries.any(
+          (entry) => !scope.containsKey(entry.key) || scope[entry.key] != entry.value,
+        ) ||
+        digestFields.any(
+          (String key) =>
+              scope[key] is! String || !shorebirdDigestPattern.hasMatch(scope[key]! as String),
+        ) ||
+        jsonEncode(<String, Object?>{
+              for (final String key in scope.keys.toList()..sort()) key: scope[key],
+            }) !=
+            utf8.decode(scopeBytes)) {
+      _fail('Invalid canonical local P4 producer scope.');
+    }
+    final List<int> selectionBytes = pinnedFile(
+      '.shorebird-install/selection.json',
+      64 * 1024,
+      digest: scope['selection_sha256']! as String,
+    );
+    final Object? selection = jsonDecode(utf8.decode(selectionBytes));
+    final expected = <String, Object?>{
+      for (final String field in <String>[
+        'engine_revision',
+        'dart_sdk_revision',
+        'upstream_engine_revision',
+        'catalog_sha256',
+      ])
+        field: pins[field],
+      'toolchain_id': id,
+      'release_root': releaseRoot,
+      'min_delegations_version': floor,
+      'security_profile': 'hardened',
+      'diversification_profile_id': null,
+    };
+    if (selection is! Map<String, Object?> ||
+        selection['min_delegations_version'] is! int ||
+        expected.entries.any(
+          (entry) => !selection.containsKey(entry.key) || selection[entry.key] != entry.value,
+        )) {
+      _fail(
+        'The protected local P4 selection disagrees with the installed SDK pins or release root.',
+      );
+    }
+    pinnedFile(
+      '.shorebird-install/p4-local-producer-record.json',
+      256 * 1024,
+      digest: scope['producer_record_sha256']! as String,
+    );
+    pinnedFile(
+      'flutter/bin/internal/shorebird_artifact_trust.json',
+      64 * 1024,
+      digest: scope['signer_policy_sha256']! as String,
+    );
+    pinnedFile(
+      'flutter/bin/internal/artifact-catalog.v4.json',
+      8 * 1024 * 1024,
+      digest: pins['catalog_sha256'],
+    );
+    pinnedFile(
+      'flutter/bin/internal/members/${sdk.members.sha256}.tsv',
+      8 * 1024 * 1024,
+      digest: sdk.members.sha256,
+      size: sdk.members.size,
+    );
+    final releaseTrustSha = scope['release_trust_sha256']! as String;
+    pinnedFile(
+      'flutter/bin/internal/shorebird_release_trust.json',
+      kShorebirdReleaseTrustMaxBytes,
+      digest: releaseTrustSha,
+    );
+    return releaseTrustSha;
+  }
 
   ShorebirdReleaseTrust releaseTrust() {
     final String? override = environment[kShorebirdReleaseTrustEnvVar];
@@ -195,8 +374,13 @@ class ShorebirdArtifactPins {
     if (!file.existsSync() || file.lengthSync() > kShorebirdReleaseTrustMaxBytes) {
       _fail('Missing or oversized release delegations at ${file.path}.');
     }
+    final List<int> bytes = file.readAsBytesSync();
+    if (_localReleaseTrustSha != null &&
+        sha256.convert(bytes).toString() != _localReleaseTrustSha) {
+      _fail('The release delegations differ from the protected local P4 producer scope.');
+    }
     return verifyShorebirdReleaseTrust(
-      file.readAsBytesSync(),
+      bytes,
       pinnedRoot: base64.decode(_root),
       minDelegationsVersion: _floor,
     );
@@ -208,11 +392,56 @@ class ShorebirdArtifactPins {
           catalog.artifacts['$shorebirdEngineRoute${row.key}'];
       if (artifact == null ||
           !artifact.custom ||
+          !artifact.required ||
           artifact.sha256 != row.value.sha256 ||
           artifact.size != row.value.size ||
           artifact.members != row.value.members) {
         _fail('The selected catalog conflicts with the installed bootstrap pin for ${row.key}.');
       }
+    }
+    if (_localReleaseTrustSha != null) {
+      _checkLocalCatalog(catalog);
+    }
+  }
+
+  static void _checkLocalCatalog(ShorebirdArtifactCatalog catalog) {
+    final routes = <String, (String, String, bool)>{
+      '${shorebirdEngineRoute}dart-sdk-$_localHost.zip': (_localHost, _localHost, true),
+      '$shorebirdEngineRoute$_localHost/artifacts.zip': (_localHost, _localHost, true),
+      '$shorebirdEngineRoute$_localHost/font-subset.zip': (_localHost, _localHost, true),
+      'tools/patch-$_localHost.zip': (_localHost, _localHost, true),
+      for (final String route in shorebirdBootstrapRoutes) route: ('any', 'any', true),
+      for (final String suffix in <String>['', '_product'])
+        '${shorebirdEngineRoute}flutter_patched_sdk$suffix.zip': ('any', 'any', true),
+      for (final String arch in <String>['arm', 'arm64', 'x64'])
+        '${shorebirdEngineRoute}android-$arch-release/darwin-x64.zip': (
+          'any',
+          'android-$arch',
+          true,
+        ),
+      for (final String module in shorebirdMavenReleaseModules)
+        for (final String extension in <String>['pom', 'jar'])
+          shorebirdReleaseMavenRoute(module, extension): (
+            'any',
+            switch (module) {
+              'armeabi_v7a_release' => 'android-arm',
+              'arm64_v8a_release' => 'android-arm64',
+              'x86_64_release' => 'android-x64',
+              _ => 'any',
+            },
+            true,
+          ),
+      for (final String name in <String>['framework', 'gen_snapshot'])
+        '${shorebirdEngineRoute}darwin-x64/$name.zip': ('any', 'darwin-x64', false),
+    };
+    if (catalog.artifacts.length != routes.length ||
+        routes.entries.any((entry) {
+          final ShorebirdCatalogArtifact? row = catalog.artifacts[entry.key];
+          return row == null ||
+              !row.required ||
+              (row.host, row.platform, row.custom) != entry.value;
+        })) {
+      _fail('The signed catalog differs from the protected local P4 build closure.');
     }
   }
 }

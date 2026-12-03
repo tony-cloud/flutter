@@ -58,7 +58,7 @@ TEST_F(ShorebirdLinuxBoundaryTest,
   EXPECT_EQ(updater_->last_config.original_libapp_paths,
             std::vector<std::string>{"/custom/original/release.so"});
   EXPECT_EQ(updater_->last_config.release_scope_json, scope);
-  EXPECT_TRUE(updater_->last_config.selection_protocol_v2);
+  EXPECT_EQ(updater_->last_config.selection_protocol, 2u);
   EXPECT_EQ(updater_->last_config.release_baseline_callbacks.open, nullptr);
   EXPECT_EQ(updater_->validate_count(), 0);
   EXPECT_TRUE(patch.empty());
@@ -70,7 +70,7 @@ TEST_F(ShorebirdLinuxBoundaryTest,
   std::string patch;
   EXPECT_FALSE(
       SetUpShorebird(assets_.path().c_str(), "/custom/release.so", patch));
-  EXPECT_TRUE(updater_->RequiresSelectionV2());
+  EXPECT_TRUE(updater_->RequiresPreparedSelection());
   EXPECT_TRUE(updater_->UsesPreparedBootSource());
   EXPECT_EQ(updater_->init_count(), 0);
   EXPECT_FALSE(updater_->Init(shorebird::AppConfig{}));

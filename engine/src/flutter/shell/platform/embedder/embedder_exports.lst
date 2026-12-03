@@ -13,6 +13,11 @@
     kDartSnapshotText;
     InternalFlutterGpu*;
     kInternalFlutterGpu*;
+    shorebird_begin_installation_enrollment_v3;
+    shorebird_complete_installation_enrollment_v3;
+    shorebird_free_string;
+    shorebird_init_selection_v3;
+    shorebird_set_installation_key_provider_v3;
   local:
     *;
 };

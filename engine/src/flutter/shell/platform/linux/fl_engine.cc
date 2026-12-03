@@ -962,7 +962,7 @@ gboolean fl_engine_start(FlEngine* self, GError** error) {
 #else
       loaded =
           !flutter::shorebird::Updater::IsCheckedStartup(shorebird_attempt) &&
-          !updater.RequiresSelectionV2() && base_path &&
+          !updater.RequiresPreparedSelection() && base_path &&
           flutter::LoadPatchOrBase(patch_path, base_path, load_path);
 #endif
     }

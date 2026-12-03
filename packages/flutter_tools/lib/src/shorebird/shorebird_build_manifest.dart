@@ -45,11 +45,14 @@ import 'shorebird_release_trust.dart';
 /// sets exactly one of this and [kShorebirdBuildManifestSignerEnvVar].
 const kShorebirdBuildManifestSigningKeyEnvVar = 'SHOREBIRD_BUILD_MANIFEST_SIGNING_KEY';
 
-/// Path of an external signer executable (the KMS/HSM interface, contract
-/// §10): invoked as `<signer> sign --key-id <sha256:..> --message <text>`, it
-/// prints the base64 Ed25519 signature of the message bytes. The private key
-/// never enters this process.
+/// JSON argv for an external KMS/HSM signer. The command receives
+/// `--role build-manifest --key-id ID --message TEXT` and returns one
+/// standard-base64 Ed25519 signature. A legacy executable path receives
+/// `sign --key-id ID --message TEXT`.
 const kShorebirdBuildManifestSignerEnvVar = 'SHOREBIRD_BUILD_MANIFEST_SIGNER';
+
+/// Comma-separated environment variable names explicitly needed by a signer.
+const kShorebirdBuildManifestSignerEnvironmentEnvVar = 'SHOREBIRD_BUILD_MANIFEST_SIGNER_ENV';
 
 /// The `sha256:` key ID the external signer holds (required with
 /// [kShorebirdBuildManifestSignerEnvVar]).
@@ -761,9 +764,9 @@ class ShorebirdSeedManifestSigner implements ShorebirdBuildManifestSigner {
 /// Signs through an external signer (KMS/HSM adapter); [run] executes
 /// `argv` and returns its standard output, throwing on failure.
 class ShorebirdCommandManifestSigner implements ShorebirdBuildManifestSigner {
-  ShorebirdCommandManifestSigner(this.executable, this.keyId, this.run);
+  ShorebirdCommandManifestSigner(this.argv, this.keyId, this.run);
 
-  final String executable;
+  final List<String> argv;
 
   @override
   final String keyId;
@@ -772,24 +775,21 @@ class ShorebirdCommandManifestSigner implements ShorebirdBuildManifestSigner {
   @override
   List<int> sign(List<int> message) {
     final String output = run(<String>[
-      executable,
-      'sign',
+      ...argv,
       '--key-id',
       keyId,
       '--message',
       ascii.decode(message),
-    ]).trim();
+    ]).replaceFirst(RegExp(r'\r?\n$'), '');
     try {
       final List<int> signature = base64.decode(output);
-      if (signature.length == 64) {
+      if (signature.length == 64 && base64.encode(signature) == output) {
         return signature;
       }
     } on FormatException {
       // Reported below.
     }
-    throw FormatException(
-      'The build-manifest signer $executable did not print a base64 Ed25519 signature',
-    );
+    throw const FormatException('The build-manifest signer did not print a canonical signature');
   }
 }
 

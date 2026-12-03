@@ -14,6 +14,10 @@
     shorebird_init;
     shorebird_set_patch_decryption_key_provider;
     shorebird_set_patch_decryption_key_provider_v2;
+    shorebird_set_installation_key_provider_v3;
+    shorebird_begin_installation_enrollment_v3;
+    shorebird_complete_installation_enrollment_v3;
+    shorebird_init_selection_v3;
     shorebird_installation_id;
     shorebird_selection_status_json;
     shorebird_free_status_string;

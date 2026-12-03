@@ -46,15 +46,38 @@ class ScopedMockUpdater final {
 
 }  // namespace
 
-TEST(Shorebird, V2ScopeNeverDowngradesWhenMissingOrAmbiguous) {
-  for (const auto& yaml : {"selection_protocol: 2\n", "selection_protocol: 9\n",
+TEST(Shorebird, V3InterpreterUsesCompiledReleaseTrustWithoutLegacyRsa) {
+  const std::string policy =
+      "aot_patch_runtime_mode: dart-bytecode-interpreter\n"
+      "patch_response_verification: required\n"
+      "patch_verification: strict\n"
+      "aot_patch_key_id: legacy-key\n";
+  const auto config = [&](const std::string& marker) {
+    return CreateInterpreterPatchConfig(
+        policy + marker, "1.0+1", "/selected/envelope", nullptr,
+        shorebird::InterpreterPatchTarget::kIOSArm64);
+  };
+  const auto v3 = config("selection_protocol: 3\n");
+  ASSERT_TRUE(v3);
+  EXPECT_EQ(v3->selection_protocol, 3u);
+  EXPECT_TRUE(v3->strict_verification);
+  EXPECT_TRUE(v3->key_id.empty());
+  const auto v2 = config("selection_protocol: 2\n");
+  ASSERT_TRUE(v2);
+  EXPECT_FALSE(v2->strict_verification);
+  EXPECT_EQ(v2->key_id, "legacy-key");
+}
+
+TEST(Shorebird, PreparedScopeNeverDowngradesWhenMissingOrAmbiguous) {
+  for (const auto& yaml : {"selection_protocol: 2\n", "selection_protocol: 3\n",
+                           "selection_protocol: 9\n",
                            "selection_protocol: 1\nselection_protocol: 2\n"}) {
     shorebird::Updater::ResetLaunchStateForTesting();
     shorebird::AppConfig config;
     config.yaml_config = yaml;
     EXPECT_FALSE(
-        ConfigureSelectionV2(config, "/missing/assets", "macos", "aarch64"));
-    EXPECT_TRUE(config.selection_protocol_v2);
+        ConfigurePreparedSelection(config, "/missing/assets", "macos", "aarch64"));
+    EXPECT_NE(config.selection_protocol, 1u);
     EXPECT_TRUE(shorebird::Updater::Instance().UsesPreparedBootSource());
     // A different engine's legacy initializer cannot recover by downgrading.
     shorebird::MockUpdater mock;
@@ -64,9 +87,9 @@ TEST(Shorebird, V2ScopeNeverDowngradesWhenMissingOrAmbiguous) {
   shorebird::Updater::ResetLaunchStateForTesting();
 }
 TEST(Shorebird, V2OriginalBytecodeStreamIsIndependentOwnedAndFreshOnEveryOpen) {
-  ResetSelectionV2BaselineForTesting();
+  ResetReleaseBaselineForTesting();
   const fml::ScopedCleanupClosure reset_baseline(
-      ResetSelectionV2BaselineForTesting);
+      ResetReleaseBaselineForTesting);
   ScopedMockUpdater fixture;
   auto& updater = fixture.updater();
   fml::ScopedTemporaryDirectory assets;
@@ -93,7 +116,7 @@ TEST(Shorebird, V2OriginalBytecodeStreamIsIndependentOwnedAndFreshOnEveryOpen) {
   const InstalledShorebirdPolicy refused_policy(config.yaml_config);
   ASSERT_TRUE(refused_policy.admitted());
   config.startup_attempt = refused_policy.attempt();
-  ASSERT_TRUE(ConfigureSelectionV2(config, assets.path(), "ios", "aarch64"));
+  ASSERT_TRUE(ConfigurePreparedSelection(config, assets.path(), "ios", "aarch64"));
   EXPECT_EQ(config.release_scope_json, scope);
   EXPECT_EQ(config.file_callbacks.open, nullptr);
   const auto& callbacks = config.release_baseline_callbacks;
@@ -113,7 +136,7 @@ TEST(Shorebird, V2OriginalBytecodeStreamIsIndependentOwnedAndFreshOnEveryOpen) {
   const InstalledShorebirdPolicy admitted_policy(config.yaml_config);
   ASSERT_TRUE(admitted_policy.admitted());
   config.startup_attempt = admitted_policy.attempt();
-  ASSERT_TRUE(ConfigureSelectionV2(config, assets.path(), "ios", "aarch64"));
+  ASSERT_TRUE(ConfigurePreparedSelection(config, assets.path(), "ios", "aarch64"));
   // Changes to the asset path after configuration cannot alter these streams.
   write(shorebird::kInterpreterBaseAsset, "another-file-at-the-same-path");
   EXPECT_EQ(callbacks.open(), nullptr);
@@ -139,9 +162,9 @@ TEST(Shorebird, V2OriginalBytecodeStreamIsIndependentOwnedAndFreshOnEveryOpen) {
   callbacks.close(second);
   // Duplicate/extra scope members and a different host architecture fail.
   write(scope_name, scope.substr(0, scope.size() - 1) + ",\"unknown\":null}");
-  EXPECT_FALSE(ConfigureSelectionV2(config, assets.path(), "ios", "aarch64"));
+  EXPECT_FALSE(ConfigurePreparedSelection(config, assets.path(), "ios", "aarch64"));
   write(scope_name, scope);
-  EXPECT_FALSE(ConfigureSelectionV2(config, assets.path(), "ios", "x86_64"));
+  EXPECT_FALSE(ConfigurePreparedSelection(config, assets.path(), "ios", "x86_64"));
 }
 
 TEST(Shorebird, MacFullScopeAcceptsBothWireArchitecturesAndRejectsReplay) {
@@ -152,7 +175,7 @@ TEST(Shorebird, MacFullScopeAcceptsBothWireArchitecturesAndRejectsReplay) {
     file << "signed-original-full-baseline";
   }
   for (const auto* arch : {"aarch64", "x86_64"}) {
-    ResetSelectionV2BaselineForTesting();
+    ResetReleaseBaselineForTesting();
     shorebird::Updater::ResetLaunchStateForTesting();
     shorebird::AppConfig config;
     config.release_version = "1.0+1";
@@ -168,27 +191,27 @@ TEST(Shorebird, MacFullScopeAcceptsBothWireArchitecturesAndRejectsReplay) {
         std::string(64, 'b') + R"(","host_abi_hash":")" + std::string(64, 'a') +
         R"(","runtime_profile":"interpreter-full"})";
     ASSERT_TRUE(
-        ConfigureSelectionV2(config, assets.path(), "macos", arch, &scope));
+        ConfigurePreparedSelection(config, assets.path(), "macos", arch, &scope));
     EXPECT_EQ(config.release_scope_json, scope);
     ASSERT_NE(config.release_baseline_callbacks.open, nullptr);
     // A swapped scope remains invalid even at the host's expected asset name.
-    EXPECT_FALSE(ConfigureSelectionV2(
+    EXPECT_FALSE(ConfigurePreparedSelection(
         config, assets.path(), "macos",
         std::string(arch) == "x86_64" ? "aarch64" : "x86_64", &scope));
     EXPECT_FALSE(
-        ConfigureSelectionV2(config, assets.path(), "ios", arch, &scope));
-    EXPECT_FALSE(ConfigureSelectionV2(
+        ConfigurePreparedSelection(config, assets.path(), "ios", arch, &scope));
+    EXPECT_FALSE(ConfigurePreparedSelection(
         config, assets.path(), "macos",
         std::string(arch) == "x86_64" ? "x64" : "arm64", &scope));
     for (const auto* profile : {"interpreter-body", "interpreter-structural"}) {
       auto unsupported = scope;
       unsupported.replace(unsupported.find("interpreter-full"),
                           std::strlen("interpreter-full"), profile);
-      EXPECT_FALSE(ConfigureSelectionV2(config, assets.path(), "macos", arch,
+      EXPECT_FALSE(ConfigurePreparedSelection(config, assets.path(), "macos", arch,
                                         &unsupported));
     }
   }
-  ResetSelectionV2BaselineForTesting();
+  ResetReleaseBaselineForTesting();
   shorebird::Updater::ResetLaunchStateForTesting();
 }
 
@@ -198,16 +221,40 @@ std::string NativeScope(const std::string& platform, const std::string& arch) {
          std::string(64, 'a') +
          R"(","host_abi_hash":null,"runtime_profile":"native-aot"})";
 }
-TEST(Shorebird, NativeV2EarlyMarkerLatchPreventsLegacyMetadataFailureFallback) {
+
+TEST(Shorebird, V3InstallationNamespaceFollowsTheAdmittedAppId) {
+  ScopedMockUpdater fixture;
+  shorebird::AppConfig config;
+  config.release_version = "1.0+1";
+  constexpr char kAppA[] = "11111111-1111-4111-8111-111111111111";
+  constexpr char kAppB[] = "22222222-2222-4222-8222-222222222222";
+  const auto configure_app = [&](const std::string& app_id) {
+    config.yaml_config = "app_id: " + app_id + "\nselection_protocol: 3\n";
+  };
+  auto scope = NativeScope("android", "aarch64");
+  scope.replace(scope.find("\"app\"") + 1, 3, kAppA);
+  configure_app(kAppA);
+  ASSERT_TRUE(ConfigurePreparedSelection(config, "", "android", "aarch64", &scope));
+  EXPECT_EQ(config.installation_key_app_id, kAppA);
+
+  configure_app(kAppB);
+  EXPECT_FALSE(ConfigurePreparedSelection(config, "", "android", "aarch64", &scope));
+  EXPECT_TRUE(config.installation_key_app_id.empty());
+  scope.replace(scope.find(kAppA), sizeof(kAppA) - 1, kAppB);
+  ASSERT_TRUE(ConfigurePreparedSelection(config, "", "android", "aarch64", &scope));
+  EXPECT_EQ(config.installation_key_app_id, kAppB);
+}
+TEST(Shorebird, EarlyMarkerPreventsLegacyMetadataFailureFallback) {
   for (const auto& yaml :
-       {"selection_protocol: 2\n", "selection_protocol: bad\n",
+       {"selection_protocol: 2\n", "selection_protocol: 3\n",
+        "selection_protocol: bad\n",
         "selection_protocol: 1\nselection_protocol: 2\n"}) {
     SCOPED_TRACE(yaml);
     ScopedMockUpdater fixture;
     auto& updater = fixture.updater();
     const InstalledShorebirdPolicy policy(yaml);
     ASSERT_TRUE(policy.admitted());
-    ASSERT_TRUE(policy.requires_selection_v2());
+    ASSERT_TRUE(policy.requires_prepared_selection());
     EXPECT_TRUE(updater.AllowsStartupHost(policy.attempt()));
     const ShorebirdConfigArgs args("", "", "", yaml, {"1.0", "1"});
     std::string patch_path;
@@ -217,12 +264,12 @@ TEST(Shorebird, NativeV2EarlyMarkerLatchPreventsLegacyMetadataFailureFallback) {
     EXPECT_FALSE(updater.AllowsStartupWork(policy.attempt()));
     EXPECT_EQ(updater.InitForStartup(shorebird::AppConfig{}),
               shorebird::StartupResult::kConfigurationRefused);
-    EXPECT_TRUE(updater.RequiresSelectionV2());
+    EXPECT_TRUE(updater.RequiresPreparedSelection());
     EXPECT_TRUE(updater.UsesPreparedBootSource());
     EXPECT_EQ(updater.init_count(), 0);
   }
-  EXPECT_FALSE(SelectionV2IsMarked("selection_protocol: '1'\n"));
-  EXPECT_FALSE(SelectionV2IsMarked("app_id: app\n"));
+  EXPECT_FALSE(PreparedSelectionIsMarked("selection_protocol: '1'\n"));
+  EXPECT_FALSE(PreparedSelectionIsMarked("app_id: app\n"));
 }
 TEST(Shorebird, AndroidV2RejectsLibraryOverridesBeforeSnapshotResolution) {
   EXPECT_TRUE(ValidateAndroidNativeReleaseLibraryPaths(
@@ -303,32 +350,32 @@ TEST(Shorebird,
     config.release_version = "1.0+1";
     config.yaml_config = "app_id: app\nselection_protocol: 2\n";
     auto json = NativeScope(platform, "aarch64");
-    ASSERT_TRUE(ConfigureSelectionV2(config, "", platform, "aarch64", &json));
+    ASSERT_TRUE(ConfigurePreparedSelection(config, "", platform, "aarch64", &json));
     EXPECT_EQ(config.release_scope_json, json);
     EXPECT_EQ(config.release_baseline_callbacks.open, nullptr);
     const auto native_yaml = config.yaml_config;
     config.yaml_config += "aot_patch_full_replacement: true\n";
-    EXPECT_FALSE(ConfigureSelectionV2(config, "", platform, "aarch64", &json));
+    EXPECT_FALSE(ConfigurePreparedSelection(config, "", platform, "aarch64", &json));
     config.yaml_config = native_yaml;
-    EXPECT_FALSE(ConfigureSelectionV2(config, "", platform, "x86_64", &json));
-    EXPECT_FALSE(ConfigureSelectionV2(config, "", platform, "arm64", &json));
-    EXPECT_FALSE(ConfigureSelectionV2(config, "", "ios", "aarch64", &json));
+    EXPECT_FALSE(ConfigurePreparedSelection(config, "", platform, "x86_64", &json));
+    EXPECT_FALSE(ConfigurePreparedSelection(config, "", platform, "arm64", &json));
+    EXPECT_FALSE(ConfigurePreparedSelection(config, "", "ios", "aarch64", &json));
     auto altered = json;
     altered.replace(altered.find("native-aot"), 10, "interpreter-body");
     EXPECT_FALSE(
-        ConfigureSelectionV2(config, "", platform, "aarch64", &altered));
+        ConfigurePreparedSelection(config, "", platform, "aarch64", &altered));
     altered = json.substr(0, json.size() - 1) + ",\"extra\":null}";
     EXPECT_FALSE(
-        ConfigureSelectionV2(config, "", platform, "aarch64", &altered));
+        ConfigurePreparedSelection(config, "", platform, "aarch64", &altered));
     altered = json + std::string(1, '\0') + "ignored";
     EXPECT_FALSE(
-        ConfigureSelectionV2(config, "", platform, "aarch64", &altered));
+        ConfigurePreparedSelection(config, "", platform, "aarch64", &altered));
     altered = std::string(65537, ' ');
     EXPECT_FALSE(
-        ConfigureSelectionV2(config, "", platform, "aarch64", &altered));
+        ConfigurePreparedSelection(config, "", platform, "aarch64", &altered));
     altered.clear();
     EXPECT_FALSE(
-        ConfigureSelectionV2(config, "", platform, "aarch64", &altered));
+        ConfigurePreparedSelection(config, "", platform, "aarch64", &altered));
   }
   shorebird::Updater::ResetLaunchStateForTesting();
 }
@@ -349,7 +396,7 @@ TEST(Shorebird, NativeScopeFileReaderSupportsUnicodeWindowsAssetsPath) {
   config.release_version = "1.0+1";
   config.yaml_config = "app_id: app\nselection_protocol: 2\n";
   const auto utf8 = assets.u8string();
-  ASSERT_TRUE(ConfigureSelectionV2(
+  ASSERT_TRUE(ConfigurePreparedSelection(
       config, std::string(utf8.begin(), utf8.end()), "windows", "aarch64"));
   EXPECT_EQ(config.release_scope_json, json);
   std::filesystem::remove_all(assets);

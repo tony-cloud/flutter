@@ -293,7 +293,7 @@ TEST_F(ShorebirdFlutterWindowsEngineTest,
       WritePolicy("selection_protocol: 2\napp_id: windows-engine-test\n"));
   auto engine = BuildEngine();
   EXPECT_FALSE(engine->Run());
-  EXPECT_TRUE(updater_->RequiresSelectionV2());
+  EXPECT_TRUE(updater_->RequiresPreparedSelection());
   EXPECT_EQ(updater_->init_count(), 0);
   EXPECT_EQ(updater_->prepare_count, 0);
   EXPECT_TRUE(updater_->begun.empty());

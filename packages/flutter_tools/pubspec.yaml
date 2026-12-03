@@ -13,6 +13,7 @@ dependencies:
   analyzer: 10.1.0
   archive: 3.6.1
   args: 2.7.0
+  asn1lib: 1.6.5
   dds: 5.4.0
   dwds: 27.1.2
   code_builder: 4.11.1
@@ -122,6 +123,7 @@ dependencies:
   watcher: 1.2.1
   web: 1.1.1
   web_socket: 1.0.1
+  x509: 0.2.4+3
   yaml_edit: 2.2.4
 
 dev_dependencies:

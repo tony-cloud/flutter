@@ -15,10 +15,12 @@ import 'package:flutter_tools/src/build_info.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_build_manifest.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_deployment_trust.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_ed25519.dart';
+import 'package:flutter_tools/src/shorebird/shorebird_native_selection.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_release_trust.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_yaml.dart';
 import 'package:test/test.dart';
 
+import '../../src/context.dart';
 import 'shorebird_engine_fixtures.dart';
 import 'shorebird_release_trust_fixtures.dart' as fixtures;
 
@@ -410,6 +412,7 @@ void main() {
   group('updateShorebirdYaml under hardened', () {
     late MemoryFileSystem fs;
     late Artifacts artifacts;
+    late FakeProcessManager signerProcessManager;
     // Inside every fixture validity window.
     DateTime clock() => DateTime.utc(2027, 3);
     Map<String, String> env([Map<String, String> extra = const <String, String>{}]) =>
@@ -430,6 +433,7 @@ void main() {
     setUp(() {
       fs = MemoryFileSystem.test();
       artifacts = Artifacts.test(fileSystem: fs);
+      signerProcessManager = FakeProcessManager.empty();
       fs.file('/keys/manifest.pem')
         ..createSync(recursive: true)
         ..writeAsStringSync(_pem(_seed));
@@ -483,6 +487,10 @@ void main() {
 
       preflight(env(), clock());
       preflight(external, clock());
+      preflight(<String, String>{
+        ...external,
+        kShorebirdBuildManifestSignerEnvVar: '["/missing/signer","fixed argument"]',
+      }, clock());
       expect(() => preflight(external, DateTime.utc(2037)), refusedWith('trust_expired'));
       expect(
         () => preflight(<String, String>{
@@ -796,6 +804,126 @@ void main() {
           .writeAsStringSync('app_id: app\nbase_url: https://updates.example.com\n');
       update(env(), TargetPlatform.linux_x64);
       expect(fs.file('/shorebird.yaml').readAsStringSync(), viaKms);
+    });
+
+    testUsingContext('JSON signer argv forwards only approved environment and hides output', () {
+      const sentinel = 'secret-output-sentinel';
+      final String keyId = fixtures.keyId(_seed);
+      final processManager = signerProcessManager;
+      processManager.addCommand(
+        FakeCommand(
+          command: <Pattern>[
+            '/opt/kms-signer',
+            'fixed argument',
+            '--role',
+            'build-manifest',
+            '--key-id',
+            keyId,
+            '--message',
+            RegExp(r'^open-shorebird.build-manifest-signature.v2:'),
+          ],
+          environment: const <String, String>{'PATH': '/safe/bin', 'KMS_PROFILE': 'isolated'},
+          exitCode: 19,
+          stdout: sentinel,
+          stderr: sentinel,
+        ),
+      );
+      final Map<String, String> external = env(<String, String>{
+        kShorebirdBuildManifestSignerEnvVar: '["/opt/kms-signer","fixed argument"]',
+        kShorebirdBuildManifestSignerKeyIdEnvVar: keyId,
+        kShorebirdBuildManifestSignerEnvironmentEnvVar: 'KMS_PROFILE',
+        'KMS_PROFILE': 'isolated',
+        'OAUTH_CREDENTIAL': sentinel,
+        'PATH': '/safe/bin',
+      })..remove(kShorebirdBuildManifestSigningKeyEnvVar);
+      expect(
+        () => update(external, TargetPlatform.linux_x64),
+        throwsA(
+          isA<FormatException>().having(
+            (FormatException exception) => exception.message,
+            'redacted message',
+            allOf(contains('exit 19'), isNot(contains(sentinel))),
+          ),
+        ),
+      );
+      expect(processManager.hasRemainingExpectations, isFalse);
+    }, overrides: <Type, Generator>{ProcessManager: () => signerProcessManager});
+
+    test('production protocol 3 signs the exact private CA declaration', () {
+      final String certificate = const LocalFileSystem()
+          .file('test/general.shard/shorebird/fixtures/first-party-tls/ca-values/valid-root.txt')
+          .readAsStringSync();
+      const appId = '00000000-0000-4000-8000-000000000001';
+      const version = '1.0.0+1';
+      const config =
+          'app_id: $appId\nbase_url: https://127.0.0.1:8443/team/\n'
+          'aot_patch_app_build_id: $version\n';
+      const selectionFile = '/native/selection.json';
+      const baselinePath = '/native/libapp.so';
+      final Uint8List baseline = _elf64Fixture();
+      fs.file(baselinePath)
+        ..createSync(recursive: true)
+        ..writeAsBytesSync(baseline);
+      fs
+          .file(selectionFile)
+          .writeAsStringSync(
+            jsonEncode(<String, Object>{
+              'version': 1,
+              'mode': 'sealed',
+              'app_id': appId,
+              'release_version': version,
+              'platform': 'linux',
+              'arches': <String>['x86_64'],
+              'entries': <Map<String, Object>>[
+                <String, Object>{
+                  'scope': <String, Object?>{
+                    'app_id': appId,
+                    'release_version': version,
+                    'platform': 'linux',
+                    'arch': 'x86_64',
+                    'base_artifact_hash': sha256.convert(baseline).toString(),
+                    'host_abi_hash': null,
+                    'runtime_profile': 'native-aot',
+                  },
+                  'original_baseline_path': baselinePath,
+                },
+              ],
+            }),
+          );
+      fs
+          .file('/shorebird.yaml')
+          .writeAsStringSync('${config}update_service_ca_der: $certificate\n');
+      final Map<String, String> producer = env(<String, String>{
+        kShorebirdSelectionProtocolEnvVar: '3',
+        kShorebirdNativeSelectionManifest: selectionFile,
+      })..remove(kShorebirdPublicKeyEnvVar);
+      update(producer, TargetPlatform.linux_x64);
+      final String result = fs.file('/shorebird.yaml').readAsStringSync();
+      expect(result.split('\n'), contains('update_service_ca_der: $certificate'));
+      expect(result.split('\n'), contains('security_development_exceptions: false'));
+      expect(manifestOf(result)['config_sha256'], isA<String>());
+
+      fs
+          .file('/shorebird.yaml')
+          .writeAsStringSync('${config}update_service_ca_der: "${certificate.substring(1)}"\n');
+      var signerCalled = false;
+      final external = <String, String>{
+        ...producer,
+        kShorebirdBuildManifestSignerEnvVar: '["/opt/kms-signer"]',
+        kShorebirdBuildManifestSignerKeyIdEnvVar: fixtures.keyId(_seed),
+      }..remove(kShorebirdBuildManifestSigningKeyEnvVar);
+      expect(
+        () => update(
+          external,
+          TargetPlatform.linux_x64,
+          runSigner: (List<String> _) {
+            signerCalled = true;
+            return '';
+          },
+        ),
+        refusedWith('update_service_ca_der'),
+      );
+      expect(signerCalled, isFalse);
     });
 
     test('an external signer is checked before its output is used', () {

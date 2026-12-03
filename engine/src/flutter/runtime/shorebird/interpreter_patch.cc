@@ -9,8 +9,10 @@
 #include <initializer_list>
 #include <mutex>
 #include <set>
+#include <utility>
 #include <vector>
 
+#include "openssl/crypto.h"
 #include "openssl/sha.h"
 #include "rapidjson/document.h"
 
@@ -25,63 +27,64 @@ bool main_completed = false;
 bool source_committed = false;
 bool committed_source_failed = false;
 std::shared_ptr<const InterpreterPatchConfig> process_patch;
-thread_local const std::string* expected_key_id = nullptr;
-thread_local const std::string* verified_key_context = nullptr;
-thread_local const std::function<bool()>* allow_key_invocation = nullptr;
+struct KeyContext {
+  const InterpreterPatchConfig& config;
+  const std::string& key_id;
+  const InterpreterArtifactDigest& artifact_digest;
+};
+thread_local const KeyContext* current_key_context = nullptr;
+
 class ScopedKeyContext {
  public:
-  ScopedKeyContext(const std::string& key,
-                   const std::string* context,
-                   const std::function<bool()>& allow)
-      : previous_key_(expected_key_id),
-        previous_context_(verified_key_context),
-        previous_allow_(allow_key_invocation) {
-    expected_key_id = &key;
-    verified_key_context = context;
-    allow_key_invocation = &allow;
-  }
-  ~ScopedKeyContext() {
-    expected_key_id = previous_key_;
-    verified_key_context = previous_context_;
-    allow_key_invocation = previous_allow_;
-  }
+  explicit ScopedKeyContext(const KeyContext& context)
+      : previous_(std::exchange(current_key_context, &context)) {}
+  ~ScopedKeyContext() { current_key_context = previous_; }
 
  private:
-  const std::string* previous_key_;
-  const std::string* previous_context_;
-  const std::function<bool()>* previous_allow_;
+  const KeyContext* previous_;
 };
 
 bool ResolveKey(const char* key_id,
                 uint8_t* buffer,
                 intptr_t capacity,
                 intptr_t* length) {
-  if (!key_id || !buffer || !length || !expected_key_id ||
-      *expected_key_id != key_id || capacity < 32) {
+  constexpr intptr_t kKeySize = 32;
+  if (!key_id || !buffer || !length || !current_key_context ||
+      current_key_context->key_id != key_id || capacity < kKeySize) {
     return false;
-  }
-  InterpreterKeyProvider provider;
-  InterpreterKeyProviderV2 provider_v2;
-  {
-    std::lock_guard<std::mutex> lock(provider_mutex);
-    provider = key_provider;
-    provider_v2 = key_provider_v2;
   }
   *length = 0;
-  const auto allowed = [] {
-    return !allow_key_invocation || !*allow_key_invocation ||
-           (*allow_key_invocation)();
+  const auto& config = current_key_context->config;
+  const auto allowed = [&] {
+    return !config.allow_operation || config.allow_operation();
   };
   if (!allowed()) {
+    OPENSSL_cleanse(buffer, kKeySize);
     return false;
   }
-  const bool provided =
-      verified_key_context
-          ? provider_v2 && provider_v2(key_id, *verified_key_context, buffer,
-                                       capacity, length)
-          : provider && provider(key_id, buffer, capacity, length);
-  if (!provided || *length != 32 || !allowed()) {
-    std::memset(buffer, 0, capacity);
+  bool provided = false;
+  if (config.selection_protocol == 3) {
+    provided = config.resolve_installation_key &&
+               config.resolve_installation_key(
+                   current_key_context->artifact_digest,
+                   current_key_context->key_id, buffer);
+    *length = provided ? kKeySize : 0;
+  } else {
+    InterpreterKeyProvider provider;
+    InterpreterKeyProviderV2 provider_v2;
+    {
+      std::lock_guard<std::mutex> lock(provider_mutex);
+      provider = key_provider;
+      provider_v2 = key_provider_v2;
+    }
+    provided = config.selection_protocol == 2
+                   ? provider_v2 &&
+                         provider_v2(key_id, config.verified_selection_json,
+                                     buffer, capacity, length)
+                   : provider && provider(key_id, buffer, capacity, length);
+  }
+  if (!provided || *length != kKeySize || !allowed()) {
+    OPENSSL_cleanse(buffer, capacity);
     *length = 0;
     return false;
   }
@@ -183,15 +186,110 @@ bool TargetIdentity(InterpreterPatchTarget target,
   }
   return false;
 }
+bool EqualString(const rapidjson::Value& object,
+                 const char* key,
+                 std::string_view expected) {
+  const char* actual = StringField(object, key);
+  return actual && actual == expected;
+}
+
+const rapidjson::Value* ReadSelection(
+    const InterpreterPatchConfig& config,
+    const rapidjson::Value& context) {
+  if (!context.IsObject() || !context.HasMember("version") ||
+      !context["version"].IsUint() ||
+      context["version"].GetUint() != config.selection_protocol) {
+    return nullptr;
+  }
+  if (config.selection_protocol == 2) {
+    return ExactFields(context, {"version", "selection", "selection_digest"}) &&
+                   Hash(StringField(context, "selection_digest"))
+               ? &context["selection"]
+               : nullptr;
+  }
+  if (config.selection_protocol != 3 ||
+      !ExactFields(context, {"version", "grant", "grant_sha256", "statement"}) ||
+      !Hash(StringField(context, "grant_sha256"))) {
+    return nullptr;
+  }
+  const auto& grant = context["grant"];
+  uint64_t generation;
+  const char* installation = StringField(grant, "installation_key_id");
+  constexpr std::string_view kPointHashPrefix = "p256-sha256:";
+  if (!ExactFields(grant, {"generation", "delegation_sha256", "target_id",
+                           "installation_key_id", "statement_sha256",
+                           "descriptor"}) ||
+      !Decimal(grant["generation"], INT64_MAX, &generation) || generation == 0 ||
+      !Hash(StringField(grant, "delegation_sha256")) ||
+      !Hash(StringField(grant, "target_id")) ||
+      !Hash(StringField(grant, "statement_sha256")) || !installation ||
+      !std::string_view(installation).starts_with(kPointHashPrefix) ||
+      !Hash(installation + kPointHashPrefix.size())) {
+    return nullptr;
+  }
+  return &grant["descriptor"];
+}
+
+bool MatchesArtifactStatement(const rapidjson::Value& context,
+                              const rapidjson::Value& selection,
+                              const rapidjson::Value& envelope,
+                              size_t artifact_size,
+                              uint64_t grant_expiry) {
+  const auto& statement = context["statement"];
+  if (!ExactFields(statement, {"schema", "version", "release", "target_id",
+                               "platform", "arch", "runtime_profile",
+                               "base_artifact_hash", "host_abi_hash",
+                               "patch_number", "variant_id", "license_type",
+                               "format", "encryption", "artifact_key_id",
+                               "offline_expires_at", "artifact", "transport",
+                               "issued_at", "signer_key_id"}) ||
+      !EqualString(statement, "schema", "open-shorebird.patch-artifact") ||
+      !statement["version"].IsUint() || statement["version"].GetUint() != 3 ||
+      !EqualString(statement, "format", "open-aot-vmcode-encrypted-v1") ||
+      !EqualString(envelope, "format", "open-aot-vmcode-encrypted-v1")) {
+    return false;
+  }
+
+  const auto& scope = selection["scope"];
+  const auto& target = selection["target"];
+  const auto& artifact = statement["artifact"];
+  const auto& release = statement["release"];
+  uint64_t size;
+  uint64_t expiry;
+  return EqualString(statement, "target_id",
+                     context["grant"]["target_id"].GetString()) &&
+         EqualString(release, "app_id", scope["app_id"].GetString()) &&
+         EqualString(release, "release_version",
+                     scope["release_version"].GetString()) &&
+         statement["platform"] == scope["platform"] &&
+         statement["arch"] == scope["arch"] &&
+         statement["runtime_profile"] == scope["runtime_profile"] &&
+         statement["base_artifact_hash"] == scope["base_artifact_hash"] &&
+         statement["host_abi_hash"] == scope["host_abi_hash"] &&
+         statement["patch_number"] == target["patch_number"] &&
+         statement["encryption"] == target["encryption"] &&
+         statement["artifact_key_id"] == target["artifact_key_id"] &&
+         statement["variant_id"] == selection["variant_id"] &&
+         statement["license_type"] == selection["license_type"] &&
+         ExactFields(artifact, {"sha256", "size"}) &&
+         artifact["sha256"] == target["artifact_hash"] &&
+         Decimal(artifact["size"], kMaxV3InterpreterArtifactBytes, &size) &&
+         size == artifact_size &&
+         (statement["offline_expires_at"].IsNull() ||
+          (grant_expiry != 0 &&
+           Decimal(statement["offline_expires_at"], 253402300799ULL, &expiry) &&
+           grant_expiry <= expiry));
+}
+
 std::string Hex(const uint8_t* bytes, size_t size);
 bool ValidateSelection(const InterpreterPatchConfig& config,
                        const fml::Mapping& artifact,
                        const rapidjson::Value& envelope,
+                       InterpreterArtifactDigest* digest,
                        std::string* selected_key,
                        std::string* error) {
   auto reject = [&] {
-    *error =
-        "Selected interpreter artifact does not match verified v2 authority";
+    *error = "Selected interpreter artifact does not match verified authority";
     return false;
   };
   if (config.selection_id == 0 || !config.begin_boot_source ||
@@ -205,12 +303,14 @@ bool ValidateSelection(const InterpreterPatchConfig& config,
                 rapidjson::kParseIterativeFlag>(
       config.verified_selection_json.data(),
       config.verified_selection_json.size());
-  if (context.HasParseError() || !UniqueObject(context) ||
-      !ExactFields(context, {"version", "selection", "selection_digest"}) ||
-      !context["version"].IsInt() || context["version"].GetInt() != 2 ||
-      !Hash(StringField(context, "selection_digest")))
+  if (context.HasParseError() || !UniqueObject(context)) {
     return reject();
-  const auto& selection = context["selection"];
+  }
+  const auto* selected = ReadSelection(config, context);
+  if (!selected) {
+    return reject();
+  }
+  const auto& selection = *selected;
   if (!ExactFields(selection,
                    {"epoch", "scope", "channel", "variant_id", "license_type",
                     "entitlement_revision", "target", "not_before",
@@ -242,7 +342,7 @@ bool ValidateSelection(const InterpreterPatchConfig& config,
     return reject();
   const auto now = std::time(nullptr);
   if (!config.boot_source_begun ||
-      (!config.boot_source_begun->load() &&
+      (config.selection_protocol == 2 && !config.boot_source_begun->load() &&
        (now < 0 || static_cast<uint64_t>(now) < not_before ||
         (expiry != 0 && static_cast<uint64_t>(now) >= expiry))))
     return reject();
@@ -282,10 +382,15 @@ bool ValidateSelection(const InterpreterPatchConfig& config,
              config.base_snapshot_hash) ||
       !equal(envelope["encryption"], "key_id", key))
     return reject();
-  uint8_t digest[SHA256_DIGEST_LENGTH];
-  SHA256(artifact.GetMapping(), artifact.GetSize(), digest);
-  if (Hex(digest, sizeof(digest)) != hash)
+  if (config.selection_protocol == 3 &&
+      !MatchesArtifactStatement(context, selection, envelope, artifact.GetSize(),
+                                expiry)) {
     return reject();
+  }
+  SHA256(artifact.GetMapping(), artifact.GetSize(), digest->data());
+  if (Hex(digest->data(), digest->size()) != hash) {
+    return reject();
+  }
   *selected_key = key;
   return true;
 }
@@ -474,18 +579,22 @@ bool ApplyInterpreterPatch(const InterpreterPatchConfig& config,
     *error = message;
     return false;
   };
-  if (!config.strict_verification || config.app_id.empty() ||
+  if (config.selection_protocol < 1 || config.selection_protocol > 3 ||
+      !config.strict_verification || config.app_id.empty() ||
       config.app_build_id.empty() || config.base_flavor_id.empty() ||
       config.base_license_type.empty() || config.sdk_hash.empty() ||
       !Hash(config.base_snapshot_hash.c_str()) ||
-      (!config.selection_protocol_v2 && config.key_id.empty()) ||
+      (!config.UsesPreparedSelection() && config.key_id.empty()) ||
       (config.full_replacement && !Hash(config.host_abi.c_str()))) {
     return reject(
         "Interpreter patch expectations are incomplete or verification is not "
         "strict");
   }
+  const size_t max_artifact_size =
+      config.selection_protocol == 3 ? kMaxV3InterpreterArtifactBytes
+                                     : kMaxInterpreterArtifactBytes;
   if (!artifact.GetMapping() || artifact.GetSize() == 0 ||
-      artifact.GetSize() > 256 * 1024 * 1024) {
+      artifact.GetSize() > max_artifact_size) {
     return reject("Interpreter patch artifact is empty or too large");
   }
   rapidjson::Document envelope;
@@ -498,8 +607,10 @@ bool ApplyInterpreterPatch(const InterpreterPatchConfig& config,
     return reject("Invalid interpreter patch envelope");
   }
   std::string selected_key = config.key_id;
-  if (config.selection_protocol_v2 &&
-      !ValidateSelection(config, artifact, envelope, &selected_key, error))
+  InterpreterArtifactDigest artifact_digest{};
+  if (config.UsesPreparedSelection() &&
+      !ValidateSelection(config, artifact, envelope, &artifact_digest,
+                         &selected_key, error))
     return false;
   const auto& metadata = envelope["metadata"];
   const char* patch_hash = StringField(metadata, "patch_snapshot_hash");
@@ -509,9 +620,9 @@ bool ApplyInterpreterPatch(const InterpreterPatchConfig& config,
   const char* key_id = StringField(envelope["encryption"], "key_id");
   const char* payload_kind = StringField(envelope, "payload_kind");
   if (!flavor || !*flavor || !license || !*license ||
-      (!config.selection_protocol_v2 && !config.flavor_id.empty() &&
+      (!config.UsesPreparedSelection() && !config.flavor_id.empty() &&
        config.flavor_id != flavor) ||
-      (!config.selection_protocol_v2 && !config.license_type.empty() &&
+      (!config.UsesPreparedSelection() && !config.license_type.empty() &&
        config.license_type != license) ||
       !Hash(patch_hash) || !runtime ||
       std::strcmp(runtime, "dart-bytecode-interpreter") != 0 || !key_id ||
@@ -551,7 +662,7 @@ bool ApplyInterpreterPatch(const InterpreterPatchConfig& config,
 
   // The SDK authenticates the metadata with AES-GCM before this hash is used.
   // The updater additionally pins the downloaded artifact's publisher hash.
-  if (config.selection_protocol_v2) {
+  if (config.UsesPreparedSelection()) {
     if (!config.begin_boot_source()) {
       return reject(
           "Prepared interpreter selection is stale or could not begin");
@@ -570,11 +681,8 @@ bool ApplyInterpreterPatch(const InterpreterPatchConfig& config,
   Dart_AotPatchInstallStatus install_status = kDartAotPatchInstallRejected;
   bool installed;
   {
-    ScopedKeyContext key_context(selected_key,
-                                 config.selection_protocol_v2
-                                     ? &config.verified_selection_json
-                                     : nullptr,
-                                 config.allow_operation);
+    const KeyContext context{config, selected_key, artifact_digest};
+    ScopedKeyContext key_context(context);
     installed = api.Install(artifact, options, &payload, &length, error,
                             &install_status);
   }
@@ -612,13 +720,14 @@ bool ApplyInterpreterPatch(const InterpreterPatchConfig& config,
 }
 
 std::shared_ptr<const fml::Mapping> LoadOwnedInterpreterArtifact(
-    const std::string& path) {
+    const std::string& path,
+    size_t max_bytes) {
   std::unique_ptr<FILE, decltype(&std::fclose)> file(
       std::fopen(path.c_str(), "rb"), std::fclose);
   if (!file || std::fseek(file.get(), 0, SEEK_END) != 0)
     return nullptr;
   const long length = std::ftell(file.get());
-  if (length <= 0 || static_cast<uint64_t>(length) > 256 * 1024 * 1024 ||
+  if (length <= 0 || static_cast<uint64_t>(length) > max_bytes ||
       std::fseek(file.get(), 0, SEEK_SET) != 0)
     return nullptr;
   std::vector<uint8_t> bytes(length);
@@ -635,7 +744,7 @@ bool IsInterpreterPatchKeyFailure(Dart_AotPatchInstallStatus status) {
 bool IsInterpreterPatchRetryableFailure(const InterpreterPatchConfig& config,
                                         Dart_AotPatchInstallStatus status) {
   return IsInterpreterPatchKeyFailure(status) ||
-         (config.selection_protocol_v2 && config.owned_artifact_read_failed &&
+         (config.UsesPreparedSelection() && config.owned_artifact_read_failed &&
           !config.owned_artifact);
 }
 

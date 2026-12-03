@@ -35,7 +35,7 @@ class InstalledShorebirdPolicy {
     return result_ == shorebird::StartupResult::kAdmitted;
   }
   const shorebird::CheckedStartupAttempt& attempt() const { return attempt_; }
-  bool requires_selection_v2() const { return requires_selection_v2_; }
+  bool requires_prepared_selection() const { return requires_prepared_selection_; }
   const std::optional<shorebird::MacOSPolicyResource>& macos_resource() const {
     return macos_resource_;
   }
@@ -45,7 +45,7 @@ class InstalledShorebirdPolicy {
   const std::optional<shorebird::MacOSPolicyResource> macos_resource_;
   const shorebird::StartupResult result_;
   const shorebird::CheckedStartupAttempt attempt_;
-  bool requires_selection_v2_ = false;
+  bool requires_prepared_selection_ = false;
 };
 
 constexpr size_t kMaxInstalledShorebirdYamlBytes = 1024 * 1024;
@@ -142,8 +142,8 @@ CreateInterpreterPatchConfig(
     const shorebird::InterpreterReplacementBaseConfig* base,
     shorebird::InterpreterPatchTarget target);
 
-// Invalid or duplicate compiled markers also require checked v2 selection.
-bool SelectionV2IsMarked(const std::string& compiled_yaml);
+// Invalid or duplicate compiled markers also require checked selection.
+bool PreparedSelectionIsMarked(const std::string& compiled_yaml);
 std::string ShorebirdHostArch();
 std::string ReleaseScopeAssetName(const std::string& platform,
                                   const std::string& arch);
@@ -154,15 +154,15 @@ bool LoadCompiledReleaseScopeAsset(
     const std::function<std::unique_ptr<fml::Mapping>(const std::string&)>&
         load,
     std::string* scope_json);
-// V2 currently supports only the packaged Android libapp.so baseline. The
+// Prepared selection uses the packaged Android libapp.so baseline. The
 // loader's optional prepended overrides must not disagree with APK measurement.
 bool ValidateAndroidNativeReleaseLibraryPaths(
     const std::vector<std::string>& paths);
 
-void ResetSelectionV2BaselineForTesting();
-// Returns false for a malformed protocol marker or invalid v2 compiled scope.
-// A present v2 marker requires checked tokens even if configuration fails.
-bool ConfigureSelectionV2(shorebird::AppConfig& config,
+void ResetReleaseBaselineForTesting();
+// Returns false for a malformed protocol marker or invalid compiled scope.
+// A prepared protocol marker requires checked tokens even if configuration fails.
+bool ConfigurePreparedSelection(shorebird::AppConfig& config,
                           const std::string& assets_path,
                           const std::string& platform,
                           const std::string& arch,

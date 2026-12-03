@@ -5,11 +5,14 @@
     shorebird_bind_*;
     shorebird_commit_load_source;
     shorebird_dynamic_operation_allowed;
+    shorebird_has_installation_key_provider_v3;
     shorebird_init_with_host;
+    shorebird_init_selection_v3_with_host;
     shorebird_last_admission_*;
     shorebird_open_admitted_linux_base;
     shorebird_open_linux_bundled_base;
     shorebird_record_configuration_refusal;
     shorebird_reject_staged_patch;
+    shorebird_resolve_interpreter_key_v3;
     shorebird_validate_patch_source;
 };

@@ -62,7 +62,7 @@ bool ApplyInterpreterPatch(const InterpreterPatchConfig& config,
     return false;
   }
   std::shared_ptr<const fml::Mapping> artifact =
-      config.selection_protocol_v2 || config.owned_artifact
+      config.UsesPreparedSelection() || config.owned_artifact
           ? config.owned_artifact
           : fml::FileMapping::CreateReadOnly(config.path);
   if (!artifact) {

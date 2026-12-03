@@ -206,15 +206,8 @@ shorebird::StartupResult InitializeWithReleaseBaseline(
   return result;
 }
 
-bool SelectionV2IsMarked(const std::string& yaml) {
-  std::stringstream lines(yaml);
-  std::string line;
-  size_t count = 0;
-  while (std::getline(lines, line)) {
-    count += line.compare(0, 19, "selection_protocol:") == 0;
-  }
-  return count > 1 ||
-         (count == 1 && GetValueFromYaml(yaml, "selection_protocol") != "1");
+bool PreparedSelectionIsMarked(const std::string& yaml) {
+  return shorebird::CompiledSelectionProtocol(yaml) != 1;
 }
 
 std::string ShorebirdHostArch() {
@@ -278,37 +271,32 @@ bool ValidateAndroidNativeReleaseLibraryPaths(
          paths[1].find('\0') == std::string::npos;
 }
 
-void ResetSelectionV2BaselineForTesting() {
+void ResetReleaseBaselineForTesting() {
   std::lock_guard<std::mutex> lock(baseline_mutex);
   baseline_identity.clear();
   baseline_bytes.reset();
 }
 
-bool ConfigureSelectionV2(shorebird::AppConfig& config,
+bool ConfigurePreparedSelection(shorebird::AppConfig& config,
                           const std::string& assets_path,
                           const std::string& platform,
                           const std::string& arch,
                           const std::string* compiled_scope_json) {
-  std::stringstream lines(config.yaml_config);
-  std::string line;
-  size_t count = 0;
-  while (std::getline(lines, line)) {
-    count += line.compare(0, 19, "selection_protocol:") == 0;
+  const auto protocol = shorebird::CompiledSelectionProtocol(config.yaml_config);
+  config.selection_protocol = protocol;
+  config.installation_key_app_id.clear();
+  if (protocol == 1) {
+    return true;
   }
-  if (count == 0)
-    return true;
-  const auto protocol =
-      GetValueFromYaml(config.yaml_config, "selection_protocol");
-  if (count == 1 && protocol == "1")
-    return true;
-  config.selection_protocol_v2 = true;
   if (!config.startup_attempt) {
     config.startup_attempt = shorebird::Updater::NewStartupAttempt();
   }
-  shorebird::Updater::Instance().RequireSelectionV2(config.startup_attempt);
+  shorebird::Updater::Instance().RequireSelectionProtocol(config.startup_attempt,
+                                                          protocol);
   const auto asset_name = ReleaseScopeAssetName(platform, arch);
-  if (count != 1 || protocol != "2" || asset_name.empty())
+  if (protocol == 0 || asset_name.empty()) {
     return false;
+  }
   std::vector<uint8_t> bytes;
   if (compiled_scope_json) {
     if (compiled_scope_json->empty() || compiled_scope_json->size() > 64 * 1024)
@@ -397,6 +385,9 @@ bool ConfigureSelectionV2(shorebird::AppConfig& config,
         CloseReleaseBaseline};
   }
   config.release_scope_json.assign(bytes.begin(), bytes.end());
+  if (protocol == 3) {
+    config.installation_key_app_id = text("app_id");
+  }
   return true;
 }
 
@@ -462,6 +453,7 @@ CreateInterpreterPatchConfig(
   }
   auto patch = std::make_shared<shorebird::InterpreterPatchConfig>();
   patch->path = active_path;
+  patch->selection_protocol = shorebird::CompiledSelectionProtocol(yaml);
   patch->target = target;
   patch->full_replacement = base != nullptr;
   if (base) {
@@ -482,13 +474,17 @@ CreateInterpreterPatchConfig(
       GetValueFromYaml(yaml, "aot_patch_base_snapshot_hash");
   patch->obfuscation_map_hash =
       GetValueFromYaml(yaml, "aot_patch_obfuscation_map_hash");
-  patch->key_id = GetValueFromYaml(yaml, "aot_patch_key_id");
+  if (patch->selection_protocol != 3) {
+    patch->key_id = GetValueFromYaml(yaml, "aot_patch_key_id");
+  }
   patch->strict_verification =
+      patch->selection_protocol != 0 &&
       GetValueFromYaml(yaml, "aot_patch_runtime_mode") ==
           "dart-bytecode-interpreter" &&
       GetValueFromYaml(yaml, "patch_response_verification") == "required" &&
       GetValueFromYaml(yaml, "patch_verification") == "strict" &&
-      !GetValueFromYaml(yaml, "patch_public_key").empty() &&
+      (patch->selection_protocol == 3 ||
+       !GetValueFromYaml(yaml, "patch_public_key").empty()) &&
       GetValueFromYaml(yaml, "aot_patch_key_hex").empty();
   return patch;
 }

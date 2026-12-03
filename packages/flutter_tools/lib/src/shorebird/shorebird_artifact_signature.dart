@@ -13,6 +13,7 @@ import '../android/android_sdk.dart';
 import '../base/file_system.dart';
 import '../base/io.dart';
 import '../globals.dart' as globals;
+import 'shorebird_apple_provider_admission.dart';
 import 'shorebird_build_manifest.dart';
 import 'shorebird_deployment_trust.dart';
 import 'shorebird_json.dart';
@@ -448,6 +449,19 @@ Map<String, Object?> _appleSignature(ShorebirdDistributionInput input) {
       '--all-architectures',
       root,
     ]);
+    if (ios) {
+      for (final String engine in input.engineFiles) {
+        final Uint8List? image = input.entries[engine]?.call();
+        if (image == null || !shorebirdIsIosDeviceEngine(image)) {
+          _refuse('The iOS Flutter framework is not built for device distribution');
+        }
+      }
+    }
+    if (input.manifests.values.any(
+      (ShorebirdVerifiedManifest manifest) => manifest.selectionProtocol == 3,
+    )) {
+      return verifyShorebirdAppleProviderHost(input, root, host);
+    }
     final String? team = ios
         ? _appleTeam(root)
         : _macosTeam(input, root, host['CFBundleExecutable']);
@@ -460,12 +474,6 @@ Map<String, Object?> _appleSignature(ShorebirdDistributionInput input) {
           ' or (certificate leaf[field.$oid.1.3] exists and '
           'certificate leaf[subject.CN] = "Apple iPhone OS Application Signing" and '
           'certificate 1[subject.CN] = "Apple iPhone Certification Authority"))';
-      for (final String engine in input.engineFiles) {
-        final Uint8List? image = input.entries[engine]?.call();
-        if (image == null || !shorebirdIsIosDeviceEngine(image)) {
-          _refuse('The iOS Flutter framework is not built for device distribution');
-        }
-      }
     } else {
       // Apple's processed Mac App Store binary has an Apple leaf certificate.
       // Its TeamIdentifier is sealed by that signature rather than the leaf OU.
@@ -581,7 +589,7 @@ Map<String, Object?> _linuxDeployment(ShorebirdDistributionInput input) {
       root,
       policy.manifestSha256,
       arch,
-      if (policy.selectionProtocol == 2) '--require-scope',
+      if (const <int>{2, 3}.contains(policy.selectionProtocol)) '--require-scope',
     ],
     includeParentEnvironment: false,
     reportError: true,
@@ -629,7 +637,8 @@ Map<String, Object?> _linuxDeployment(ShorebirdDistributionInput input) {
   }
   final releaseVersion = buildNumber.isEmpty ? version : '$version+$buildNumber';
   final scope = 'data/flutter_assets/shorebird_release_scope_linux_$arch.json';
-  if (policy.selectionProtocol == 2 || files.containsKey(scope)) {
+  final bool scoped = const <int>{2, 3}.contains(policy.selectionProtocol);
+  if (scoped || files.containsKey(scope)) {
     final Object? decoded = decodeShorebirdJson(
       utf8.decode(readVerified(scope)),
       document: 'Linux release scope',
@@ -653,7 +662,7 @@ Map<String, Object?> _linuxDeployment(ShorebirdDistributionInput input) {
         decoded['host_abi_hash'] != null ||
         decoded['runtime_profile'] != 'native-aot' ||
         decoded['release_version'] != releaseVersion ||
-        (policy.selectionProtocol == 2 && releaseVersion != policy.releaseBuildId)) {
+        (scoped && releaseVersion != policy.releaseBuildId)) {
       _refuse('The protected Linux scope does not match its original AOT release');
     }
   }

@@ -34,6 +34,9 @@ function Get-ShorebirdBootstrapDescription([string]$Internal) {
     $Internal = Get-ShorebirdLongPath $Internal
     $descriptor = [IO.Path]::Combine($Internal, 'toolchain_security.json')
     $lock = [IO.Path]::Combine($Internal, 'shorebird_dart_sdk.pins')
+    if ([IO.File]::Exists($lock) -and [IO.File]::ReadAllText($lock) -cmatch '(?m)^\s*contract_version\s+3(?:\s|$)') {
+        throw 'SDK lock v3 requires the protected native Darwin arm64 P4 scope.'
+    }
     $profile = 'legacy'
     if ([IO.File]::Exists($descriptor)) {
         $text = [IO.File]::ReadAllText($descriptor)
@@ -124,6 +127,7 @@ function Get-ShorebirdBootstrapDescription([string]$Internal) {
         $fields.dart_sdk_revision -cnotmatch '^[0-9a-f]{40}$') {
         throw 'SDK lock v2 disagrees with the installed toolchain descriptor.'
     }
+    if ($assets.Count -ne 6) { throw 'SDK lock v2 requires all six host pins.' }
     if (!$assets.ContainsKey($zip)) { throw "No installed SDK asset pin for $sdkHost." }
     $pins = $assets[$zip]
     Assert-ShorebirdBootstrapValue SHOREBIRD_DART_SDK_SHA256 $pins.ArchiveSha

@@ -175,7 +175,7 @@ class DesktopInterpreterConfigTest : public ::testing::Test {
   void SetUp() override {
     shorebird::ResetInterpreterKeyProviderForTesting();
     shorebird::Updater::ResetLaunchStateForTesting();
-    ResetSelectionV2BaselineForTesting();
+    ResetReleaseBaselineForTesting();
     auto updater = std::make_unique<RecordingUpdater>();
     updater_ = updater.get();
     shorebird::Updater::SetInstanceForTesting(std::move(updater));
@@ -185,7 +185,7 @@ class DesktopInterpreterConfigTest : public ::testing::Test {
     shorebird::Updater::ResetInstanceForTesting();
     shorebird::ResetInterpreterKeyProviderForTesting();
     shorebird::Updater::ResetLaunchStateForTesting();
-    ResetSelectionV2BaselineForTesting();
+    ResetReleaseBaselineForTesting();
   }
   ShorebirdConfigArgs Args() {
     return {"/root/cache",
@@ -205,7 +205,7 @@ TEST_F(DesktopInterpreterConfigTest,
   args.shorebird_yaml = "selection_protocol: 2\n";
   std::string patch;
   EXPECT_FALSE(ConfigureShorebird(args, patch));
-  EXPECT_TRUE(updater_->RequiresSelectionV2());
+  EXPECT_TRUE(updater_->RequiresPreparedSelection());
   EXPECT_TRUE(updater_->UsesPreparedBootSource());
   EXPECT_EQ(updater_->init_count(), 0);
 }
@@ -259,7 +259,7 @@ TEST_F(DesktopInterpreterConfigTest, RefusedAttemptCannotInheritPriorPatch) {
   std::string native_patch = "/cache/prior.aotpatch";
   ASSERT_FALSE(ConfigureShorebird(tampered, native_patch));
   EXPECT_TRUE(native_patch.empty());
-  EXPECT_FALSE(updater_->RequiresSelectionV2());
+  EXPECT_FALSE(updater_->RequiresPreparedSelection());
   EXPECT_FALSE(ConfigureShorebirdInterpreter(tampered, settings_));
   EXPECT_FALSE(ConfigureShorebirdInterpreter(args, settings_));
   EXPECT_EQ(settings_.shorebird_interpreter_patch, nullptr);
@@ -294,6 +294,7 @@ TEST_F(DesktopInterpreterConfigTest, RefusedAttemptCannotInheritPriorPatch) {
 TEST(InstalledShorebirdPolicyDeathTest, RawFailurePrecedesBadScopeAndRoute) {
   for (const auto& yaml :
        {std::string(), std::string("selection_protocol: 2\n"),
+        std::string("selection_protocol: 3\n"),
         std::string("aot_patch_full_replacement: false\n"),
         std::string("app_id: app\n\0", 13), std::string(1, '\xff')}) {
     EXPECT_EXIT(
@@ -308,7 +309,7 @@ TEST(InstalledShorebirdPolicyDeathTest, RawFailurePrecedesBadScopeAndRoute) {
           std::_Exit(
               state == shorebird::StartupResult::kIntegrityRefused &&
                       !status.empty() && patch.empty() &&
-                      !shorebird::Updater::Instance().RequiresSelectionV2()
+                      !shorebird::Updater::Instance().RequiresPreparedSelection()
                   ? 0
                   : 1);
         },
@@ -417,7 +418,7 @@ TEST_F(DesktopInterpreterConfigTest,
   EXPECT_FALSE(ConfigureShorebirdInterpreter(args, settings_));
   EXPECT_EQ(updater_->init_count(), 1);
   EXPECT_EQ(updater_->prepared_count, 0);
-  EXPECT_TRUE(updater_->last_config.selection_protocol_v2);
+  EXPECT_EQ(updater_->last_config.selection_protocol, 2u);
   EXPECT_NE(updater_->last_config.release_baseline_callbacks.open, nullptr);
 }
 TEST_F(DesktopInterpreterConfigTest, ValidV2NoGrantBeginsPreparedFreeBase) {
@@ -519,7 +520,7 @@ TEST_F(DesktopInterpreterConfigTest,
     EXPECT_FALSE(ConfigureShorebirdInterpreter(args, settings_));
     EXPECT_EQ(updater_->init_count(), 0);
     EXPECT_EQ(updater_->prepared_count, 0);
-    EXPECT_TRUE(updater_->RequiresSelectionV2());
+    EXPECT_TRUE(updater_->RequiresPreparedSelection());
     EXPECT_EQ(settings_.shorebird_interpreter_patch, nullptr);
   }
 }

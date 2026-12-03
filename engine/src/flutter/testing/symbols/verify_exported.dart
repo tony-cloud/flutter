@@ -7,6 +7,51 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+const _shorebirdInstallationSymbols = <String>{
+  'shorebird_begin_installation_enrollment_v3',
+  'shorebird_complete_installation_enrollment_v3',
+  'shorebird_free_string',
+  'shorebird_init_selection_v3',
+  'shorebird_set_installation_key_provider_v3',
+};
+
+// Public symbols from updater_engine.h and updater_dart.h. Apple links the
+// updater directly and filters its private engine bridges separately.
+const _iosShorebirdSymbols = <String>{
+  ..._shorebirdInstallationSymbols,
+  'shorebird_abort_boot_source',
+  'shorebird_acquire_boot_source_memory',
+  'shorebird_begin_boot_source',
+  'shorebird_boot_selection_context_json',
+  'shorebird_check_for_downloadable_update',
+  'shorebird_compiled_security_profile',
+  'shorebird_current_boot_patch_number',
+  'shorebird_free_status_string',
+  'shorebird_free_update_result',
+  'shorebird_init',
+  'shorebird_init_selection_v2',
+  'shorebird_init_with_options',
+  'shorebird_installation_id',
+  'shorebird_integrity_status',
+  'shorebird_next_boot_patch_number',
+  'shorebird_next_boot_patch_path',
+  'shorebird_prepare_boot_source',
+  'shorebird_release_boot_source',
+  'shorebird_release_boot_source_memory',
+  'shorebird_report_launch_deferred',
+  'shorebird_report_launch_failure',
+  'shorebird_report_launch_start',
+  'shorebird_report_launch_success',
+  'shorebird_selection_status_json',
+  'shorebird_set_device_id_override',
+  'shorebird_set_patch_decryption_key_provider',
+  'shorebird_set_patch_decryption_key_provider_v2',
+  'shorebird_should_auto_update',
+  'shorebird_start_update_thread',
+  'shorebird_update_with_result',
+  'shorebird_validate_next_boot_patch',
+};
+
 // This script verifies that the release binaries only export the expected
 // symbols.
 //
@@ -184,6 +229,19 @@ int _checkAndroid(String outPath, String nmPath, Iterable<String> builds) {
       'JNI_OnLoad': 'T',
       '_binary_icudtl_dat_size': 'R',
       '_binary_icudtl_dat_start': 'R',
+      for (final String symbol in _shorebirdInstallationSymbols) symbol: 'T',
+      'shorebird_check_for_downloadable_update': 'T',
+      'shorebird_current_boot_patch_number': 'T',
+      'shorebird_free_status_string': 'T',
+      'shorebird_free_update_result': 'T',
+      'shorebird_init': 'T',
+      'shorebird_installation_id': 'T',
+      'shorebird_next_boot_patch_number': 'T',
+      'shorebird_selection_status_json': 'T',
+      'shorebird_set_patch_decryption_key_provider': 'T',
+      'shorebird_set_patch_decryption_key_provider_v2': 'T',
+      'shorebird_update_with_result': 'T',
+      'shorebird_validate_next_boot_patch': 'T',
     };
     final badSymbols = <String, String>{};
     for (final String key in entryMap.keys) {
@@ -232,7 +290,8 @@ int _checkLinux(String outPath, String nmPath, Iterable<String> builds) {
           entry.name.startsWith('__Flutter') ||
           entry.name.startsWith('kFlutter') ||
           entry.name.startsWith('InternalFlutter') ||
-          entry.name.startsWith('kInternalFlutter'))) {
+          entry.name.startsWith('kInternalFlutter') ||
+          _shorebirdInstallationSymbols.contains(entry.name))) {
         print('ERROR: $libFlutter exports an unexpected symbol name: ($entry)');
         print(' Library has $entries.');
         failures++;
@@ -258,6 +317,8 @@ final class NmEntry {
 
   bool get isAllowedCSymbol {
     return switch (type) {
+      '(__TEXT,__text)' =>
+        name.startsWith('_') && _iosShorebirdSymbols.contains(name.substring(1)),
       '(__DATA,__common)' ||
       '(__DATA,__const)' ||
       '(__DATA_CONST,__const)' => name.startsWith('_Flutter'),

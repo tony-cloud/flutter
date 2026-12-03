@@ -67,9 +67,10 @@ InstalledShorebirdPolicy::InstalledShorebirdPolicy(
   if (!admitted()) {
     return;
   }
-  requires_selection_v2_ = SelectionV2IsMarked(bytes_);
-  if (requires_selection_v2_) {
-    updater.RequireSelectionV2(attempt_);
+  const auto protocol = shorebird::CompiledSelectionProtocol(bytes_);
+  requires_prepared_selection_ = protocol != 1;
+  if (requires_prepared_selection_) {
+    updater.RequireSelectionProtocol(attempt_, protocol);
   }
 #if FML_OS_LINUX || FML_OS_WIN ||                     \
     (FML_OS_ANDROID && !SHOREBIRD_USE_INTERPRETER) || \
@@ -282,7 +283,7 @@ bool PinInterpreterBase(Settings& settings) {
         if (!patch) {
           return updater.CommitStartupSource(attempt, true, base_identity);
         }
-        if (patch->selection_protocol_v2) {
+        if (patch->UsesPreparedSelection()) {
           if (!patch->owned_artifact) {
             return false;
           }
@@ -324,7 +325,7 @@ std::shared_ptr<const shorebird::InterpreterPatchConfig> PinInterpreterPatch(
   }
   if (config && AllowShorebirdOperation(attempt)) {
     auto patch = std::make_shared<shorebird::InterpreterPatchConfig>(*config);
-    if (!patch->selection_protocol_v2) {
+    if (!patch->UsesPreparedSelection()) {
       patch->owned_artifact =
           shorebird::LoadOwnedInterpreterArtifact(patch->path);
       patch->owned_artifact_read_failed = !patch->owned_artifact;
@@ -343,7 +344,7 @@ void BindInterpreterOperations(Settings& settings) {
   const bool hardened = updater.EnforcesInstalledPolicy();
   settings.shorebird_bind_interpreter_operations =
       [attempt, hardened](shorebird::InterpreterPatchConfig& patch) {
-        if (patch.selection_protocol_v2) {
+        if (patch.UsesPreparedSelection()) {
           patch.begin_boot_source = [attempt, id = patch.selection_id] {
             return shorebird::Updater::Instance().BeginBootSource(id, attempt);
           };
@@ -355,10 +356,22 @@ void BindInterpreterOperations(Settings& settings) {
             };
           }
         }
+        if (patch.selection_protocol == 3) {
+          patch.resolve_installation_key =
+              [attempt, id = patch.selection_id](
+                  const shorebird::InterpreterArtifactDigest& digest,
+                  std::string_view key_id, uint8_t* out) {
+                auto& updater = shorebird::Updater::Instance();
+                return updater.AllowsStartupWork(attempt) &&
+                       updater.ResolveInterpreterKeyV3(id, digest.data(),
+                                                       key_id, out) &&
+                       updater.AllowsStartupWork(attempt);
+              };
+        }
         patch.allow_operation = [attempt] {
           return AllowShorebirdOperation(attempt);
         };
-        if (hardened && !patch.selection_protocol_v2 && patch.owned_artifact) {
+        if (hardened && !patch.UsesPreparedSelection() && patch.owned_artifact) {
           const auto identity =
               shorebird::ImageSourceIdentity('P', *patch.owned_artifact);
           patch.allow_operation = [attempt, identity] {
@@ -395,7 +408,6 @@ bool SelectPreparedInterpreterPatch(const std::string& yaml,
         settings.shorebird_interpreter_replacement_base.get(), target);
     if (parsed) {
       auto patch = std::make_shared<shorebird::InterpreterPatchConfig>(*parsed);
-      patch->selection_protocol_v2 = true;
       patch->release_version = version;
       patch->runtime_profile =
           patch->full_replacement ? "interpreter-full"
@@ -407,7 +419,10 @@ bool SelectPreparedInterpreterPatch(const std::string& yaml,
       patch->patch_number = source->patch_number();
       if (AllowShorebirdOperation(attempt)) {
         patch->owned_artifact =
-            shorebird::LoadOwnedInterpreterArtifact(source->path());
+            shorebird::LoadOwnedInterpreterArtifact(
+                source->path(), patch->selection_protocol == 3
+                                    ? shorebird::kMaxV3InterpreterArtifactBytes
+                                    : shorebird::kMaxInterpreterArtifactBytes);
       }
       patch->owned_artifact_read_failed = !patch->owned_artifact;
       candidate = std::move(patch);
@@ -494,7 +509,7 @@ shorebird::StartupResult ConfigureShorebird(
   config.yaml_config = yaml;
   config.macos_resource = policy.macos_resource();
   config.max_native_image_bytes = args.max_native_image_bytes;
-  if (!ConfigureSelectionV2(config, args.assets_path, HostPlatform(),
+  if (!ConfigurePreparedSelection(config, args.assets_path, HostPlatform(),
                             ShorebirdHostArch())) {
     return RefuseShorebirdConfiguration(policy.attempt());
   }
@@ -525,7 +540,7 @@ shorebird::StartupResult ConfigureShorebird(
     return init_result;
   }
 
-  if (config.max_native_image_bytes != 0 || config.selection_protocol_v2 ||
+  if (config.max_native_image_bytes != 0 || config.UsesPreparedSelection() ||
       !select_legacy_patch) {
     // Selection occurs at the actual loader. In particular, do not ask the
     // legacy path validator to interpret encrypted persistent state.
@@ -608,8 +623,8 @@ bool ConfigureShorebirdInterpreter(
     if (shorebird::Updater::Instance().EnforcesInstalledPolicy() ||
         result == shorebird::StartupResult::kIntegrityRefused ||
         result == shorebird::StartupResult::kIncompatible ||
-        shorebird::Updater::Instance().RequiresSelectionV2()) {
-      FML_LOG(ERROR) << "Invalid compiled v2 scope or checked updater "
+        shorebird::Updater::Instance().RequiresPreparedSelection()) {
+      FML_LOG(ERROR) << "Invalid compiled release scope or checked updater "
                         "initialization failed";
       return false;
     }
@@ -622,7 +637,7 @@ bool ConfigureShorebirdInterpreter(
   if (!args.release_version.build_number.empty()) {
     version += "+" + args.release_version.build_number;
   }
-  if (GetValueFromYaml(yaml, "selection_protocol") == "2") {
+  if (policy->requires_prepared_selection()) {
     if (!initialized ||
         !SelectPreparedInterpreterPatch(yaml, version, settings, *target)) {
       settings.shorebird_updater_configured = false;
@@ -716,11 +731,11 @@ shorebird::StartupResult ConfigureShorebird(
     return StartupResult::kUnconfigured;
   }
 #endif
-  [[maybe_unused]] const bool requires_v2 = policy.requires_selection_v2();
+  [[maybe_unused]] const bool requires_selection = policy.requires_prepared_selection();
 #if FML_OS_ANDROID
-  if (requires_v2 && !ValidateAndroidNativeReleaseLibraryPaths(
+  if (requires_selection && !ValidateAndroidNativeReleaseLibraryPaths(
                          settings.application_library_paths)) {
-    FML_LOG(ERROR) << "V2 requires the unambiguous packaged original libapp.so";
+    FML_LOG(ERROR) << "Prepared selection requires the packaged original libapp.so";
     settings.shorebird_boot_refused = true;
     return RefuseShorebirdConfiguration(policy.attempt());
   }
@@ -743,7 +758,7 @@ shorebird::StartupResult ConfigureShorebird(
   config.startup_attempt = policy.attempt();
   config.yaml_config = shorebird_yaml;
   config.max_native_image_bytes = max_native_image_bytes;
-  if (!ConfigureSelectionV2(config, settings.assets_path, HostPlatform(),
+  if (!ConfigurePreparedSelection(config, settings.assets_path, HostPlatform(),
                             ShorebirdHostArch(), compiled_scope_json)) {
     settings.shorebird_boot_refused = true;
     return RefuseShorebirdConfiguration(policy.attempt());
@@ -797,7 +812,7 @@ shorebird::StartupResult ConfigureShorebird(
 #endif
   const auto result = InitializeWithReleaseBaseline(config, establish_host);
   if (result != StartupResult::kAdmitted) {
-    settings.shorebird_boot_refused |= updater.RequiresSelectionV2();
+    settings.shorebird_boot_refused |= updater.RequiresPreparedSelection();
     return result;
   }
   settings.shorebird_boot_refused = false;
@@ -818,9 +833,9 @@ shorebird::StartupResult ConfigureShorebird(
   }
 #endif
 
-  if (config.max_native_image_bytes != 0 || config.selection_protocol_v2) {
+  if (config.max_native_image_bytes != 0 || config.UsesPreparedSelection()) {
 #if FML_OS_IOS
-    if (config.selection_protocol_v2 &&
+    if (config.UsesPreparedSelection() &&
         !SelectPreparedInterpreterPatch(
             shorebird_yaml, config.release_version, settings,
             shorebird::InterpreterPatchTarget::kIOSArm64)) {

@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+import 'dart:convert';
+
 import 'package:yaml/yaml.dart';
 import 'package:yaml_edit/yaml_edit.dart';
 
@@ -17,10 +19,14 @@ import 'shorebird_native_selection.dart';
 import 'shorebird_release_trust.dart';
 import 'shorebird_replacement.dart';
 import 'shorebird_selection.dart';
+import 'shorebird_update_service_trust.dart';
 
 /// The environment variable whose value is written to the generated
 /// shorebird.yaml as `patch_public_key`.
 const kShorebirdPublicKeyEnvVar = 'SHOREBIRD_PUBLIC_KEY';
+
+/// The authenticated publisher's required selection protocol for this build.
+const kShorebirdSelectionProtocolEnvVar = 'SHOREBIRD_SELECTION_PROTOCOL';
 
 /// SHA-256 derived from the release bytecode before sealing bundled assets.
 const kShorebirdAotBaseSnapshotHashEnvVar = 'SHOREBIRD_AOT_BASE_SNAPSHOT_HASH';
@@ -50,20 +56,20 @@ void updateShorebirdYaml(
     flavor: flavor,
     environment: environment,
     fileSystem: fileSystem,
+    certificationTime: clock?.call(),
   );
   // Currently we write out over the same yaml file, we should fix this to
   // write to a new .json file instead and avoid naming confusion between the
   // input and compiled files.
-  final yamlEditor = YamlEditor('');
-  yamlEditor.update(<Object?>[], compiled);
+  final String compiledYaml = _compiledYaml(compiled);
   final Object? profile = compiled[kShorebirdSecurityProfileKey];
   if (profile != 'hardened' && profile != 'hardened-diversified') {
-    shorebirdYaml.writeAsStringSync(yamlEditor.toString(), flush: true);
+    shorebirdYaml.writeAsStringSync(compiledYaml, flush: true);
     return;
   }
   shorebirdYaml.writeAsStringSync(
     signHardenedShorebirdYaml(
-      yamlEditor.toString(),
+      compiledYaml,
       compiled: compiled,
       environment: environment,
       fileSystem: fileSystem ?? globals.fs,
@@ -75,6 +81,19 @@ void updateShorebirdYaml(
     ),
     flush: true,
   );
+}
+
+String _compiledYaml(Map<String, dynamic> compiled) {
+  final yamlEditor = YamlEditor('');
+  final serialized = Map<String, dynamic>.of(compiled);
+  final Object? certificate = serialized.remove(kShorebirdUpdateServiceCaDer);
+  yamlEditor.update(<Object?>[], serialized);
+  final text = yamlEditor.toString();
+  if (certificate == null) {
+    return text;
+  }
+  final prefix = text.endsWith('\n') ? text : '$text\n';
+  return '$prefix$kShorebirdUpdateServiceCaDer: $certificate\n';
 }
 
 /// Appends the signed build manifest (hardening P3, release root P4, v3 for
@@ -101,6 +120,10 @@ String signHardenedShorebirdYaml(
     );
   }
   final developmentExceptions = compiled[kShorebirdSecurityDevelopmentExceptionsKey] == true;
+  final DateTime now = (clock ?? DateTime.now)().toUtc();
+  if (compiled.containsKey(kShorebirdUpdateServiceCaDer)) {
+    verifyShorebirdSignedUpdateServiceTrust(loadYaml(text) as YamlMap, text, now);
+  }
   final (
     ShorebirdReleaseTrust trust,
     ShorebirdBuildManifestSigner signer,
@@ -108,8 +131,8 @@ String signHardenedShorebirdYaml(
     environment,
     fileSystem,
     developmentExceptions: developmentExceptions,
-    runSigner: runSigner ?? _runSigner,
-    now: (clock ?? DateTime.now)().toUtc(),
+    runSigner: runSigner,
+    now: now,
   );
   final String output = appendShorebirdBuildManifest(
     text.endsWith('\n') ? text : '$text\n',
@@ -165,7 +188,7 @@ void validateShorebirdReleaseTrustForBuild({
     environment,
     fileSystem,
     developmentExceptions: false,
-    runSigner: _runSigner,
+    runSigner: null,
     now: now,
   );
 }
@@ -174,7 +197,7 @@ void validateShorebirdReleaseTrustForBuild({
   Map<String, String> environment,
   FileSystem fileSystem, {
   required bool developmentExceptions,
-  required String Function(List<String> argv) runSigner,
+  required String Function(List<String> argv)? runSigner,
   required DateTime now,
 }) {
   final ShorebirdReleaseTrust trust = loadShorebirdReleaseTrust(environment, fileSystem);
@@ -196,7 +219,7 @@ void validateShorebirdReleaseTrustForBuild({
 ShorebirdBuildManifestSigner _manifestSigner(
   Map<String, String> environment,
   FileSystem fileSystem,
-  String Function(List<String> argv) runSigner,
+  String Function(List<String> argv)? runSigner,
 ) {
   final String keyPath = environment[kShorebirdBuildManifestSigningKeyEnvVar] ?? '';
   final String command = environment[kShorebirdBuildManifestSignerEnvVar] ?? '';
@@ -215,7 +238,56 @@ ShorebirdBuildManifestSigner _manifestSigner(
         '(sha256:<64 lowercase hex>)',
       );
     }
-    return ShorebirdCommandManifestSigner(command, keyId, runSigner);
+    final bool legacy = !command.trimLeft().startsWith('[');
+    final List<String> argv;
+    if (legacy) {
+      argv = <String>[command, 'sign'];
+    } else {
+      final Object? decoded;
+      try {
+        decoded = jsonDecode(command);
+      } on FormatException {
+        throw const FormatException('Malformed build-manifest signer argv');
+      }
+      if (decoded is! List<Object?> ||
+          decoded.isEmpty ||
+          !decoded.every((Object? arg) => arg is String && !arg.contains('\u0000')) ||
+          !fileSystem.path.isAbsolute(decoded.first! as String)) {
+        throw const FormatException(
+          'The build-manifest signer needs an absolute executable in argv',
+        );
+      }
+      argv = <String>[...decoded.cast<String>(), '--role', 'build-manifest'];
+    }
+    final envNames = <String>{
+      'PATH',
+      'Path',
+      'SystemRoot',
+      'SYSTEMROOT',
+      'COMSPEC',
+      'TEMP',
+      'TMP',
+      'TMPDIR',
+    };
+    final String? configured = environment[kShorebirdBuildManifestSignerEnvironmentEnvVar];
+    if (configured != null && configured.isNotEmpty) {
+      for (final String name in configured.split(',').map((String name) => name.trim())) {
+        if (!RegExp(r'^[A-Za-z_][A-Za-z_0-9]*$').hasMatch(name) ||
+            name.toUpperCase().startsWith('SHOREBIRD_')) {
+          throw const FormatException('Invalid build-manifest signer environment name');
+        }
+        envNames.add(name);
+      }
+    }
+    return ShorebirdCommandManifestSigner(
+      argv,
+      keyId,
+      runSigner ??
+          (List<String> args) => _runSigner(args, <String, String>{
+            for (final name in envNames)
+              if (environment[name] case final String value) name: value,
+          }, legacy: legacy),
+    );
   }
   final File keyFile = fileSystem.file(keyPath);
   if (!keyFile.existsSync()) {
@@ -226,20 +298,26 @@ ShorebirdBuildManifestSigner _manifestSigner(
   );
 }
 
-String _runSigner(List<String> argv) {
+String _runSigner(List<String> argv, Map<String, String> environment, {required bool legacy}) {
   final String executable = argv.first.toLowerCase();
-  final ProcessResult result = globals.processManager.runSync(
-    argv,
-    // A .bat/.cmd adapter needs cmd.exe on Windows; nothing else uses a shell.
-    runInShell: executable.endsWith('.bat') || executable.endsWith('.cmd'),
-  );
-  if (result.exitCode != 0) {
-    throw FormatException(
-      'The build-manifest signer ${argv.first} failed (exit ${result.exitCode}): '
-      '${result.stderr}',
+  try {
+    final ProcessResult result = globals.processManager.runSync(
+      argv,
+      environment: environment,
+      includeParentEnvironment: false,
+      // Legacy Windows adapters may be batch files. Argv commands can
+      // explicitly select their interpreter.
+      runInShell: legacy && (executable.endsWith('.bat') || executable.endsWith('.cmd')),
     );
+    if (result.exitCode != 0) {
+      throw FormatException(
+        'The build-manifest signer refused the request (exit ${result.exitCode})',
+      );
+    }
+    return result.stdout as String;
+  } on ProcessException {
+    throw const FormatException('Could not start the build-manifest signer');
   }
-  return result.stdout as String;
 }
 
 String appIdForFlavor(YamlMap yamlMap, {required String? flavor}) {
@@ -311,6 +389,7 @@ Map<String, dynamic> compileShorebirdYaml(
   required String? flavor,
   required Map<String, String> environment,
   FileSystem? fileSystem,
+  DateTime? certificationTime,
 }) {
   for (final String key in _kShorebirdReservedSecurityKeys) {
     if (yamlMap.containsKey(key)) {
@@ -331,6 +410,22 @@ Map<String, dynamic> compileShorebirdYaml(
       '$kShorebirdSecurityProfileEnvVar=hardened-diversified',
     );
   }
+  final bool hardened = profile == 'hardened' || profile == 'hardened-diversified';
+  final String? certificate = shorebirdUpdateServiceCaValue(
+    yamlMap,
+    text: yamlMap.span.text,
+    compiled: false,
+    allowed:
+        hardened &&
+        (developmentExceptionsValue == null || developmentExceptionsValue == 'false') &&
+        (yamlMap['selection_protocol'] == 3 ||
+            (!yamlMap.containsKey('selection_protocol') &&
+                environment[kShorebirdSelectionProtocolEnvVar] == '3')),
+  );
+  if (certificate != null) {
+    validateShorebirdPrivateUpdateBase(yamlMap['base_url']);
+    verifyShorebirdUpdateServiceCertificate(certificate, certificationTime ?? DateTime.now());
+  }
   if (profile.isEmpty || profile == 'legacy') {
     if (developmentExceptionsValue == 'true') {
       throw const FormatException(
@@ -343,6 +438,7 @@ Map<String, dynamic> compileShorebirdYaml(
       flavor: flavor,
       environment: environment,
       fileSystem: fileSystem,
+      hardened: false,
     );
   }
   if (profile != 'hardened' && profile != 'hardened-diversified') {
@@ -359,14 +455,20 @@ Map<String, dynamic> compileShorebirdYaml(
     flavor: flavor,
     environment: environment,
     fileSystem: fileSystem,
+    hardened: true,
   );
-  return _applyHardenedProfile(
+  final Map<String, dynamic> secured = _applyHardenedProfile(
     yamlMap,
     compiled,
     environment: environment,
     developmentExceptionsValue: developmentExceptionsValue,
     diversificationProfileId: profile == 'hardened-diversified' ? diversificationProfileId : null,
   );
+  if (certificate != null) {
+    secured[kShorebirdUpdateServiceCaDer] = certificate;
+    secured[kShorebirdSecurityDevelopmentExceptionsKey] = false;
+  }
+  return secured;
 }
 
 Map<String, dynamic> _applyHardenedProfile(
@@ -420,7 +522,7 @@ Map<String, dynamic> _applyHardenedProfile(
     throw const FormatException('selection_protocol must be a supported integer');
   }
   final Object? publicKey = compiled['patch_public_key'];
-  if (publicKey is! String || publicKey.trim().isEmpty) {
+  if (compiled['selection_protocol'] != 3 && (publicKey is! String || publicKey.trim().isEmpty)) {
     throw const FormatException(
       'The hardened security profile requires a pinned patch_public_key or '
       '$kShorebirdPublicKeyEnvVar',
@@ -493,8 +595,23 @@ Map<String, dynamic> _compileLegacyShorebirdYaml(
   YamlMap yamlMap, {
   required String? flavor,
   required Map<String, String> environment,
+  required bool hardened,
   FileSystem? fileSystem,
 }) {
+  final Object? sourceProtocol = yamlMap['selection_protocol'];
+  final String? publisherProtocol = environment[kShorebirdSelectionProtocolEnvVar];
+  if (yamlMap.containsKey('selection_protocol') &&
+      (sourceProtocol is! int || !const <int>{1, 2, 3}.contains(sourceProtocol))) {
+    throw const FormatException('selection_protocol must be integer 1, 2 or 3');
+  }
+  if (publisherProtocol != null &&
+      (publisherProtocol != '3' || (sourceProtocol != null && sourceProtocol != 3))) {
+    throw const FormatException('The publisher requires selection_protocol: 3');
+  }
+  final Object? protocol = publisherProtocol == '3' ? 3 : sourceProtocol;
+  if (protocol == 3 && !hardened) {
+    throw const FormatException('Protocol 3 requires a hardened toolchain');
+  }
   final String appId = appIdForFlavor(yamlMap, flavor: flavor);
   final bool structuralUpdates = shorebirdStructuralUpdatesEnabled(yamlMap);
   final bool fullReplacement = shorebirdFullReplacementEnabled(yamlMap);
@@ -577,7 +694,7 @@ Map<String, dynamic> _compileLegacyShorebirdYaml(
   }
   if (compiled['aot_patch_runtime_mode'] == 'dart-bytecode-interpreter') {
     final Object? publicKey = compiled['patch_public_key'];
-    if (publicKey is! String || publicKey.trim().isEmpty) {
+    if (protocol != 3 && (publicKey is! String || publicKey.trim().isEmpty)) {
       throw Exception(
         'Interpreter patches require a pinned patch_public_key or SHOREBIRD_PUBLIC_KEY',
       );
@@ -594,13 +711,19 @@ Map<String, dynamic> _compileLegacyShorebirdYaml(
     compiled['aot_patch_host_abi'] = inputs.hostAbi;
     compiled['aot_patch_base_snapshot_hash'] = inputs.snapshotHash;
   }
-  if (yamlMap.containsKey('selection_protocol')) {
-    final Object? protocol = yamlMap['selection_protocol'];
-    if (protocol is! int || (protocol != 1 && protocol != 2)) {
-      throw const FormatException('selection_protocol must be integer 1 or 2');
-    }
+  if (protocol != null) {
     compiled['selection_protocol'] = protocol;
-    if (protocol == 2) {
+    if (protocol == 3) {
+      if (compiled.containsKey('patch_public_key')) {
+        final Object? key = compiled['patch_public_key'];
+        if (key is! String || key.isEmpty || base64.encode(base64.decode(key)) != key) {
+          throw const FormatException('Invalid patch_public_key encoding');
+        }
+      }
+      compiled.putIfAbsent('patch_verification', () => 'strict');
+      compiled.putIfAbsent('patch_response_verification', () => 'required');
+    }
+    if (protocol == 2 || protocol == 3) {
       if (environment.containsKey(kShorebirdNativeSelectionManifest) ||
           compiled['aot_patch_runtime_mode'] != 'dart-bytecode-interpreter') {
         // Native license/expiry are publisher metadata. They do not restrict
@@ -610,8 +733,9 @@ Map<String, dynamic> _compileLegacyShorebirdYaml(
         final inputs = ShorebirdNativeSelectionInputs.read(fileSystem ?? globals.fs, environment);
         if (compiled['patch_verification'] != 'strict' ||
             compiled['patch_response_verification'] != 'required' ||
-            compiled['patch_public_key'] is! String ||
-            (compiled['patch_public_key'] as String).trim().isEmpty ||
+            (protocol == 2 &&
+                (compiled['patch_public_key'] is! String ||
+                    (compiled['patch_public_key'] as String).trim().isEmpty)) ||
             inputs.appId != appId ||
             (compiled['aot_patch_app_build_id'] != null &&
                 compiled['aot_patch_app_build_id'] != inputs.releaseVersion) ||
@@ -641,8 +765,11 @@ Map<String, dynamic> _compileLegacyShorebirdYaml(
       if (compiled['aot_patch_runtime_mode'] != 'dart-bytecode-interpreter' ||
           compiled['patch_verification'] != 'strict' ||
           compiled['patch_response_verification'] != 'required' ||
-          compiled['patch_public_key'] is! String ||
-          (compiled['patch_public_key'] as String).trim().isEmpty ||
+          (protocol == 2 &&
+              (compiled['patch_public_key'] is! String ||
+                  (compiled['patch_public_key'] as String).trim().isEmpty)) ||
+          (protocol == 3 &&
+              compiled['aot_patch_app_build_id'] != inputs.scope['release_version']) ||
           inputs.scope['app_id'] != appId ||
           inputs.scope['runtime_profile'] != profile ||
           inputs.scope['base_artifact_hash'] != compiled['aot_patch_base_snapshot_hash'] ||

@@ -28,6 +28,7 @@
 #include "flutter/shell/platform/android/android_rendering_selector.h"
 #include "flutter/shell/platform/android/context/android_context.h"
 #include "flutter/shell/platform/android/flutter_main.h"
+#include "flutter/shell/platform/android/shorebird_installation_key_provider_android.h"
 #include "flutter/shell/platform/android/shorebird_release_scope.h"
 #include "impeller/base/validation.h"
 #include "impeller/toolkit/android/proc_table.h"
@@ -126,7 +127,7 @@ flutter::Settings FlutterMain::GetSettingsForLaunch() const {
   }
 #endif
   const auto* compiled_scope =
-      policy.requires_selection_v2() ? &inputs.compiled_scope : nullptr;
+      policy.requires_prepared_selection() ? &inputs.compiled_scope : nullptr;
   [[maybe_unused]] const auto startup = ConfigureShorebird(
       inputs.code_cache_path, inputs.app_storage_path, settings, policy,
       inputs.version, inputs.version_code, 0, compiled_scope);
@@ -264,7 +265,10 @@ void FlutterMain::Init(JNIEnv* env,
       admission == shorebird::StartupResult::kUnconfigured;
 #endif
   if (admission == shorebird::StartupResult::kAdmitted &&
-      SelectionV2IsMarked(shorebird_startup.installed_policy)) {
+      PreparedSelectionIsMarked(shorebird_startup.installed_policy)) {
+    if (shorebird::CompiledSelectionProtocol(shorebird_startup.installed_policy) == 3) {
+      shorebird::ConfigureAndroidInstallationKeyStore(env, context);
+    }
     LoadShorebirdReleaseScopeFromAPK(env, context,
                                      &shorebird_startup.compiled_scope);
   }

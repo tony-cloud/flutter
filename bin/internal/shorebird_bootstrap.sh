@@ -117,7 +117,7 @@ shorebird_bootstrap_describe() {
     legacy)
       if [[ "${SHOREBIRD_SECURITY_PROFILE:-legacy}" != legacy || -e "$SB_INTERNAL/shorebird_install.tsv" ]] || {
         [[ -f "$SB_INTERNAL/shorebird_dart_sdk.pins" ]] &&
-          LC_ALL=C awk '$1=="contract_version" && $2=="2" {found=1} END{exit !found}' "$SB_INTERNAL/shorebird_dart_sdk.pins"
+          LC_ALL=C awk '$1=="contract_version" && $2~/^[23]$/ {found=1} END{exit !found}' "$SB_INTERNAL/shorebird_dart_sdk.pins"
       }; then
         shorebird_bootstrap_error 'A hardened SDK requires an installed hardened toolchain descriptor.'
       fi
@@ -153,9 +153,9 @@ shorebird_bootstrap_describe() {
 
 shorebird_bootstrap_read_lock() {
   local lock="$SB_INTERNAL/shorebird_dart_sdk.pins" line key value a b c d extra
-  local seen=' ' assets=' ' schema= version= profile= identity= lineage=
+  local seen=' ' assets=' ' schema= version= profile= identity= lineage= scope= count=0
   SB_ENGINE= SB_DART= SB_UPSTREAM= SB_CATALOG= SB_FLAT= SB_ARCHIVE_SHA= SB_ARCHIVE_SIZE=
-  SB_MEMBERS_SHA= SB_MEMBERS_SIZE=
+  SB_MEMBERS_SHA= SB_MEMBERS_SIZE= SB_LOCAL_SCOPE_SHA=
   [[ -f "$lock" ]] || shorebird_bootstrap_error 'The installed SDK pins are missing.'
   [[ "$(wc -c < "$lock" | tr -d '[:space:]')" == \
     "$(LC_ALL=C tr -d '\000' < "$lock" | wc -c | tr -d '[:space:]')" ]] ||
@@ -171,6 +171,7 @@ shorebird_bootstrap_read_lock() {
          -z "$extra" && "$assets" != *" $value "* ]] ||
         shorebird_bootstrap_error 'Malformed or duplicate SDK asset pin.'
       assets+="$value "
+      count=$((count + 1))
       if [[ "$value" == "$SB_ZIP" ]]; then
         SB_ARCHIVE_SHA="$a" SB_ARCHIVE_SIZE="$b" SB_MEMBERS_SHA="$c" SB_MEMBERS_SIZE="$d"
       fi
@@ -189,16 +190,27 @@ shorebird_bootstrap_read_lock() {
       security_profile) profile="$value" ;;
       toolchain_id) identity="$value" ;;
       diversification_profile_id) lineage="$value" ;;
+      local_scope) scope="$value" ;;
+      local_scope_sha256) SB_LOCAL_SCOPE_SHA="$value" ;;
       base_url) SB_FLAT="$(shorebird_bootstrap_base "$value")" ||
         shorebird_bootstrap_error 'Invalid immutable SDK release base.' ;;
       *) shorebird_bootstrap_error 'Unknown SDK lock field.' ;;
     esac
   done < "$lock"
-  [[ "$schema" == open-shorebird.dart-sdk-lock && "$version" == 2 &&
+  [[ "$schema" == open-shorebird.dart-sdk-lock &&
      "$profile" == "$SB_PROFILE" && "$identity" == "$SB_TOOLCHAIN" && "$lineage" == "$SB_LINEAGE" &&
      "$SB_ENGINE" =~ ^[0-9a-f]{40}$ && "$SB_DART" =~ ^[0-9a-f]{40}$ &&
      "$SB_UPSTREAM" =~ ^[0-9a-f]{40}$ && "$SB_CATALOG" =~ ^[0-9a-f]{64}$ ]] ||
-    shorebird_bootstrap_error 'SDK lock v2 disagrees with the installed toolchain descriptor.'
+    shorebird_bootstrap_error 'SDK lock disagrees with the installed toolchain descriptor.'
+  case "$version" in
+    2) [[ "$count" == 6 && -z "$scope$SB_LOCAL_SCOPE_SHA" ]] ||
+        shorebird_bootstrap_error 'SDK lock v2 requires all six host pins.' ;;
+    3) [[ "$count" == 1 && "$SB_HOST" == darwin-arm64 && "$(/usr/bin/uname -m)" == arm64 &&
+          "$SB_PROFILE" == hardened && "$scope" == darwin-arm64-android-arm64-native-runtime &&
+          "$SB_LOCAL_SCOPE_SHA" =~ ^[0-9a-f]{64}$ && -z "$SB_FLAT" ]] ||
+        shorebird_bootstrap_error 'SDK lock v3 requires the protected native Darwin arm64 P4 scope.' ;;
+    *) shorebird_bootstrap_error 'Unsupported installed SDK lock version.' ;;
+  esac
   [[ -n "$SB_ARCHIVE_SHA" ]] ||
     shorebird_bootstrap_error "No installed SDK asset pin for $SB_HOST."
   shorebird_bootstrap_assert SHOREBIRD_DART_SDK_SHA256 "$SB_ARCHIVE_SHA"
@@ -212,7 +224,12 @@ shorebird_bootstrap_verify_installation() {
      -f "$SB_INTERNAL/shorebird_install.tsv" &&
      "$(< "$SB_INTERNAL/shorebird_install.tsv")" == "$marker" ]] ||
     shorebird_bootstrap_error 'Select the authenticated toolchain installation for this host.'
-  perl "$SB_INTERNAL/shorebird_sdk_members.pl" "$root" ||
+  local args=()
+  if [[ -n "$SB_LOCAL_SCOPE_SHA" ]]; then
+    args=("$SB_LOCAL_SCOPE_SHA" "$SB_TOOLCHAIN" "$SB_CATALOG" "$SB_ENGINE" "$SB_UPSTREAM" "$SB_DART"
+      "$SB_RELEASE_ROOT" "$SB_FLOOR" "$SB_ARCHIVE_SHA" "$SB_ARCHIVE_SIZE" "$SB_MEMBERS_SHA" "$SB_MEMBERS_SIZE")
+  fi
+  perl "$SB_INTERNAL/shorebird_sdk_members.pl" "$root" ${args[@]+"${args[@]}"} ||
     shorebird_bootstrap_error 'Installed toolchain verification failed. Repair it with the authenticated installer.'
 }
 

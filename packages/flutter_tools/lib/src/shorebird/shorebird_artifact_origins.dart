@@ -218,12 +218,13 @@ class ShorebirdArtifactResolver {
       isManagedInstallation ||
       _securityProfile == 'hardened' ||
       _securityProfile == 'hardened-diversified' ||
-      _hasV2Lock() ||
+      _hasHardenedLock() ||
       _hasHardenedDescriptor();
 
-  bool _hasV2Lock() {
+  bool _hasHardenedLock() {
     final File lock = _internal.childFile('shorebird_dart_sdk.pins');
-    return lock.existsSync() && lock.readAsLinesSync().contains('contract_version 2');
+    return lock.existsSync() &&
+        lock.readAsLinesSync().any(RegExp(r'^\s*contract_version\s+[23](?:\s|$)').hasMatch);
   }
 
   bool _hasHardenedDescriptor() {
