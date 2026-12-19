@@ -976,7 +976,7 @@ def parse_args(args):
   parser.add_argument('--ios', dest='target_os', action='store_const', const='ios')
   parser.add_argument('--mac', dest='target_os', action='store_const', const='mac')
   parser.add_argument('--mac-cpu', type=str, choices=['x64', 'arm64'], default='x64')
-  parser.add_argument('--mac-sdk-path', help='Absolute path to the SDK for a macOS build.')
+  parser.add_argument('--mac-sdk-path', help='Absolute path to the macOS SDK for host tools and macOS targets.')
   parser.add_argument('--simulator', action='store_true', default=False)
   parser.add_argument('--linux', dest='target_os', action='store_const', const='linux')
   parser.add_argument('--fuchsia', dest='target_os', action='store_const', const='fuchsia')
@@ -1314,8 +1314,8 @@ def parse_args(args):
 def validate_args(args):
   valid = True
   if args.mac_sdk_path is not None:
-    if get_host_os() != 'mac' or args.target_os not in (None, 'mac') or args.web:
-      print('--mac-sdk-path requires a macOS host and target.')
+    if get_host_os() != 'mac' or args.target_os not in (None, 'mac', 'android') or args.web:
+      print('--mac-sdk-path requires a macOS host and a macOS or Android target.')
       valid = False
     elif not re.fullmatch(r'/[A-Za-z0-9+/=:._-]+', args.mac_sdk_path):
       print('--mac-sdk-path requires an absolute path without spaces or special characters.')

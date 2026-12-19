@@ -2,13 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import imp
+import importlib.machinery
+import importlib.util
 import os
 import unittest
 from unittest import mock
 
 SKY_TOOLS = os.path.dirname(os.path.abspath(__file__))
-gn = imp.load_source('gn', os.path.join(SKY_TOOLS, 'gn'))
+loader = importlib.machinery.SourceFileLoader('gn', os.path.join(SKY_TOOLS, 'gn'))
+gn = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(gn)
 
 
 class GNTestCase(unittest.TestCase):
@@ -57,21 +60,37 @@ class GNTestCase(unittest.TestCase):
         setup_rbe=mock.Mock(return_value={}),
         setup_apple_sdks=mock.Mock(return_value=apple_args),
     ):
-      options = ['--mac', '--mac-cpu=arm64', '--no-prebuilt-dart-sdk']
-      default = self._gn_args(options)
-      override = self._gn_args(options + ['--mac-sdk-path=' + sdk])
+      for target in (['--mac', '--mac-cpu=arm64'], ['--android', '--android-cpu=arm64']):
+        with self.subTest(target=target):
+          options = target + ['--no-prebuilt-dart-sdk']
+          default = self._gn_args(options)
+          args = gn.parse_args(['gn', *options, '--mac-sdk-path=' + sdk])
+          gn.validate_args(args)
+          override = gn.to_gn_args(args)
+          self.assertEqual(override, {
+              **default,
+              'mac_sdk_path': sdk,
+              'swift_toolchain_path': apple_args['mac_host_toolchain_path'],
+          })
+          self.assertEqual(default['mac_sdk_path'], apple_args['mac_sdk_path'])
+          self.assertNotIn('swift_toolchain_path', default)
+          self.assertEqual(
+              [arg for arg in gn.to_command_line(override) if arg.startswith('mac_sdk_path=')],
+              ['mac_sdk_path="' + sdk + '"'],
+          )
 
-    self.assertEqual(override, {
-        **default,
-        'mac_sdk_path': sdk,
-        'swift_toolchain_path': apple_args['mac_host_toolchain_path'],
-    })
-    self.assertEqual(default['mac_sdk_path'], apple_args['mac_sdk_path'])
-    self.assertNotIn('swift_toolchain_path', default)
-    self.assertEqual(
-        [arg for arg in gn.to_command_line(override) if arg.startswith('mac_sdk_path=')],
-        ['mac_sdk_path="' + sdk + '"'],
-    )
+  def test_mac_sdk_path_rejects_unsupported_hosts_targets_and_paths(self):
+    for host, target, path in (
+        ('linux', '--android', '/sdk'),
+        ('mac', '--ios', '/sdk'),
+        ('mac', '--web', '/sdk'),
+        ('mac', '--android', 'relative.sdk'),
+        ('mac', '--android', '/invalid path'),
+    ):
+      with self.subTest(host=host, target=target, path=path):
+        args = gn.parse_args(['gn', target, '--mac-sdk-path=' + path])
+        with mock.patch.object(gn, 'get_host_os', return_value=host), self.assertRaises(SystemExit):
+          gn.validate_args(args)
 
   def test_cannot_use_android_and_enable_unittests(self):
     with self.assertRaises(Exception):
