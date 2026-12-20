@@ -45,6 +45,39 @@ class GNTestCase(unittest.TestCase):
     )
     self.assertEqual(self._gn_args(['--ios'])['target_cpu'], 'arm64')
 
+  def test_ios_device_linker(self):
+    linker = '/Applications/Xcode-beta.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/ld'
+    with mock.patch.multiple(
+        gn,
+        get_host_os=mock.Mock(return_value='mac'),
+        setup_git_versions=mock.Mock(return_value={'dart_version': 'a' * 40}),
+        setup_rbe=mock.Mock(return_value={}),
+        setup_apple_sdks=mock.Mock(return_value={}),
+    ):
+      options = ['--ios', '--no-prebuilt-dart-sdk']
+      default = self._gn_args(options)
+      self.assertNotIn('ios_device_linker', default)
+      args = gn.parse_args(['gn', *options, '--ios-device-linker=' + linker])
+      gn.validate_args(args)
+      self.assertEqual(gn.to_gn_args(args), {**default, 'ios_device_linker': linker})
+
+  def test_ios_device_linker_rejects_invalid_targets_and_paths(self):
+    linker = '/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/ld'
+    for host, target, path in (
+        ('linux', ['--ios'], linker),
+        ('mac', ['--ios', '--simulator'], linker),
+        ('mac', ['--mac'], linker),
+        ('mac', ['--ios'], linker[1:]),
+        ('mac', ['--ios'], '/tmp/..' + linker),
+        ('mac', ['--ios'], '/tmp/$(id)' + linker),
+        ('mac', ['--ios'], '/tmp/my sdk' + linker),
+        ('mac', ['--ios'], '/usr/bin/ld'),
+    ):
+      with self.subTest(host=host, target=target, path=path):
+        args = gn.parse_args(['gn', *target, '--ios-device-linker=' + path])
+        with mock.patch.object(gn, 'get_host_os', return_value=host), self.assertRaises(SystemExit):
+          gn.validate_args(args)
+
   def test_mac_sdk_path_preserves_the_discovered_xcode_toolchain(self):
     sdk = '/Library/Developer/CommandLineTools/SDKs/MacOSX14.0.sdk'
     apple_args = {

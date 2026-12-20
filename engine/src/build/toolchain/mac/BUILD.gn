@@ -27,6 +27,10 @@ declare_args() {
 
   # If unspecified, will use the toolchain downloaded via deps.
   swift_toolchain_path = ""
+
+  # Xcode 27 device SDK stubs can require a newer linker than bundled LLD.
+  # Leave empty to keep Clang's default linker.
+  ios_device_linker = ""
 }
 
 if (swift_whole_module_optimization == -1) {
@@ -428,6 +432,14 @@ template("mac_toolchain") {
   }
 }
 
+if (ios_device_linker != "") {
+  assert(target_os == "ios" && !use_ios_simulator,
+         "ios_device_linker requires an iOS device target")
+  # Check direct GN invocations before interpolating the path into a shell command.
+  exec_script("//flutter/tools/shorebird_ios_device_linker.py",
+              [ ios_device_linker ])
+}
+
 if (is_ios) {
   # Toolchain used for iOS device targets.
   mac_toolchain("ios_clang_arm") {
@@ -440,6 +452,9 @@ if (is_ios) {
     cxx = "${cxx_prefix}${prefix}/clang++"
     objc = "${objc_prefix}${prefix}/clang++"
     ld = "${link_prefix}${prefix}/clang++"
+    if (ios_device_linker != "") {
+      ld += " -fuse-ld=$ios_device_linker"
+    }
     is_clang = true
 
     sysroot_rel = rebase_path(ios_sdk_path, root_build_dir)
