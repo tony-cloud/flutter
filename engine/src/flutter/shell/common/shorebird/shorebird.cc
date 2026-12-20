@@ -167,6 +167,11 @@ extern "C" __attribute__((weak)) unsigned long getauxval(unsigned long type) {
 // snapshots, but I'm not aware of any use cases for that.
 static fml::RefPtr<const DartSnapshot> vm_snapshot;
 static std::mutex vm_snapshot_mutex;
+#if SHOREBIRD_MIXED_MODE && SHOREBIRD_SECURITY_HARDENED
+// The synchronous Rust host probe pins this attempt's image before hashing.
+// A new attempt must never read the previous engine's baseline during init.
+static thread_local const fml::RefPtr<const DartSnapshot>* pending_snapshot;
+#endif
 
 #if SHOREBIRD_USE_INTERPRETER
 fml::RefPtr<const DartSnapshot> PinBaseSnapshot(Settings& settings) {
@@ -776,16 +781,37 @@ shorebird::StartupResult ConfigureShorebird(
   }
 #endif
 
-#if FML_OS_IOS
-  shorebird::SealInterpreterKeyProvider();
-  settings.shorebird_interpreter_replacement_base =
-      LoadInterpreterReplacementBaseConfig(shorebird_yaml,
-                                           settings.assets_path);
-  const auto& base = settings.shorebird_interpreter_replacement_base;
-  if ((base && !base->validation_error.empty()) ||
-      !PinInterpreterBase(settings)) {
+  if (config.ios_aot_link) {
+#if SHOREBIRD_MIXED_MODE && SHOREBIRD_SECURITY_HARDENED
+    if (!settings.shorebird_strict_snapshot_callbacks ||
+        !settings.vm_snapshot_data || !settings.vm_snapshot_instr ||
+        !DartVM::IsRunningPrecompiledCode() ||
+        !ResolveNativePatchMaxBytes(shorebird_yaml, max_native_image_bytes,
+                                    config.max_native_image_bytes)) {
+      return RefuseShorebirdConfiguration(policy.attempt());
+    }
+    config.release_baseline_callbacks = config.file_callbacks;
+    settings.shorebird_allow_interpreter_operations = [attempt =
+                                                           policy.attempt()] {
+      return AllowShorebirdOperation(attempt);
+    };
+#else
     settings.shorebird_boot_refused = true;
     return RefuseShorebirdConfiguration(policy.attempt());
+#endif
+  }
+#if FML_OS_IOS
+  shorebird::SealInterpreterKeyProvider();
+  if (!config.ios_aot_link) {
+    settings.shorebird_interpreter_replacement_base =
+        LoadInterpreterReplacementBaseConfig(shorebird_yaml,
+                                             settings.assets_path);
+    const auto& base = settings.shorebird_interpreter_replacement_base;
+    if ((base && !base->validation_error.empty()) ||
+        !PinInterpreterBase(settings)) {
+      settings.shorebird_boot_refused = true;
+      return RefuseShorebirdConfiguration(policy.attempt());
+    }
   }
 #endif
 
@@ -810,7 +836,14 @@ shorebird::StartupResult ConfigureShorebird(
 #endif
   };
 #endif
+#if SHOREBIRD_MIXED_MODE && SHOREBIRD_SECURITY_HARDENED
+  const auto* previous_snapshot = std::exchange(
+      pending_snapshot, config.ios_aot_link ? &bundled_snapshot : nullptr);
+#endif
   const auto result = InitializeWithReleaseBaseline(config, establish_host);
+#if SHOREBIRD_MIXED_MODE && SHOREBIRD_SECURITY_HARDENED
+  pending_snapshot = previous_snapshot;
+#endif
   if (result != StartupResult::kAdmitted) {
     settings.shorebird_boot_refused |= updater.RequiresPreparedSelection();
     return result;
@@ -835,6 +868,16 @@ shorebird::StartupResult ConfigureShorebird(
 
   if (config.max_native_image_bytes != 0 || config.UsesPreparedSelection()) {
 #if FML_OS_IOS
+    if (config.ios_aot_link) {
+      settings.shorebird_use_prepared_native_source = true;
+      settings.shorebird_commit_bundled_source =
+          [attempt = policy.attempt(),
+           identity = settings.shorebird_interpreter_base_identity] {
+            return shorebird::Updater::Instance().CommitStartupSource(
+                attempt, true, identity);
+          };
+      return StartupResult::kAdmitted;
+    }
     if (config.UsesPreparedSelection() &&
         !SelectPreparedInterpreterPatch(
             shorebird_yaml, config.release_version, settings,
@@ -862,7 +905,7 @@ shorebird::StartupResult ConfigureShorebird(
   if (!active_path.empty()) {
     FML_LOG(INFO) << "Shorebird updater: active path: " << active_path;
 
-#if FML_OS_IOS && SHOREBIRD_MIXED_MODE
+#if FML_OS_IOS && SHOREBIRD_MIXED_MODE && !SHOREBIRD_SECURITY_HARDENED
     // A linked AOT patch (vmcode v1). The updater has verified its signed hash
     // over the whole file and its header against this release; the engine
     // checks the release text hash again against the mapped release and runs
@@ -933,6 +976,14 @@ void* FileCallbacksImpl::Open() {
   // Only iOS sets a base snapshot. Its patches are generated from
   // just the Dart parts of the snapshot, excluding the Mach-O headers and code
   // signature, which change on every build and whenever the app is re-signed.
+#if SHOREBIRD_MIXED_MODE && SHOREBIRD_SECURITY_HARDENED
+  if (pending_snapshot) {
+    return *pending_snapshot
+               ? SnapshotsDataHandle::createForSnapshots(**pending_snapshot)
+                     .release()
+               : nullptr;
+  }
+#endif
   std::lock_guard<std::mutex> lock(vm_snapshot_mutex);
   if (!vm_snapshot) {
     return nullptr;

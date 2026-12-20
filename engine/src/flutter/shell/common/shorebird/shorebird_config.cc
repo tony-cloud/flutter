@@ -285,8 +285,16 @@ bool ConfigurePreparedSelection(shorebird::AppConfig& config,
   const auto protocol = shorebird::CompiledSelectionProtocol(config.yaml_config);
   config.selection_protocol = protocol;
   config.installation_key_app_id.clear();
+  config.ios_aot_link = false;
+  const auto mode =
+      GetValueFromYaml(config.yaml_config, "aot_patch_runtime_mode");
   if (protocol == 1) {
-    return true;
+    if (mode != "ios-aot-link") {
+      return true;
+    }
+    // Legacy fixture builds predate the compiled selection marker.
+    return std::string_view(shorebird::EngineSecurityProfile()) == "legacy" &&
+           GetValueFromYaml(config.yaml_config, "selection_protocol").empty();
   }
   if (!config.startup_attempt) {
     config.startup_attempt = shorebird::Updater::NewStartupAttempt();
@@ -335,6 +343,7 @@ bool ConfigurePreparedSelection(shorebird::AppConfig& config,
   if ((platform == "android" || platform == "linux" || platform == "windows") &&
       profile != "native-aot")
     return false;
+  const bool mixed = profile == "ios-aot-link";
   const bool full = profile == "interpreter-full";
   const bool interpreter = full || profile == "interpreter-body" ||
                            profile == "interpreter-structural";
@@ -346,15 +355,31 @@ bool ConfigurePreparedSelection(shorebird::AppConfig& config,
   if (text("app_id") != GetValueFromYaml(config.yaml_config, "app_id") ||
       text("release_version") != config.release_version ||
       text("platform") != platform || text("arch") != arch ||
-      (!interpreter && profile != "native-aot") ||
+      (!interpreter && !mixed && profile != "native-aot") ||
       (full ? text("host_abi_hash") !=
                   GetValueFromYaml(config.yaml_config, "aot_patch_host_abi")
             : !scope["host_abi_hash"].IsNull()))
     return false;
+  if (mixed) {
+    const auto hash = text("base_artifact_hash");
+    if (protocol != 3 || platform != "ios" || arch != "aarch64" ||
+        mode != "ios-aot-link" ||
+        GetValueFromYaml(config.yaml_config, "security_profile") !=
+            "hardened" ||
+        GetValueFromYaml(config.yaml_config,
+                         "security_development_exceptions") == "true" ||
+        !GetValueFromYaml(config.yaml_config, "diversification_profile_id")
+             .empty() ||
+        !GetValueFromYaml(config.yaml_config, "aot_patch_host_abi").empty() ||
+        !GetValueFromYaml(config.yaml_config, "aot_patch_base_snapshot_hash")
+             .empty() ||
+        hash.size() != 64 ||
+        hash.find_first_not_of("0123456789abcdef") != std::string::npos) {
+      return false;
+    }
+  }
   if (!interpreter) {
-    const auto mode =
-        GetValueFromYaml(config.yaml_config, "aot_patch_runtime_mode");
-    if ((!mode.empty() && mode != "native-aot") ||
+    if ((!mixed && !mode.empty() && mode != "native-aot") ||
         GetValueFromYaml(config.yaml_config, "aot_patch_full_replacement") ==
             "true" ||
         GetValueFromYaml(config.yaml_config, "aot_patch_structural_updates") ==
@@ -384,6 +409,7 @@ bool ConfigurePreparedSelection(shorebird::AppConfig& config,
         OpenReleaseBaseline, ReadReleaseBaseline, SeekReleaseBaseline,
         CloseReleaseBaseline};
   }
+  config.ios_aot_link = mixed;
   config.release_scope_json.assign(bytes.begin(), bytes.end());
   if (protocol == 3) {
     config.installation_key_app_id = text("app_id");

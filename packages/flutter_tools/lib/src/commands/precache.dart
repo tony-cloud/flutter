@@ -157,7 +157,7 @@ class PrecacheCommand extends FlutterCommand {
 
   @override
   Future<FlutterCommandResult> runCommand() async {
-    if (_cache.shorebirdManagedAppleInterpreter && boolArg('force')) {
+    if (_cache.shorebirdManagedApple && boolArg('force')) {
       throwToolExit('Repair the protected Apple SDK with the authenticated installer.');
     }
     // Re-lock the cache.

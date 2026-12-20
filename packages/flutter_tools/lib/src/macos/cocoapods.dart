@@ -185,7 +185,7 @@ class CocoaPods {
     _warnIfPodfileOutOfDate(xcodeProject);
     var podsProcessed = false;
     if (_shouldRunPodInstall(xcodeProject, dependenciesChanged)) {
-      final String? managedRoot = xcodeProject is MacOSProject ? _managedFlutterRoot?.call() : null;
+      final String? managedRoot = _managedFlutterRoot?.call();
       if (managedRoot != null) {
         final File config = xcodeProject.generatedXcodePropertiesFile;
         final Iterable<String> rootSettings = config.existsSync()

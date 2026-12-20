@@ -1314,8 +1314,8 @@ def parse_args(args):
 def validate_args(args):
   valid = True
   if args.mac_sdk_path is not None:
-    if get_host_os() != 'mac' or args.target_os not in (None, 'mac', 'android') or args.web:
-      print('--mac-sdk-path requires a macOS host and a macOS or Android target.')
+    if get_host_os() != 'mac' or args.target_os not in (None, 'mac', 'android', 'ios') or args.web:
+      print('--mac-sdk-path requires a macOS host and a macOS, Android or iOS target.')
       valid = False
     elif not re.fullmatch(r'/[A-Za-z0-9+/=:._-]+', args.mac_sdk_path):
       print('--mac-sdk-path requires an absolute path without spaces or special characters.')

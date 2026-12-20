@@ -7,6 +7,9 @@ const shorebirdAppleInterpreterArchive = 'darwin-arm64-release/shorebird-interpr
 const shorebirdAppleInterpreterRoute = '$shorebirdEngineRoute$shorebirdAppleInterpreterArchive';
 const shorebirdAppleInterpreterEngine =
     'FlutterMacOS.xcframework/macos-arm64/FlutterMacOS.framework/Versions/A/FlutterMacOS';
+const shorebirdIosReleaseArchive = 'ios-release/artifacts.zip';
+const shorebirdIosReleaseRoute = '$shorebirdEngineRoute$shorebirdIosReleaseArchive';
+const shorebirdIosReleaseEngine = 'Flutter.xcframework/ios-arm64/Flutter.framework/Flutter';
 const shorebirdMavenRoute = 'download.flutter.io/io/flutter/';
 const shorebirdArtifactHosts = <String>{
   'darwin-arm64',

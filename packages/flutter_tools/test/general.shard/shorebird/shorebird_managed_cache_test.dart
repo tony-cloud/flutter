@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+import 'dart:ffi' show Abi;
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
@@ -27,7 +28,10 @@ import '../../src/fake_process_manager.dart';
 import '../../src/fakes.dart';
 
 class _Cache implements Cache {
-  _Cache({required this.shorebirdManagedAppleInterpreter});
+  _Cache({this.shorebirdManagedAppleInterpreter = false, this.shorebirdManagedIosAotLink = false});
+
+  @override
+  final bool shorebirdManagedIosAotLink;
 
   @override
   final bool shorebirdManagedAppleInterpreter;
@@ -37,12 +41,19 @@ class _Cache implements Cache {
 }
 
 class _Resolver implements ShorebirdArtifactResolver {
-  _Resolver([this.catalog]);
+  _Resolver([this.catalog]) : isManagedIosAotLink = false;
+  _Resolver.ios(this.catalog) : isManagedIosAotLink = true;
 
   final ShorebirdArtifactCatalog? catalog;
 
   @override
-  bool get isManagedAppleInterpreter => catalog != null;
+  bool get isManagedApple => catalog != null;
+
+  @override
+  final bool isManagedIosAotLink;
+
+  @override
+  bool get isManagedAppleInterpreter => isManagedApple && !isManagedIosAotLink;
 
   @override
   ShorebirdArtifactCatalog get protectedAppleCatalog => catalog!;
@@ -51,13 +62,16 @@ class _Resolver implements ShorebirdArtifactResolver {
   void verifyProtectedApplePaths(Iterable<String> paths) {}
 
   @override
-  ShorebirdArtifactPins get pins => _Pins();
+  final pins = _Pins();
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class _Pins implements ShorebirdArtifactPins {
+  @override
+  final environment = <String, String>{};
+
   @override
   String get toolchainId => 'sha256:${'a' * 64}';
 
@@ -115,6 +129,34 @@ void main() {
     expect(fetched, isEmpty);
   });
 
+  test('an iOS scope claim requires the protected Apple installation', () {
+    final fs = MemoryFileSystem.test();
+    fs.file('/install/flutter/bin/internal/shorebird_dart_sdk.pins')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('local_scope $shorebirdIosAotLinkScope\n');
+    final resolver = ShorebirdArtifactResolver(
+      environment: <String, String>{},
+      fileSystem: fs,
+      flutterRoot: '/install/flutter',
+      engineRevision: () => 'unused',
+      warn: (String message) {},
+    );
+    expect(resolver.isHardened, isTrue);
+    expect(() => resolver.isManagedIosAotLink, throwsA(isA<ShorebirdOriginException>()));
+  });
+
+  test('the managed iOS cache only selects the ARM64 release archive', () {
+    final platform = FakePlatform(operatingSystem: 'macos');
+    final scoped = IOSEngineArtifacts(_Cache(shorebirdManagedIosAotLink: true), platform: platform);
+    expect(scoped.getBinaryDirs(), <List<String>>[
+      <String>['ios-release', shorebirdIosReleaseArchive],
+    ]);
+    expect(scoped.getLicenseDirs(), <String>['ios-release']);
+    final ordinary = IOSEngineArtifacts(_Cache(), platform: platform);
+    expect(ordinary.getLicenseDirs(), <String>['ios', 'ios-profile', 'ios-release']);
+    expect(ordinary.getBinaryDirs(), hasLength(3));
+  });
+
   test('the protected Apple cache projects just its ARM64 release archive', () {
     final platform = FakePlatform(operatingSystem: 'macos');
     final scoped = MacOSEngineArtifacts(
@@ -124,10 +166,7 @@ void main() {
     expect(scoped.getBinaryDirs(), <List<String>>[
       <String>['darwin-x64-release', shorebirdAppleInterpreterArchive],
     ]);
-    final ordinary = MacOSEngineArtifacts(
-      _Cache(shorebirdManagedAppleInterpreter: false),
-      platform: platform,
-    );
+    final ordinary = MacOSEngineArtifacts(_Cache(), platform: platform);
     expect(
       ordinary.getBinaryDirs().map((List<String> row) => row[1]),
       isNot(contains(shorebirdAppleInterpreterArchive)),
@@ -147,7 +186,7 @@ void main() {
     }
   });
 
-  test('hosted resolution cannot request macOS full replacement tools', () async {
+  test('hosted resolution cannot request protected Apple tools', () async {
     final fs = MemoryFileSystem.test();
     final store = ShorebirdArtifactStore(
       resolver: _Resolver(),
@@ -160,6 +199,10 @@ void main() {
       ),
       client: FakeHttpClient.any(),
       host: 'darwin-arm64',
+    );
+    await expectLater(
+      store.resolveTool('ios-linker', 'darwin-arm64', null, offline: true),
+      throwsA(isA<ShorebirdOriginException>()),
     );
     for (final tool in <String>['macos-full-engine', 'macos-full-gen-snapshot']) {
       await expectLater(
@@ -214,6 +257,10 @@ void main() {
       client: FakeHttpClient.any(),
       host: 'darwin-arm64',
     );
+    await expectLater(
+      store.resolveTool('ios-linker', 'darwin-arm64', null, offline: true),
+      throwsA(isA<ShorebirdOriginException>()),
+    );
     final Map<String, Object> resolved = await store.resolveTool(
       'macos-full-engine',
       'darwin-arm64',
@@ -233,6 +280,177 @@ void main() {
     );
     expect(fs.directory('/flutter/bin/cache/shorebird/installed').existsSync(), isFalse);
   });
+
+  testWithoutContext(
+    'the iOS linker must be a signed executable in the protected release directory',
+    () async {
+      final fs = LocalFileSystem.test(signals: FakeSignals());
+      addTearDown(fs.dispose);
+      final Directory temporary = fs.systemTempDirectory.createTempSync('shorebird-ios-tools');
+      addTearDown(() => temporary.deleteSync(recursive: true));
+      final Directory root = temporary.childDirectory('flutter');
+      final Directory release = fs.directory(
+        fs.path.join(root.path, 'bin/cache/artifacts/engine/ios-release'),
+      )..createSync(recursive: true);
+      final File linker = release.childFile('ios_linker');
+      final bytes = ByteData(32)
+        ..setUint32(0, 0xfeedfacf, Endian.little)
+        ..setUint32(4, 0x0100000c, Endian.little)
+        ..setUint32(12, 2, Endian.little);
+      final Uint8List binary = bytes.buffer.asUint8List();
+      linker.writeAsBytesSync(binary);
+      final digest = sha256.convert(binary).toString();
+      final List<int> index = 'F\t${binary.length}\t$digest\tios_linker\n'.codeUnits;
+      final indexSha = sha256.convert(index).toString();
+      final File members = fs.file(fs.path.join(root.path, 'bin/internal/members/$indexSha.tsv'))
+        ..createSync(recursive: true)
+        ..writeAsBytesSync(index);
+      final artifact = ShorebirdCatalogArtifact(
+        path: shorebirdIosReleaseRoute,
+        origin: ShorebirdCatalogOrigin('project-artifacts', false, 'https://invalid.test'),
+        custom: true,
+        revision: 'c' * 40,
+        platform: 'ios-arm64',
+        sha256: 'd' * 64,
+        size: 1,
+        required: true,
+        members: (sha256: indexSha, size: index.length),
+      );
+      final resolver = _Resolver.ios(
+        _Catalog(<String, ShorebirdCatalogArtifact>{artifact.path: artifact}),
+      );
+      final store = ShorebirdArtifactStore(
+        resolver: resolver,
+        flutterRoot: root,
+        os: OperatingSystemUtils(
+          fileSystem: fs,
+          logger: BufferLogger.test(),
+          platform: FakePlatform(operatingSystem: 'macos'),
+          processManager: FakeProcessManager.empty(),
+        ),
+        client: FakeHttpClient.any(),
+        host: 'darwin-arm64',
+      );
+      Future<Map<String, Object>> resolve() =>
+          store.resolveTool('ios-linker', 'darwin-arm64', null, offline: false);
+      final Matcher invalid = throwsA(isA<ShorebirdOriginException>());
+      await expectLater(resolve(), invalid);
+      expect(Process.runSync('/bin/chmod', <String>['755', linker.path]).exitCode, 0);
+      store.verifyAppleInstallation();
+      expect(await resolve(), <String, Object>{
+        'toolchain_id': resolver.pins.toolchainId,
+        'catalog_sha256': resolver.pins.catalogSha256,
+        'host': 'darwin-arm64',
+        'path': linker.absolute.path,
+        'sha256': digest,
+        'size': binary.length,
+      });
+      expect(root.childDirectory('bin/cache/shorebird').existsSync(), isFalse);
+      await expectLater(
+        store.resolveTool('ios-linker', 'darwin-arm64', 'arm64', offline: true),
+        invalid,
+      );
+      await expectLater(
+        store.resolveTool('ios-linker', 'darwin-x64', null, offline: true),
+        invalid,
+      );
+      await expectLater(
+        store.resolveTool('macos-full-engine', 'darwin-arm64', 'arm64', offline: true),
+        invalid,
+      );
+      await expectLater(
+        store.resolveTool('ios-gen-snapshot', 'darwin-arm64', null, offline: true),
+        invalid,
+      );
+      await expectLater(store.resolveAndroidMaven(offline: true), invalid);
+      await expectLater(store.fetchMetadata(Uri.parse('https://invalid.test')), invalid);
+      resolver.pins.environment['SHOREBIRD_IOS_LINKER'] = '/other/ios_linker';
+      await expectLater(resolve(), invalid);
+      resolver.pins.environment['SHOREBIRD_IOS_LINKER'] = linker.absolute.path;
+      expect((await resolve())['sha256'], digest);
+
+      members.writeAsBytesSync(index.reversed.toList());
+      await expectLater(resolve(), invalid);
+      members.writeAsBytesSync(index);
+      linker.writeAsBytesSync(binary.reversed.toList());
+      await expectLater(resolve(), invalid);
+      linker.writeAsBytesSync(binary);
+      final File other = linker.renameSync(temporary.childFile('ios_linker').path);
+      fs.link(linker.path).createSync(other.path);
+      await expectLater(resolve(), invalid);
+    },
+    skip: const LocalPlatform().isWindows,
+  );
+
+  testWithoutContext('native iOS bootstrap uses the immutable Apple launcher and member verifier', () {
+    final fs = LocalFileSystem.test(signals: FakeSignals());
+    addTearDown(fs.dispose);
+    final Directory temp = fs.systemTempDirectory.createTempSync('shorebird-ios-bootstrap');
+    addTearDown(() => temp.deleteSync(recursive: true));
+    final String id = 'a' * 64;
+    final String sha = 'b' * 64;
+    final String revision = 'c' * 40;
+    final Directory root = fs
+        .directory(temp.resolveSymbolicLinksSync())
+        .childDirectory(id)
+        .childDirectory('darwin-arm64');
+    final Directory internal =
+        root.childDirectory('flutter').childDirectory('bin').childDirectory('internal')
+          ..createSync(recursive: true);
+    final Directory scripts = fs.directory(
+      fs.path.join(const LocalPlatform().environment['FLUTTER_ROOT']!, 'bin/internal'),
+    );
+    internal.childFile('shorebird_install.tsv').writeAsStringSync('sha256:$id\tdarwin-arm64\n');
+    internal.childFile('shorebird_dart_sdk.pins').writeAsStringSync('''
+schema open-shorebird.dart-sdk-lock
+contract_version 3
+engine_revision $revision
+dart_sdk_revision $revision
+upstream_engine_revision $revision
+toolchain_id sha256:$id
+security_profile hardened
+diversification_profile_id none
+catalog_sha256 $sha
+local_scope $shorebirdIosAotLinkScope
+local_scope_sha256 $sha
+asset dart-sdk-darwin-arm64.zip $sha 12 $sha 8
+''');
+    internal
+        .childFile('toolchain_security.json')
+        .writeAsStringSync(
+          '{"schema":"open-shorebird.toolchain-security","contract_version":2,"security_profile":"hardened","toolchain_id":"sha256:$id","development_exceptions":false,"release_root":"cm9vdA==","min_delegations_version":1}',
+        );
+    root.childDirectory('.shorebird-install').childFile('members.tsv').createSync(recursive: true);
+    final ProcessResult shell = Process.runSync('/bin/bash', <String>[
+      '-c',
+      r'source "$1"; shorebird_bootstrap_describe "$2"; DART_VM_OPTIONS=override; shorebird_bootstrap_verify_installation "$3"',
+      'test',
+      scripts.childFile('shorebird_bootstrap.sh').path,
+      internal.path,
+      root.path,
+    ], includeParentEnvironment: false);
+    expect(shell.exitCode, 2);
+    expect(shell.stderr, contains('The protected Apple toolchain uses its installed Dart'));
+    final ProcessResult perl = Process.runSync('/usr/bin/perl', <String>[
+      scripts.childFile('shorebird_sdk_members.pl').path,
+      root.path,
+      sha,
+      'sha256:$id',
+      sha,
+      revision,
+      revision,
+      revision,
+      'cm9vdA==',
+      '1',
+      sha,
+      '12',
+      sha,
+      '8',
+      shorebirdIosAotLinkScope,
+    ], includeParentEnvironment: false);
+    expect(perl.exitCode, isNot(0));
+    expect(perl.stderr, contains('Unprotected ancestor of the Apple managed installation'));
+  }, skip: Abi.current() != Abi.macosArm64);
 
   testWithoutContext(
     'CocoaPods uses its ARM64 release projection only after the installed verifier',
@@ -290,7 +508,8 @@ Config = Struct.new(:type, :build_settings)
 Dependency = Struct.new(:name)
 Target = Struct.new(:platform_name, :deployment_target, :dependencies, :build_configurations)
 configs = [:debug, :profile, :release].map { |type| Config.new(type, {}) }
-target = Target.new(:osx, '12.0', [Dependency.new('FlutterMacOS')], configs)
+ios = ARGV[4] == 'ios'
+target = Target.new(ios ? :ios : :osx, '15.0', [Dependency.new(ios ? 'Flutter' : 'FlutterMacOS')], configs)
 if ARGV[1] != 'real-owner'
   stat = File.method(:lstat)
   File.define_singleton_method(:lstat) do |path|
@@ -309,7 +528,7 @@ end
 if ARGV[1] == 'wrong-mount'
   define_singleton_method(:shorebird_apple_mounts_valid?) { |_paths| false }
 end
-flutter_additional_macos_build_settings(target)
+ios ? flutter_additional_ios_build_settings(target) : flutter_additional_macos_build_settings(target)
 if ARGV[1] == 'changed-slot'
   root = ARGV[3]
   previous = root + '.old'
@@ -321,16 +540,19 @@ elsif ARGV[1] == 'changed-mount'
   define_singleton_method(:shorebird_apple_mounts_valid?) { |_paths| false }
   flutter_additional_macos_build_settings(target)
 end
-configs.each { |config| puts config.build_settings['FRAMEWORK_SEARCH_PATHS'] }
+key = ios ? 'FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]' : 'FRAMEWORK_SEARCH_PATHS'
+configs.each { |config| puts config.build_settings[key] }
 ''';
-      ProcessResult run(String outcome) => Process.runSync('/usr/bin/ruby', <String>[
-        '-e',
-        ruby,
-        scripts.childFile('podhelper.rb').path,
-        outcome,
-        provider.path,
-        flutter.parent.path,
-      ]);
+      ProcessResult run(String outcome, {bool ios = false}) =>
+          Process.runSync('/usr/bin/ruby', <String>[
+            '-e',
+            ruby,
+            scripts.childFile('podhelper.rb').path,
+            outcome,
+            provider.path,
+            flutter.parent.path,
+            if (ios) 'ios',
+          ]);
       final ProcessResult accepted = run('verified');
       expect(accepted.exitCode, 0, reason: '${accepted.stderr}');
       expect(
@@ -355,7 +577,39 @@ configs.each { |config| puts config.build_settings['FRAMEWORK_SEARCH_PATHS'] }
       expect(unprotected.exitCode, isNot(0));
       expect(unprotected.stderr, contains('enrolled build account'));
 
+      final Directory xcframework = artifactCache
+          .childDirectory('ios-release')
+          .childDirectory('Flutter.xcframework');
+      xcframework
+          .childDirectory('ios-arm64')
+          .childDirectory('Flutter.framework')
+          .childFile('Flutter')
+          .createSync(recursive: true);
+      expect(run('verified', ios: true).exitCode, isNot(0));
+      lock.writeAsStringSync('local_scope $shorebirdIosAotLinkScope\n');
+      final ProcessResult ios = run('verified', ios: true);
+      expect(ios.exitCode, 0, reason: '${ios.stderr}');
+      expect(
+        'ios-release/Flutter.xcframework/ios-arm64'.allMatches(ios.stdout as String),
+        hasLength(3),
+      );
+      expect(run('rejected', ios: true).exitCode, isNot(0));
+      expect(run('wrong-mount', ios: true).exitCode, isNot(0));
+      xcframework.childDirectory('ios-arm64_x86_64-simulator').createSync();
+      expect(run('verified', ios: true).exitCode, isNot(0));
+
       lock.deleteSync();
+      artifactCache
+          .childDirectory('ios')
+          .childDirectory('Flutter.xcframework')
+          .childDirectory('ios-arm64')
+          .createSync(recursive: true);
+      final ProcessResult ordinaryIos = run('real-owner', ios: true);
+      expect(ordinaryIos.exitCode, 0, reason: '${ordinaryIos.stderr}');
+      expect(
+        (ordinaryIos.stdout as String).split('\n').first,
+        contains('ios/Flutter.xcframework/ios-arm64'),
+      );
       framework('darwin-x64').createSync(recursive: true);
       final ProcessResult ordinary = run('real-owner');
       expect(ordinary.exitCode, 0, reason: '${ordinary.stderr}');

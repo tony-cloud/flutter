@@ -117,8 +117,22 @@ if (_shorebird_security_diversified) {
 }
 
 if (_shorebird_security_hardened) {
-  assert(!shorebird_mixed_mode && !shorebird_mixed_dev_patch,
+  assert(!shorebird_mixed_dev_patch,
          "Hardened engines cannot enable mixed-mode fixture sources")
+  if (shorebird_mixed_mode || dart_mixed_mode) {
+    assert(shorebird_mixed_mode && dart_mixed_mode &&
+               !_shorebird_security_diversified &&
+               !shorebird_security_development_exceptions &&
+               target_os == "ios" && target_cpu == "arm64" &&
+               flutter_runtime_mode == "release",
+           "Hardened mixed AOT requires an iOS arm64 production release")
+    if (is_ios) {
+      assert(!use_ios_simulator && !is_debug && !dart_debug &&
+                 !dart_force_simulator && dart_target_arch == "arm64" &&
+                 dart_runtime_mode == "release",
+             "Hardened mixed AOT requires a production iOS device runtime")
+    }
+  }
   assert(shorebird_toolchain_id != "",
          "A hardened engine requires shorebird_toolchain_id")
   assert(shorebird_release_root != "",

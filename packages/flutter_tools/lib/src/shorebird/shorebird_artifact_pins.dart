@@ -21,6 +21,8 @@ final _size = RegExp(r'^[1-9][0-9]*$');
 const _localHost = 'darwin-arm64';
 const _localScope = 'darwin-arm64-android-arm64-native-runtime';
 const shorebirdAppleInterpreterScope = 'darwin-arm64-macos-arm64-interpreter-full';
+const shorebirdIosAotLinkScope = 'darwin-arm64-ios-arm64-aot-link';
+const shorebirdAppleScopes = <String>{shorebirdAppleInterpreterScope, shorebirdIosAotLinkScope};
 
 typedef _SdkPin = ({String sha256, int size, ShorebirdMemberPin members});
 
@@ -170,7 +172,7 @@ class ShorebirdArtifactPins {
           baseUrl != null ||
           sdk.length != 1 ||
           localSdk == null ||
-          !const <String>{_localScope, shorebirdAppleInterpreterScope}.contains(localScopeKind) ||
+          !const <String>{_localScope, ...shorebirdAppleScopes}.contains(localScopeKind) ||
           !shorebirdDigestPattern.hasMatch(values['local_scope_sha256'] ?? '')) {
         _fail('SDK lock v3 requires the protected native Darwin arm64 P4 scope.');
       }
@@ -219,6 +221,7 @@ class ShorebirdArtifactPins {
   final String? _localReleaseTrustSha;
   final String? _localScopeKind;
   bool get appleInterpreter => _localScopeKind == shorebirdAppleInterpreterScope;
+  bool get iosAotLink => _localScopeKind == shorebirdIosAotLinkScope;
   String get toolchainHex => toolchainId.substring('sha256:'.length);
 
   static Never _fail(String message) => throw ShorebirdCatalogException(message);
@@ -251,7 +254,7 @@ class ShorebirdArtifactPins {
         marker.readAsStringSync() != '$id\t$_localHost\n') {
       _fail('Select the protected native Darwin arm64 P4 installation.');
     }
-    final apple = pins['local_scope'] == shorebirdAppleInterpreterScope;
+    final bool apple = shorebirdAppleScopes.contains(pins['local_scope']);
     final protectedPaths = <String>{root.path, protected.path, manifest.path, marker.path};
     final List<String> inventory = manifest.readAsLinesSync();
     List<int> pinnedFile(String path, int limit, {String? digest, int? size}) {
@@ -295,7 +298,11 @@ class ShorebirdArtifactPins {
       'scope': pins['local_scope'],
       'provenance': 'locally-controlled-build',
       'host': _localHost,
-      'target': apple ? 'macos-arm64' : 'android-arm64',
+      'target': switch (pins['local_scope']) {
+        shorebirdAppleInterpreterScope => 'macos-arm64',
+        shorebirdIosAotLinkScope => 'ios-arm64',
+        _ => 'android-arm64',
+      },
       'execution': 'native',
       'security_profile': 'hardened',
       'diversification_profile_id': null,
@@ -488,8 +495,11 @@ class ShorebirdArtifactPins {
       for (final String route in shorebirdBootstrapRoutes) route: ('any', 'any', true),
       for (final String suffix in <String>['', '_product'])
         '${shorebirdEngineRoute}flutter_patched_sdk$suffix.zip': ('any', 'any', true),
-      if (appleInterpreter) ...<String, (String, String, bool)>{
-        shorebirdAppleInterpreterRoute: (_localHost, _localHost, true),
+      if (appleInterpreter || iosAotLink) ...<String, (String, String, bool)>{
+        if (iosAotLink)
+          shorebirdIosReleaseRoute: ('any', 'ios-arm64', true)
+        else
+          shorebirdAppleInterpreterRoute: (_localHost, _localHost, true),
         '${shorebirdEngineRoute}sky_engine.zip': ('any', 'any', false),
         '${shorebirdEngineRoute}flutter_gpu.zip': ('any', 'any', false),
       } else ...<String, (String, String, bool)>{

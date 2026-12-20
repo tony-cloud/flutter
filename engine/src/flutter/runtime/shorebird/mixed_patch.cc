@@ -8,12 +8,13 @@
 #include <mutex>
 #include <vector>
 
-#include "flutter/fml/file.h"
 #include "flutter/fml/logging.h"
 #include "flutter/fml/mapping.h"
+#include "flutter/shell/common/shorebird/updater.h"
 #include "openssl/sha.h"
 #include "third_party/dart/runtime/bin/elf_loader.h"
 #include "third_party/dart/runtime/include/dart_mixed_mode_api.h"
+#include "third_party/dart/runtime/include/dart_native_api.h"
 
 namespace flutter {
 namespace shorebird {
@@ -46,7 +47,7 @@ const char* ParseVmcode(const uint8_t* bytes,
                         uint64_t length,
                         const uint8_t* release_text,
                         Vmcode* out) {
-  if (length < kHeaderSize || memcmp(bytes, kVmcodeMagic, 8) != 0) {
+  if (!bytes || length < kHeaderSize || memcmp(bytes, kVmcodeMagic, 8) != 0) {
     return "bad vmcode magic";
   }
   if (ReadU32(bytes + 8) != 1) {
@@ -59,7 +60,8 @@ const char* ParseVmcode(const uint8_t* bytes,
       ReadU32(bytes + 36) != sizeof(Dart_MixedLink) ||
       ReadU32(bytes + 40) != kHeaderSize || ReadU32(bytes + 44) != 0 ||
       kHeaderSize + uint64_t{count} * sizeof(Dart_MixedLink) > offset ||
-      offset > length || length - offset != elf_size) {
+      offset >= length || length - offset != elf_size ||
+      ReadU32(bytes + 120) > ReadU32(bytes + 124)) {
     return "malformed vmcode header";
   }
   for (uint64_t i = kHeaderSize + uint64_t{count} * sizeof(Dart_MixedLink);
@@ -78,7 +80,12 @@ const char* ParseVmcode(const uint8_t* bytes,
   }
   // The release text hash covers the shipped App.framework _kDartSnapshotText
   // region, `release text image size` bytes long (COMPILER_LINKER.md 6.1).
-  SHA256(release_text, ReadU32(bytes + 112), digest);
+  const auto release_size = Dart_SnapshotInstrSize(release_text);
+  if (release_size <= 0 ||
+      static_cast<uint64_t>(release_size) != ReadU32(bytes + 112)) {
+    return "release text size mismatch";
+  }
+  SHA256(release_text, release_size, digest);
   if (memcmp(digest, bytes + 48, sizeof(digest)) != 0) {
     return "patch was linked against a different release";
   }
@@ -91,48 +98,45 @@ const char* ParseVmcode(const uint8_t* bytes,
   return nullptr;
 }
 
-}  // namespace
-
-namespace {
-
 std::optional<MixedPatchSnapshot> LoadMixedPatchOnce(
-    const std::string& path,
+    const uint8_t* bytes,
+    uint64_t length,
     const std::shared_ptr<const fml::Mapping>& release_instructions) {
-  auto reject = [&path](const char* reason) {
-    FML_LOG(ERROR) << "Shorebird mixed mode: patch " << path
-                   << " rejected (" << reason << "); running the release";
+  auto reject = [](const char* reason) {
+    FML_LOG(ERROR) << "Shorebird mixed patch rejected: "
+                   << (reason ? reason : "VM link failed");
     Dart_MixedModeDeactivate();
     return std::nullopt;
   };
   const uint8_t* release_text =
       release_instructions ? release_instructions->GetMapping() : nullptr;
-
   Vmcode vmcode;
-  {
-    auto file = fml::FileMapping::CreateReadOnly(path);
-    if (!file || file->GetMapping() == nullptr) {
-      return reject("cannot map the patch");
-    }
-    if (const char* error = ParseVmcode(file->GetMapping(), file->GetSize(),
-                                        release_text, &vmcode)) {
-      return reject(error);
-    }
+  if (const char* error = ParseVmcode(bytes, length, release_text, &vmcode)) {
+    return reject(error);
   }
 
-  // The patch text is mapped readable only: the CPU never executes it.
-  dart::bin::elf_loader_map_text_read_only = true;
+  // Dart copies the embedded ELF before returning. No path is reopened and
+  // the simulator reads patch instructions from non-executable pages.
   const char* error = nullptr;
   const uint8_t* patch_data = nullptr;
   const uint8_t* patch_text = nullptr;
-  Dart_LoadedElf* elf = Dart_LoadELF(path.c_str(), vmcode.elf_offset, &error,
-                                     &patch_data, &patch_text);
-  dart::bin::elf_loader_map_text_read_only = false;
+  const bool previous = dart::bin::elf_loader_map_text_read_only;
+  dart::bin::elf_loader_map_text_read_only = true;
+  Dart_LoadedElf* elf =
+      Dart_LoadELF_Memory(bytes + vmcode.elf_offset, length - vmcode.elf_offset,
+                          &error, &patch_data, &patch_text);
+  dart::bin::elf_loader_map_text_read_only = previous;
   if (elf == nullptr) {
     return reject(error != nullptr ? error : "cannot load the patch ELF");
   }
   if (patch_data == nullptr || patch_text == nullptr) {
     Dart_UnloadELF(elf);
     return reject("the patch ELF has no isolate snapshot");
+  }
+  if (Dart_SnapshotInstrSize(patch_text) != ReadU32(bytes + 116) ||
+      ReadU32(bytes + 116) == 0) {
+    Dart_UnloadELF(elf);
+    return reject("patch text size mismatch");
   }
   // Never pass nullptr records: that would request identity linking.
   static const Dart_MixedLink kNoLinks[1] = {};
@@ -144,20 +148,45 @@ std::optional<MixedPatchSnapshot> LoadMixedPatchOnce(
     Dart_UnloadELF(elf);
     return reject(error);
   }
-  FML_LOG(INFO) << "Shorebird mixed mode: patch " << path << " linked ("
-                << vmcode.links.size() << " linked entries)";
-  // The ELF stays loaded for the life of the process: its isolate data and
-  // text back every isolate group created from the snapshot.
-  MixedPatchSnapshot snapshot;
-  snapshot.data = std::make_shared<fml::NonOwnedMapping>(patch_data, 0,
-                                                         nullptr, true);
-  snapshot.instructions = std::make_shared<fml::NonOwnedMapping>(
-      patch_text, 0, nullptr, true);
-  return snapshot;
+  // The process-wide VM owns the linked image for its lifetime. Anonymous
+  // ELF pages must not be discarded as if backed by a snapshot file.
+  return MixedPatchSnapshot{
+      std::make_shared<fml::NonOwnedMapping>(patch_data, 0),
+      std::make_shared<fml::NonOwnedMapping>(patch_text, 0),
+      vmcode.links.size()};
 }
 
 }  // namespace
 
+#if SHOREBIRD_SECURITY_HARDENED
+std::optional<MixedPatchSnapshot> LoadPreparedMixedPatch(
+    const PreparedBootSource& source,
+    const std::shared_ptr<const fml::Mapping>& release_instructions) {
+  if (source.kind() != PreparedBootSource::Kind::kMemory || !source.memory() ||
+      !source.selection_id() || !source.patch_number() ||
+      !release_instructions || !release_instructions->GetMapping()) {
+    return std::nullopt;
+  }
+  // Gates are VM-global. A failed committed load also stays decided until
+  // process restart, even if another FlutterEngine is created.
+  static std::mutex mutex;
+  static uint64_t selection_id = 0;
+  static std::shared_ptr<const fml::Mapping> pinned_release;
+  static std::optional<MixedPatchSnapshot> snapshot;
+  std::scoped_lock lock(mutex);
+  if (selection_id == 0) {
+    selection_id = source.selection_id();
+    pinned_release = release_instructions;
+    snapshot = LoadMixedPatchOnce(source.memory(), source.image_size(),
+                                  pinned_release);
+  }
+  if (selection_id != source.selection_id() ||
+      pinned_release->GetMapping() != release_instructions->GetMapping()) {
+    return std::nullopt;
+  }
+  return snapshot;
+}
+#else
 std::optional<MixedPatchSnapshot> LoadMixedPatch(
     const std::string& path,
     const std::shared_ptr<const fml::Mapping>& release_instructions) {
@@ -171,7 +200,11 @@ std::optional<MixedPatchSnapshot> LoadMixedPatch(
   if (!decided) {
     decided = true;
     decided_path = path;
-    decided_snapshot = LoadMixedPatchOnce(path, release_instructions);
+    auto file = fml::FileMapping::CreateReadOnly(path);
+    if (file) {
+      decided_snapshot = LoadMixedPatchOnce(file->GetMapping(), file->GetSize(),
+                                            release_instructions);
+    }
   } else if (path != decided_path) {
     FML_LOG(ERROR) << "Shorebird mixed mode: a different patch was requested "
                       "after "
@@ -180,6 +213,7 @@ std::optional<MixedPatchSnapshot> LoadMixedPatch(
   }
   return decided_snapshot;
 }
+#endif
 
 }  // namespace shorebird
 }  // namespace flutter

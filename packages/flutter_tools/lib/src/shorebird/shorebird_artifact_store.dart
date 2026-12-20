@@ -12,6 +12,7 @@ import 'package:xml/xml.dart';
 import '../base/file_system.dart';
 import '../base/io.dart';
 import '../base/os.dart';
+import 'shorebird_aot_link.dart' show kShorebirdAotLinkToolEnvVar;
 import 'shorebird_artifact_catalog.dart';
 import 'shorebird_artifact_members.dart';
 import 'shorebird_artifact_origins.dart';
@@ -62,7 +63,7 @@ class ShorebirdArtifactStore {
   Never _fail(String reason) => throw ShorebirdOriginException(reason);
 
   Future<HttpClientResponse?> _get(Uri uri) async {
-    if (resolver.isManagedAppleInterpreter) {
+    if (resolver.isManagedApple) {
       _fail('Use the installed Apple toolchain artifacts.');
     }
     final HttpClientRequest request = await _client
@@ -82,7 +83,7 @@ class ShorebirdArtifactStore {
   }
 
   Future<bool> doesRemoteExist(Uri uri) async {
-    if (resolver.isManagedAppleInterpreter) {
+    if (resolver.isManagedApple) {
       _fail('Use the installed Apple toolchain artifacts.');
     }
     final HttpClientRequest request = await _client
@@ -114,7 +115,7 @@ class ShorebirdArtifactStore {
     if (!shorebirdArtifactHosts.contains(host)) {
       _fail('Unsupported Flutter artifact host $host.');
     }
-    if (resolver.isManagedAppleInterpreter) {
+    if (resolver.isManagedApple) {
       return resolver.protectedAppleCatalog;
     }
     final ShorebirdArtifactCatalog result = await resolver.pinnedCatalog(
@@ -126,7 +127,7 @@ class ShorebirdArtifactStore {
   }
 
   Directory _archiveDestination(Directory published) {
-    if (resolver.isManagedAppleInterpreter) {
+    if (resolver.isManagedApple) {
       _fail('The protected Apple installation requires verify-only artifact resolution.');
     }
     if (!resolver.isManagedInstallation) {
@@ -306,7 +307,7 @@ class ShorebirdArtifactStore {
   }
 
   Future<File> archive(ShorebirdResolvedDownload artifact, {required bool offline}) {
-    if (resolver.isManagedAppleInterpreter) {
+    if (resolver.isManagedApple) {
       _fail('The immutable Apple installation serves installed members, not artifact archives.');
     }
     final String? digest = artifact.sha256;
@@ -322,7 +323,7 @@ class ShorebirdArtifactStore {
     ShorebirdResolvedDownload artifact, {
     required bool offline,
   }) async {
-    if (resolver.isManagedAppleInterpreter) {
+    if (resolver.isManagedApple) {
       return _protectedAppleIndex(catalog, artifact.route);
     }
     final ShorebirdMemberPin? pin = artifact.members;
@@ -357,7 +358,7 @@ class ShorebirdArtifactStore {
     bool lease = false,
     void Function(Directory)? validate,
   }) async {
-    if (resolver.isManagedAppleInterpreter) {
+    if (resolver.isManagedApple) {
       _fail('The protected Apple installation requires verify-only artifact resolution.');
     }
     _checkedParent(destination.parent);
@@ -617,7 +618,7 @@ class ShorebirdArtifactStore {
         'Tool $name does not support host $requestedHost and target $target on this $host SDK.',
       );
     }
-    if (resolver.isManagedAppleInterpreter) {
+    if (resolver.isManagedApple) {
       return _resolveAppleTool(name, target);
     }
     final bool darwin = host.startsWith('darwin-');
@@ -636,19 +637,19 @@ class ShorebirdArtifactStore {
         'darwin-$target',
       ),
       'ios-analyze-snapshot' when darwin && target == null => (
-        '${shorebirdEngineRoute}ios-release/artifacts.zip',
+        shorebirdIosReleaseRoute,
         'analyze_snapshot_arm64',
         true,
         'ios-arm64',
       ),
       'ios-gen-snapshot' when darwin && target == null => (
-        '${shorebirdEngineRoute}ios-release/artifacts.zip',
+        shorebirdIosReleaseRoute,
         'gen_snapshot_arm64',
         true,
         'ios-arm64',
       ),
       'ios-engine' when darwin && target == null => (
-        '${shorebirdEngineRoute}ios-release/artifacts.zip',
+        shorebirdIosReleaseRoute,
         null,
         false,
         'ios-arm64',
@@ -800,7 +801,14 @@ class ShorebirdArtifactStore {
     }
     final ShorebirdArtifactCatalog catalog = resolver.protectedAppleCatalog;
     final Directory engine = _cache.childDirectory('artifacts').childDirectory('engine');
-    final Directory release = engine.childDirectory('darwin-x64-release');
+    final bool ios = resolver.isManagedIosAotLink;
+    final Directory release = engine.childDirectory(ios ? 'ios-release' : 'darwin-x64-release');
+    if (ios) {
+      final String? override = resolver.pins.environment[kShorebirdAotLinkToolEnvVar];
+      if (override != null && override != release.childFile('ios_linker').absolute.path) {
+        _fail('The protected iOS installation requires its pinned ios_linker.');
+      }
+    }
     const sdk = '${shorebirdEngineRoute}dart-sdk-darwin-arm64.zip';
     final (String route, Directory directory, String member, bool executable) = switch (name) {
       'patch' when target == null => (
@@ -813,19 +821,43 @@ class ShorebirdArtifactStore {
         'patch',
         true,
       ),
-      'macos-full-engine' when target == 'arm64' => (
+      'ios-linker' when ios && target == null => (
+        shorebirdIosReleaseRoute,
+        release,
+        'ios_linker',
+        true,
+      ),
+      'ios-engine' when ios && target == null => (
+        shorebirdIosReleaseRoute,
+        release,
+        shorebirdIosReleaseEngine,
+        false,
+      ),
+      'ios-gen-snapshot' when ios && target == null => (
+        shorebirdIosReleaseRoute,
+        release,
+        'gen_snapshot_arm64',
+        true,
+      ),
+      'ios-analyze-snapshot' when ios && target == null => (
+        shorebirdIosReleaseRoute,
+        release,
+        'analyze_snapshot_arm64',
+        true,
+      ),
+      'macos-full-engine' when !ios && target == 'arm64' => (
         shorebirdAppleInterpreterRoute,
         release,
         shorebirdAppleInterpreterEngine,
         false,
       ),
-      'macos-full-gen-snapshot' when target == 'arm64' => (
+      'macos-full-gen-snapshot' when !ios && target == 'arm64' => (
         shorebirdAppleInterpreterRoute,
         release,
         'gen_snapshot_arm64',
         true,
       ),
-      'analyze-snapshot-macos' when target == 'arm64' => (
+      'analyze-snapshot-macos' when !ios && target == 'arm64' => (
         shorebirdAppleInterpreterRoute,
         release,
         'analyze_snapshot_arm64',
@@ -855,20 +887,25 @@ class ShorebirdArtifactStore {
         !_matches(file, expected.size, expected.sha256)) {
       _fail('The protected Apple tool $name differs from its signed member.');
     }
-    if (route == shorebirdAppleInterpreterRoute || executable) {
+    if (route == shorebirdAppleInterpreterRoute ||
+        route == shorebirdIosReleaseRoute ||
+        executable) {
       _verifyAppleMachO(file, executable: executable);
     }
-    return _toolResponse(file, expected, executable);
+    return _toolResponse(file, expected, executable || route == shorebirdIosReleaseRoute);
   }
 
   /// Verifies the catalog selected by the immutable installed inventory.
   void verifyAppleInstallation() {
-    if (host != 'darwin-arm64' || !resolver.isManagedAppleInterpreter) {
+    if (host != 'darwin-arm64' || !resolver.isManagedApple) {
       _fail('Select the protected native Darwin ARM64 installation.');
     }
     // Loading the protected Apple catalog verifies the complete installed inventory.
-    if (!resolver.protectedAppleCatalog.artifacts.containsKey(shorebirdAppleInterpreterRoute)) {
-      _fail('The protected Apple catalog lacks its interpreter archive.');
+    final String route = resolver.isManagedIosAotLink
+        ? shorebirdIosReleaseRoute
+        : shorebirdAppleInterpreterRoute;
+    if (!resolver.protectedAppleCatalog.artifacts.containsKey(route)) {
+      _fail('The protected Apple catalog lacks $route.');
     }
   }
 
@@ -881,7 +918,7 @@ class ShorebirdArtifactStore {
           header.getUint32(0, Endian.little) != 0xfeedfacf ||
           header.getUint32(4, Endian.little) != 0x0100000c ||
           header.getUint32(12, Endian.little) != (executable ? 2 : 6)) {
-        _fail('The signed macOS interpreter artifact is not thin ARM64 Mach-O: ${file.path}.');
+        _fail('The signed Apple artifact is not thin ARM64 Mach-O: ${file.path}.');
       }
     } finally {
       handle.closeSync();
@@ -950,17 +987,17 @@ class ShorebirdArtifactStore {
   ) {
     final ShorebirdMemberPin? pin = catalog.artifacts[route]?.members;
     if (pin == null || pin.size > 32 * 1024 * 1024) {
-      _fail('Missing protected macOS interpreter member index for $route.');
+      _fail('Missing protected Apple member index for $route.');
     }
     final File file = _internal.childDirectory('members').childFile('${pin.sha256}.tsv');
     resolver.verifyProtectedApplePaths(<String>[file.path]);
     if (_fs.typeSync(file.path, followLinks: false) != FileSystemEntityType.file ||
         file.lengthSync() != pin.size) {
-      _fail('The protected macOS interpreter member index differs for $route.');
+      _fail('The protected Apple member index differs for $route.');
     }
     final List<int> bytes = file.readAsBytesSync();
     if (bytes.length != pin.size || sha256.convert(bytes).toString() != pin.sha256) {
-      _fail('The protected macOS interpreter member index differs for $route.');
+      _fail('The protected Apple member index differs for $route.');
     }
     return shorebirdParseMembers(bytes);
   }
@@ -1096,8 +1133,8 @@ class ShorebirdArtifactStore {
   }
 
   Future<Map<String, Object>> resolveAndroidMaven({required bool offline}) async {
-    if (resolver.isManagedAppleInterpreter) {
-      _fail('The Apple installation supplies macOS release artifacts.');
+    if (resolver.isManagedApple) {
+      _fail('The Apple installation does not supply Android artifacts.');
     }
     final ShorebirdArtifactCatalog selection = await catalog(offline: offline);
     final Directory repository = _private.childDirectory('maven');

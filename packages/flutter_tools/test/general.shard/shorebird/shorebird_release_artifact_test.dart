@@ -114,10 +114,11 @@ void main() {
     TargetPlatform platform, {
     Map<String, String> extra = const <String, String>{},
     String appId = 'app',
+    String settings = '',
   }) {
     fs.file('/build/shorebird.yaml')
       ..createSync(recursive: true)
-      ..writeAsStringSync('app_id: $appId\nbase_url: https://updates.example.com\n');
+      ..writeAsStringSync('app_id: $appId\nbase_url: https://updates.example.com\n$settings');
     updateShorebirdYaml(
       null,
       '/build/shorebird.yaml',
@@ -612,6 +613,92 @@ void main() {
       zip('/out/mips.aab', <String, List<int>>{...aab, 'base/lib/mips/libflutter.so': _elf(8)});
       expect(() => verify('/out/mips.aab', 'android'), refusedWith('artifact_unsupported'));
     });
+  });
+
+  test('linked iOS publication binds the signed mode, scope and packaged App', () {
+    const appId = '00000000-0000-4000-8000-000000000001';
+    const version = '1.0.0+4';
+    const prefix = 'Payload/Host.app/Frameworks';
+    const assets = '$prefix/App.framework/flutter_assets';
+    const name = '$assets/shorebird_release_scope_ios_aarch64.json';
+    const ipa = '/out/Host.ipa';
+    final Uint8List engine = machoEngineFixture();
+    write(
+      fs.path.join(
+        artifacts.getArtifactPath(
+          Artifact.flutterXcframework,
+          platform: TargetPlatform.ios,
+          mode: BuildMode.release,
+        ),
+        'ios-arm64/Flutter.framework/Flutter',
+      ),
+      engine,
+    );
+    final String yaml = signedYaml(
+      TargetPlatform.ios,
+      appId: appId,
+      settings: 'aot_patch_runtime_mode: ios-aot-link\n',
+      extra: const <String, String>{
+        kShorebirdSelectionProtocolEnvVar: '3',
+        'SHOREBIRD_AOT_PATCH_APP_BUILD_ID': version,
+      },
+    );
+    expect(yaml, contains('aot_patch_runtime_mode: ios-aot-link'));
+    expect(yaml, isNot(contains('aot_patch_base_snapshot_hash')));
+    final String manifest = verifyShorebirdBuildManifest(
+      yaml,
+      expected(),
+      platform: 'ios',
+    ).manifestSha256;
+    final app = Uint8List.fromList(<int>[10, 20, 30, 40]);
+    final digest = sha256.convert(app.sublist(1)).toString();
+    final scope = <String, Object?>{
+      'app_id': appId,
+      'release_version': version,
+      'platform': 'ios',
+      'arch': 'aarch64',
+      'runtime_profile': 'ios-aot-link',
+      'host_abi_hash': null,
+      'base_artifact_hash': digest,
+    };
+    void package(Map<String, Object?> selected) {
+      zip(ipa, <String, List<int>>{
+        '$prefix/Flutter.framework/Flutter': engine,
+        '$prefix/App.framework/App': app,
+        '$assets/shorebird.yaml': utf8.encode(yaml),
+        name: utf8.encode(jsonEncode(selected)),
+      });
+    }
+
+    ShorebirdArtifactReport publish({bool supplement = true}) => verifyShorebirdReleaseArtifact(
+      fileSystem: fs,
+      artifactPath: ipa,
+      platform: 'ios',
+      expected: expected(),
+      stage: ShorebirdArtifactStage.finalHost,
+      recordManifests: <String>{manifest},
+      verifyDistribution: (_) => const <String, Object?>{'status': 'verified'},
+      measureLinkedAot: supplement
+          ? (Uint8List image) {
+              expect(image, app);
+              return sha256.convert(image.sublist(1)).toString();
+            }
+          : null,
+    );
+
+    package(scope);
+    expect(publish().publicationTargets.single['baseline_sha256'], digest);
+    expect(publish().publicationTargets.single['scope'], scope);
+    expect(() => publish(supplement: false), refusedWith('artifact_scope'));
+    for (final change in <Map<String, Object?>>[
+      <String, Object?>{'runtime_profile': 'interpreter-body'},
+      <String, Object?>{'host_abi_hash': digest},
+      <String, Object?>{'base_artifact_hash': sha256.convert(app).toString()},
+      <String, Object?>{'release_version': 'other'},
+    ]) {
+      package(<String, Object?>{...scope, ...change});
+      expect(() => publish(), refusedWith('artifact_scope'));
+    }
   });
 
   test('requires each iOS host manifest at its recorded loader path', () {

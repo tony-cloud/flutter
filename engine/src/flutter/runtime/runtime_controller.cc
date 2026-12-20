@@ -608,6 +608,14 @@ bool RuntimeController::LaunchRootIsolate(
 #endif
 
   if (!strong_root_isolate) {
+#if SHOREBIRD_MIXED_MODE && SHOREBIRD_SECURITY_HARDENED
+    // Mixed images commit before group creation. Even failures before Dart
+    // main must close that attempt, without retrying another image.
+    if (settings.shorebird_use_prepared_native_source &&
+        settings.shorebird_launch_failure_callback) {
+      settings.shorebird_launch_failure_callback();
+    }
+#endif
     FML_LOG(ERROR) << "Could not create root isolate.";
     return false;
   }

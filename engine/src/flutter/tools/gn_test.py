@@ -50,6 +50,7 @@ class GNTestCase(unittest.TestCase):
     apple_args = {
         'mac_sdk_path': '/prebuilts/SDKs/MacOSX27.0.sdk',
         'mac_platform_path': '/prebuilts/Platforms/MacOSX.platform',
+        'ios_device_sdk_path': '/prebuilts/SDKs/iPhoneOS27.0.sdk',
         'mac_host_toolchain_path': '/prebuilts/SDKs/XcodeDefault.xctoolchain',
         'mac_deployment_target': '12.0.0',
     }
@@ -60,7 +61,7 @@ class GNTestCase(unittest.TestCase):
         setup_rbe=mock.Mock(return_value={}),
         setup_apple_sdks=mock.Mock(return_value=apple_args),
     ):
-      for target in (['--mac', '--mac-cpu=arm64'], ['--android', '--android-cpu=arm64']):
+      for target in (['--mac', '--mac-cpu=arm64'], ['--android', '--android-cpu=arm64'], ['--ios']):
         with self.subTest(target=target):
           options = target + ['--no-prebuilt-dart-sdk']
           default = self._gn_args(options)
@@ -82,7 +83,7 @@ class GNTestCase(unittest.TestCase):
   def test_mac_sdk_path_rejects_unsupported_hosts_targets_and_paths(self):
     for host, target, path in (
         ('linux', '--android', '/sdk'),
-        ('mac', '--ios', '/sdk'),
+        ('linux', '--ios', '/sdk'),
         ('mac', '--web', '/sdk'),
         ('mac', '--android', 'relative.sdk'),
         ('mac', '--android', '/invalid path'),

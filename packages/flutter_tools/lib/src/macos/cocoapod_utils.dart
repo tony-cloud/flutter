@@ -78,9 +78,7 @@ Future<void> processPodsIfNeeded(
 
   // If the Xcode project, Podfile, generated plugin Swift Package, or podhelper
   // have changed since last run, pods should be updated.
-  final String? managedFlutterRoot = xcodeProject is MacOSProject
-      ? globals.cache.shorebirdManagedCocoaPodsRoot
-      : null;
+  final String? managedFlutterRoot = globals.cache.shorebirdManagedCocoaPodsRoot;
   final fingerprinter = Fingerprinter(
     fingerprintPath: globals.fs.path.join(buildDirectory, 'pod_inputs.fingerprint'),
     paths: <String>[

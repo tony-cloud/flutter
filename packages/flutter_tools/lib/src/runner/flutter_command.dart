@@ -2046,7 +2046,7 @@ abstract class FlutterCommand extends Command<void> {
         context: PubContext.getVerifyContext(name),
         project: project,
         checkUpToDate: cachePubGet,
-        offline: globals.cache.shorebirdManagedAppleInterpreter,
+        offline: globals.cache.shorebirdManagedApple,
       );
     }
     return project;

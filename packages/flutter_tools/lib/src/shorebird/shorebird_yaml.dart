@@ -12,6 +12,8 @@ import '../base/file_system.dart';
 import '../base/io.dart';
 import '../build_info.dart';
 import '../globals.dart' as globals;
+import 'shorebird_aot_link.dart';
+import 'shorebird_aot_link_selection.dart';
 import 'shorebird_build_manifest.dart';
 import 'shorebird_deployment_trust.dart';
 import 'shorebird_interpreter.dart';
@@ -118,6 +120,10 @@ String signHardenedShorebirdYaml(
     throw const FormatException(
       'A hardened shorebird.yaml needs the build target to measure its engine module',
     );
+  }
+  if (compiled['aot_patch_runtime_mode'] == kShorebirdAotLinkRuntimeMode &&
+      (targetPlatform != TargetPlatform.ios || buildMode != BuildMode.release)) {
+    throw const FormatException('ios-aot-link requires an iOS release build.');
   }
   final developmentExceptions = compiled[kShorebirdSecurityDevelopmentExceptionsKey] == true;
   final DateTime now = (clock ?? DateTime.now)().toUtc();
@@ -712,6 +718,17 @@ Map<String, dynamic> _compileLegacyShorebirdYaml(
     compiled['aot_patch_host_abi'] = inputs.hostAbi;
     compiled['aot_patch_base_snapshot_hash'] = inputs.snapshotHash;
   }
+  final linked = compiled['aot_patch_runtime_mode'] == kShorebirdAotLinkRuntimeMode;
+  if (linked || yamlMap['aot_patch_runtime_mode'] == kShorebirdAotLinkRuntimeMode) {
+    if (!linked ||
+        yamlMap['aot_patch_runtime_mode'] != kShorebirdAotLinkRuntimeMode ||
+        ((protocol != null || hardened) &&
+            (protocol != 3 ||
+                environment[kShorebirdSecurityProfileEnvVar] != 'hardened' ||
+                environment[kShorebirdSecurityDevelopmentExceptionsEnvVar] == 'true'))) {
+      throw const FormatException('Production ios-aot-link requires hardened protocol 3.');
+    }
+  }
   if (protocol != null) {
     compiled['selection_protocol'] = protocol;
     if (protocol == 3) {
@@ -723,6 +740,23 @@ Map<String, dynamic> _compileLegacyShorebirdYaml(
       }
       compiled.putIfAbsent('patch_verification', () => 'strict');
       compiled.putIfAbsent('patch_response_verification', () => 'required');
+    }
+    if (linked) {
+      // Licensing is publisher metadata. The original snapshot hash belongs
+      // to the per-architecture scope, outside the signed YAML.
+      compiled.remove('aot_patch_license_type');
+      if (!shorebirdValidAotLinkPolicy(compiled) ||
+          (yamlMap.containsKey('aot_patch_app_build_id') &&
+              yamlMap['aot_patch_app_build_id'] != compiled['aot_patch_app_build_id']) ||
+          yamlMap.containsKey('aot_patch_host_abi') ||
+          yamlMap.containsKey('aot_patch_replacement_base') ||
+          environment.containsKey(kShorebirdNativeSelectionManifest) ||
+          environment.containsKey(kShorebirdInterpreterBaseEnvVar) ||
+          environment.containsKey(kShorebirdReplacementBaseEnvVar) ||
+          environment.containsKey(kShorebirdHostAbiEnvVar)) {
+        throw const FormatException('Invalid ios-aot-link release policy.');
+      }
+      return compiled;
     }
     if (protocol == 2 || protocol == 3) {
       if (environment.containsKey(kShorebirdNativeSelectionManifest) ||

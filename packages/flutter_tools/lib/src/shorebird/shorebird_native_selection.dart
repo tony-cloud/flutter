@@ -51,7 +51,7 @@ class ShorebirdNativeSelectionInputs {
           r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$',
         ).hasMatch(appId) ||
         version is! String ||
-        !_validVersion(version) ||
+        !shorebirdValidReleaseVersion(version) ||
         !const <String>{'android', 'linux', 'windows'}.contains(platform) ||
         arches is! List<dynamic> ||
         arches.isEmpty ||
@@ -180,7 +180,7 @@ Map<String, dynamic> _object(Object? value, Set<String> keys) {
   return value;
 }
 
-bool _validVersion(String value) {
+bool shorebirdValidReleaseVersion(String value) {
   if (value.isEmpty || utf8.encode(value).length > 256) {
     return false;
   }

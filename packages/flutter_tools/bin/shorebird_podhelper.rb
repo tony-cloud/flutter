@@ -52,12 +52,13 @@ end
 
 # CocoaPods generates every build configuration during an ARM64 Release install.
 # The protected producer supplies a single framework for their link settings.
-def shorebird_macos_release_only?(flutter_root)
+def shorebird_apple_release_only?(flutter_root, platform)
   invalid = 'Select the root-owned Apple installation using its enrolled build account.'
   managed_root = ENV['SHOREBIRD_MANAGED_FLUTTER_ROOT']
   raise invalid if managed_root && managed_root != flutter_root
 
-  kind = 'darwin-arm64-macos-arm64-interpreter-full'
+  scopes = {macos: 'darwin-arm64-macos-arm64-interpreter-full', ios: 'darwin-arm64-ios-arm64-aot-link'}
+  kind = scopes.fetch(platform)
   root = File.dirname(flutter_root)
   internal = File.join(flutter_root, 'bin', 'internal')
   lock_path = File.join(internal, 'shorebird_dart_sdk.pins')
@@ -65,12 +66,13 @@ def shorebird_macos_release_only?(flutter_root)
   scope_path = File.join(metadata, 'local-scope.json')
   authority_path = File.join(metadata, 'cache-authority.json')
   lock = File.file?(lock_path) ? File.binread(lock_path, 16 * 1024 + 1) : ''
-  lock_claim = lock.lines.any? { |line| line.strip == "local_scope #{kind}" }
-  scope_claim = shorebird_apple_metadata_claim?(scope_path, 'scope', kind, 16 * 1024)
+  lock_claim = lock.lines.any? { |line| scopes.values.any? { |value| line.strip == "local_scope #{value}" } }
+  scope_claim = scopes.values.any? { |value| shorebird_apple_metadata_claim?(scope_path, 'scope', value, 16 * 1024) }
   immutable_claim = shorebird_apple_metadata_claim?(authority_path, 'layout', 'shorebird-apple-immutable-v1', 1024)
   return false unless lock_claim || scope_claim || immutable_claim || managed_root
 
   protected_install = true
+  raise invalid unless lock.lines.any? { |line| line.strip == "local_scope #{kind}" }
   verifier = File.join(internal, 'shorebird_sdk_members.pl')
   info = File.lstat(verifier)
   raise invalid unless info.file? && info.uid == 0 && (info.mode & 0o7777) == 0o644
@@ -92,9 +94,13 @@ def shorebird_macos_release_only?(flutter_root)
 
   # The selected verifier is protected only after the caller checks its mount.
   inputs = [lock_path, scope_path, authority_path, metadata, verifier]
-  release = File.join(flutter_root, 'bin', 'cache', 'artifacts', 'engine', 'darwin-x64-release')
-  framework = File.join(release, 'FlutterMacOS.xcframework', 'macos-arm64', 'FlutterMacOS.framework',
-                        'Versions', 'A', 'FlutterMacOS')
+  engine = File.join(flutter_root, 'bin', 'cache', 'artifacts', 'engine')
+  framework = if platform == :ios
+                File.join(engine, 'ios-release', 'Flutter.xcframework', 'ios-arm64', 'Flutter.framework', 'Flutter')
+              else
+                File.join(engine, 'darwin-x64-release', 'FlutterMacOS.xcframework', 'macos-arm64',
+                          'FlutterMacOS.framework', 'Versions', 'A', 'FlutterMacOS')
+              end
   inputs << framework
   inputs.each do |path|
     directory = File.dirname(path)
@@ -112,13 +118,13 @@ def shorebird_macos_release_only?(flutter_root)
 
   slot = File.lstat(root)
   verifier_info = File.lstat(verifier)
-  key = [flutter_root, slot.dev, slot.ino, verifier_info.dev, verifier_info.ino]
-  return true if @shorebird_verified_macos_installation == key
+  key = [flutter_root, platform, slot.dev, slot.ino, verifier_info.dev, verifier_info.ino]
+  return true if @shorebird_verified_apple_installation == key
 
   verified = system('/usr/bin/env', '-i', 'LC_ALL=C', '/usr/bin/perl', verifier, root, '--apple',
                     unsetenv_others: true)
   raise invalid unless verified
-  @shorebird_verified_macos_installation = key
+  @shorebird_verified_apple_installation = key
   true
 rescue SystemCallError
   raise invalid if protected_install || managed_root

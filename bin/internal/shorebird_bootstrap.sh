@@ -208,7 +208,8 @@ shorebird_bootstrap_read_lock() {
     3) [[ "$count" == 1 && "$SB_HOST" == darwin-arm64 && "$(/usr/bin/uname -m)" == arm64 &&
           "$SB_PROFILE" == hardened &&
           ( "$scope" == darwin-arm64-android-arm64-native-runtime ||
-            "$scope" == darwin-arm64-macos-arm64-interpreter-full ) &&
+            "$scope" == darwin-arm64-macos-arm64-interpreter-full ||
+            "$scope" == darwin-arm64-ios-arm64-aot-link ) &&
           "$SB_LOCAL_SCOPE_SHA" =~ ^[0-9a-f]{64}$ && -z "$SB_FLAT" ]] ||
         shorebird_bootstrap_error 'SDK lock v3 requires the protected native Darwin arm64 P4 scope.' ;;
     *) shorebird_bootstrap_error 'Unsupported installed SDK lock version.' ;;
@@ -326,7 +327,8 @@ shorebird_bootstrap_verify_installation() {
       "$SB_RELEASE_ROOT" "$SB_FLOOR" "$SB_ARCHIVE_SHA" "$SB_ARCHIVE_SIZE" "$SB_MEMBERS_SHA" "$SB_MEMBERS_SIZE"
       "$SB_LOCAL_SCOPE")
   fi
-  if [[ "$SB_LOCAL_SCOPE" == darwin-arm64-macos-arm64-interpreter-full ]]; then
+  if [[ "$SB_LOCAL_SCOPE" == darwin-arm64-macos-arm64-interpreter-full ||
+        "$SB_LOCAL_SCOPE" == darwin-arm64-ios-arm64-aot-link ]]; then
     [[ -z "${FLUTTER_TOOL_ARGS:-}${DART_VM_OPTIONS:-}" ]] ||
       shorebird_bootstrap_error 'The protected Apple toolchain uses its installed Dart and Flutter tool inputs.'
     shorebird_bootstrap_check_apple_mount "$root" "$SB_INTERNAL/shorebird_sdk_members.pl" ||

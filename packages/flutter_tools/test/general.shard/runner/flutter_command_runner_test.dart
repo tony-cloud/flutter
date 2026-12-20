@@ -483,7 +483,7 @@ class _VerificationCache extends FakeCache {
 
 class _AppleVerificationCache extends _VerificationCache {
   @override
-  bool get shorebirdManagedAppleInterpreter => true;
+  bool get shorebirdManagedApple => true;
 }
 
 class FakeFlutterCommand extends FlutterCommand {
