@@ -161,8 +161,8 @@ _AppleSlice _readSlice({
     architecture,
     '--entitlements',
     '-',
-    '--extract-certificates',
-    prefix,
+    '--xml',
+    '--extract-certificates=$prefix',
     root,
   ]);
   if (details.exitCode != 0) {

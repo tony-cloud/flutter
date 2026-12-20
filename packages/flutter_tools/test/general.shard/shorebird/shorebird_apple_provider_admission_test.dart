@@ -70,8 +70,8 @@ void main() {
       arch,
       '--entitlements',
       '-',
-      '--extract-certificates',
-      RegExp('/${arch == 'arm64' ? 'aarch64' : arch}-\$'),
+      '--xml',
+      RegExp('^--extract-certificates=.*/${arch == 'arm64' ? 'aarch64' : arch}-\$'),
       _root,
     ],
     stdout:
@@ -82,7 +82,10 @@ void main() {
 </dict></plist>
 ''',
     stderr: 'TeamIdentifier=$_team\n',
-    onRun: (List<String> args) => fs.file('${args[8]}0').writeAsBytesSync(<int>[leaf]),
+    onRun: (List<String> args) {
+      final String prefix = args[8].substring('--extract-certificates='.length);
+      fs.file('${prefix}0').writeAsBytesSync(<int>[leaf]);
+    },
   );
 
   FakeCommand require(String arch, String oid, {bool match = false}) => FakeCommand(
