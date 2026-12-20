@@ -8,7 +8,6 @@
 
 #if FML_OS_ANDROID
 #include <android/dlext.h>
-#include <dlfcn.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <sys/stat.h>
@@ -22,6 +21,7 @@
 #include "flutter/common/settings.h"
 #include "flutter/fml/native_library.h"
 #include "flutter/runtime/dart_snapshot.h"
+#include "flutter/runtime/shorebird/native_snapshot_internal.h"
 #include "flutter/shell/common/shorebird/updater.h"  // nogncheck
 
 namespace flutter::shorebird {
@@ -36,39 +36,6 @@ struct NativeSnapshot {
 // process reuse precisely this image and both mappings retain its handle.
 std::mutex snapshot_mutex;
 NativeSnapshot snapshot;
-
-class AndroidBundledSnapshot {
- public:
-  explicit AndroidBundledSnapshot(std::string path) : path_(std::move(path)) {}
-
-  fml::RefPtr<fml::NativeLibrary> Library(
-      const std::function<bool()>& allow_load = {}) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!library_ && (!allow_load || allow_load())) {
-      auto loaded = fml::NativeLibrary::Create(path_.c_str());
-      if (!loaded) {
-        return nullptr;
-      }
-      const auto* data = loaded->ResolveSymbol(DartSnapshot::kVMDataSymbol);
-      const auto* instr =
-          loaded->ResolveSymbol(DartSnapshot::kVMInstructionsSymbol);
-      Dl_info data_image = {};
-      Dl_info instr_image = {};
-      if (data && instr && dladdr(data, &data_image) &&
-          dladdr(instr, &instr_image) &&
-          data_image.dli_fbase == instr_image.dli_fbase &&
-          data_image.dli_fname && path_ == data_image.dli_fname) {
-        library_ = std::move(loaded);
-      }
-    }
-    return library_;
-  }
-
- private:
-  std::string path_;
-  std::mutex mutex_;
-  fml::RefPtr<fml::NativeLibrary> library_;
-};
 
 bool LoadSnapshot(PreparedBootSource& source) {
   std::lock_guard<std::mutex> lock(snapshot_mutex);
@@ -121,22 +88,7 @@ bool LoadSnapshot(PreparedBootSource& source) {
       library, DartSnapshot::kIsolateDataSymbol);
   auto instructions = std::make_shared<fml::SymbolMapping>(
       library, DartSnapshot::kIsolateInstructionsSymbol);
-  if (!data->GetMapping() || !instructions->GetMapping()) {
-    return false;
-  }
-  Dl_info data_image = {};
-  Dl_info instructions_image = {};
-  if (!dladdr(data->GetMapping(), &data_image) ||
-      !dladdr(instructions->GetMapping(), &instructions_image) ||
-      !data_image.dli_fbase ||
-      data_image.dli_fbase != instructions_image.dli_fbase ||
-      !data_image.dli_fname || !instructions_image.dli_fname ||
-      image_identity != data_image.dli_fname ||
-      image_identity != instructions_image.dli_fname) {
-    // dlsym(handle) also searches dependencies. A non-null pair is
-    // insufficient: both addresses must originate in this prepared image, not
-    // libapp.so or another dependency. Ambiguous identity is a retryable
-    // refusal.
+  if (!internal::IsSnapshotFromImage(*data, *instructions, image_identity)) {
     return false;
   }
   snapshot = {source.selection_id(), std::move(data), std::move(instructions)};
@@ -175,7 +127,9 @@ bool ConfigureAndroidBundledSnapshot(Settings& settings,
   const auto identity = "Bandroid:" + std::to_string(info.st_dev) + ":" +
                         std::to_string(info.st_ino) + ":" +
                         std::to_string(info.st_size) + ":" + installed_path;
-  auto image = std::make_shared<AndroidBundledSnapshot>(installed_path);
+  auto image = std::make_shared<internal::AndroidBundledSnapshot>(
+      installed_path, DartSnapshot::kVMDataSymbol,
+      DartSnapshot::kVMInstructionsSymbol);
   const auto attempt = settings.shorebird_startup_attempt;
   settings.shorebird_commit_bundled_source = [attempt, identity, image,
                                               recovery] {
