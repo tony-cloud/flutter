@@ -139,6 +139,7 @@ String signHardenedShorebirdYaml(
     signer: signer,
     trust: trust,
     toolchainId: compiled[kShorebirdToolchainIdKey] as String,
+    selectionProtocol: compiled['selection_protocol'] as int?,
     developmentExceptions: developmentExceptions,
     modules: shorebirdEngineModuleMeasurements(
       artifacts: artifacts,

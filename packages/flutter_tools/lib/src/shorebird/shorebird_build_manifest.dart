@@ -926,6 +926,7 @@ String appendShorebirdBuildManifest(
   required bool developmentExceptions,
   required List<ShorebirdModuleMeasurement> modules,
   required TargetPlatform targetPlatform,
+  int? selectionProtocol,
   List<String> androidSigningCerts = const <String>[],
   List<String> appleTeamIds = const <String>[],
   List<String> windowsSigningCerts = const <String>[],
@@ -976,9 +977,7 @@ String appendShorebirdBuildManifest(
     throw FormatException('Invalid or duplicate $platform engine module binding');
   }
   final List<int> publicKey = trust.roleKey(ShorebirdSigningRole.buildManifest, signer.keyId);
-  // Field order is fixed for reproducible output; the signature covers the
-  // exact bytes, so the order carries no meaning to the verifier.
-  final String manifest = jsonEncode(<String, Object>{
+  final fields = <String, Object>{
     'schema': _kManifestSchema,
     'contract_version': diversified ? _kDiversifiedContractVersion : _kContractVersion,
     'security_profile': diversified ? 'hardened-diversified' : 'hardened',
@@ -992,7 +991,11 @@ String appendShorebirdBuildManifest(
       for (final ShorebirdModuleMeasurement module in modules) module.toJson(),
     ],
     'package_identity': identity.toJson(),
-  });
+  };
+  // Selection protocol 3 requires canonical bytes for both manifest contracts.
+  final String manifest = selectionProtocol == 3
+      ? shorebirdCanonicalJson(fields)
+      : jsonEncode(fields);
   final List<int> manifestBytes = utf8.encode(manifest);
   final List<int> message = utf8.encode(
     '$kShorebirdBuildManifestSignatureDomain${sha256.convert(manifestBytes)}',

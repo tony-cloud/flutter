@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -22,6 +23,7 @@ import 'package:flutter_tools/src/shorebird/shorebird_yaml.dart';
 import 'package:test/test.dart';
 
 import '../../src/context.dart';
+import '../../src/shorebird_native_selection.dart';
 import 'shorebird_engine_fixtures.dart';
 import 'shorebird_release_trust_fixtures.dart' as fixtures;
 
@@ -523,6 +525,79 @@ void main() {
         refusedWith('DEVELOPMENT-ONLY'),
       );
     });
+
+    Object? sortedManifestFields(Object? value) {
+      if (value is Map<String, Object?>) {
+        return SplayTreeMap<String, Object?>.from(
+          value.map(
+            (String key, Object? field) =>
+                MapEntry<String, Object?>(key, sortedManifestFields(field)),
+          ),
+        );
+      }
+      if (value is List<Object?>) {
+        return value.map(sortedManifestFields).toList();
+      }
+      return value;
+    }
+
+    for (final protocol in <int>[1, 2, 3]) {
+      for (final contract in <int>[2, 3]) {
+        test('selection protocol $protocol signs exact contract v$contract bytes', () {
+          final profileId = 'sha256:${'cd' * 32}';
+          final environment = env(<String, String>{
+            if (protocol >= 2)
+              ...writeNativeSelectionManifest(fs, platform: 'linux', arches: <String>['x86_64']),
+            if (contract == 3) ...<String, String>{
+              'SHOREBIRD_SECURITY_PROFILE': 'hardened-diversified',
+              'SHOREBIRD_DIVERSIFICATION_PROFILE_ID': profileId,
+            },
+          });
+          if (protocol == 3) {
+            environment.remove(kShorebirdPublicKeyEnvVar);
+          }
+          final File yaml = fs.file('/shorebird.yaml');
+          yaml.writeAsStringSync(
+            'app_id: $nativeSelectionAppId\n'
+            'base_url: https://updates.example.com\n'
+            'selection_protocol: $protocol\n',
+          );
+          update(environment, TargetPlatform.linux_x64);
+          final String text = yaml.readAsStringSync();
+          final List<String> token = text.trimRight().split(' ').last.split('.');
+          expect(token.first, 'v$contract');
+          final Map<String, Object?> manifest = manifestOf(text);
+          final expected = <String, Object?>{
+            'schema': 'open-shorebird.build-manifest',
+            'contract_version': contract,
+            'security_profile': contract == 3 ? 'hardened-diversified' : 'hardened',
+            'toolchain_id': _toolchainId,
+            'development_exceptions': false,
+            if (contract == 3) 'diversification_profile_id': profileId,
+            'signer_key_id': fixtures.keyId(_seed),
+            'delegations_sha256': manifest['delegations_sha256'],
+            'config_sha256': sha256
+                .convert(utf8.encode(text.split(kShorebirdBuildManifestKey).first))
+                .toString(),
+            'modules': <Object>[
+              <String, String>{'platform': 'linux', 'arch': 'x86_64', 'measurement': _elfGolden},
+            ],
+            'package_identity': <String, Object>{
+              'android_signing_cert_sha256': <String>[],
+              'apple_team_ids': <String>[],
+            },
+          };
+          final List<int> bytes = utf8.encode(
+            jsonEncode(protocol == 3 ? sortedManifestFields(expected) : expected),
+          );
+          expect(_unb64url(token[1]), bytes);
+          final List<int> message = utf8.encode(
+            '$kShorebirdBuildManifestSignatureDomain${sha256.convert(bytes)}',
+          );
+          expect(ed25519Verify(ed25519PublicKey(_seed), message, _unb64url(token[2])), isTrue);
+        });
+      }
+    }
 
     test('binds the engine module the build packages', () {
       update(env(), TargetPlatform.linux_x64);
