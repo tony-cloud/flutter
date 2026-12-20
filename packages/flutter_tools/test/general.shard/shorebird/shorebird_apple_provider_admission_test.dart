@@ -8,7 +8,9 @@ import 'package:file/file.dart';
 import 'package:file/memory.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_apple_host_identity.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_apple_provider_admission.dart';
+import 'package:flutter_tools/src/shorebird/shorebird_deployment_trust.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_release_artifact.dart';
+import 'package:test/fake.dart';
 
 import '../../src/common.dart';
 import '../../src/context.dart';
@@ -26,6 +28,14 @@ const _plist =
 </dict></plist>
 ''';
 
+class _Manifest extends Fake implements ShorebirdVerifiedManifest {
+  _Manifest(List<String> teams)
+    : packageIdentity = ShorebirdPackageIdentity(android: const <String>[], apple: teams);
+
+  @override
+  final ShorebirdPackageIdentity packageIdentity;
+}
+
 void main() {
   late MemoryFileSystem fs;
   late FakeProcessManager processes;
@@ -35,7 +45,7 @@ void main() {
     processes = FakeProcessManager.empty();
   });
 
-  Map<String, Object?> verify({bool ios = true}) {
+  Map<String, Object?> verify({bool ios = true, List<String>? teams}) {
     final prefix = ios ? 'Payload/Host.app/' : '';
     final Uint8List image = ios ? machoEngineFixture() : _universal();
     return verifyShorebirdAppleProviderHost(
@@ -45,7 +55,9 @@ void main() {
         appPrefix: prefix,
         splitApks: const <String>[],
         engineFiles: const <String>[],
-        manifests: const <String, ShorebirdVerifiedManifest>{},
+        manifests: <String, ShorebirdVerifiedManifest>{
+          'aarch64': _Manifest(teams ?? (ios ? const <String>[] : const <String>[_team])),
+        },
         entries: <String, Uint8List Function()>{
           (ios ? '${prefix}Host' : 'Contents/MacOS/Host'): () => image,
         },
@@ -113,6 +125,37 @@ void main() {
     expect(verify()['evidence'], 'ios-app-store-delivered');
     expect(processes.hasRemainingExpectations, isFalse);
   }, overrides: <Type, Generator>{FileSystem: () => fs, ProcessManager: () => processes});
+
+  for (final ios in <bool>[true, false]) {
+    testUsingContext(
+      ios
+          ? 'rejects an iOS runtime pin even when the team matches'
+          : 'rejects a mismatched macOS team',
+      () {
+        fs.file(ios ? '$_root/Info.plist' : '$_root/Contents/Info.plist')
+          ..createSync(recursive: true)
+          ..writeAsStringSync(_plist);
+        processes.addCommands(<FakeCommand>[
+          describe('arm64', 1, ios: ios),
+          require('arm64', ios ? '1.3' : '1.9', match: true),
+          require('arm64', ios ? '1.4' : '1.13'),
+          if (!ios) require('arm64', '1.7'),
+        ]);
+        expect(
+          () => verify(ios: ios, teams: <String>[if (ios) _team else 'OTHERTEAM1']),
+          throwsA(
+            isA<ShorebirdArtifactVerificationException>().having(
+              (ShorebirdArtifactVerificationException error) => error.message,
+              'manifest failure',
+              contains(ios ? 'runtime signer pins' : 'signing team differs'),
+            ),
+          ),
+        );
+        expect(processes.hasRemainingExpectations, isFalse);
+      },
+      overrides: <Type, Generator>{FileSystem: () => fs, ProcessManager: () => processes},
+    );
+  }
 
   testUsingContext('requires a checked profile for a developer-signed iOS export', () {
     fs.file('$_root/Info.plist')
