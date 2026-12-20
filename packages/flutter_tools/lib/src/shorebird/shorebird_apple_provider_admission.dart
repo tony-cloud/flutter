@@ -159,10 +159,10 @@ _AppleSlice _readSlice({
     '-vv',
     '--architecture',
     architecture,
+    '--xml',
     '--entitlements',
     '-',
-    '--extract-certificates',
-    prefix,
+    '--extract-certificates=$prefix',
     root,
   ]);
   if (details.exitCode != 0) {
