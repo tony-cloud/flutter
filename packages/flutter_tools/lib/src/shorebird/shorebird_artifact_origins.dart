@@ -255,7 +255,7 @@ class ShorebirdArtifactResolver {
         scope.existsSync() &&
         scope.lengthSync() <= 16 * 1024 &&
         shorebirdAppleScopes.any(scope.readAsStringSync().contains);
-    return appleLock || appleAuthority || appleScope;
+    return appleLock || appleAuthority || appleScope || shorebirdSignedIosClaimed(metadata.parent);
   }
 
   bool get isHardened =>
@@ -411,7 +411,14 @@ class ShorebirdArtifactResolver {
   }
 
   void verifyProtectedApplePaths(Iterable<String> paths) {
-    if (!isManagedApple || !shorebirdAppleMountsValid(_internal.parent.parent.parent.path, paths)) {
+    final Directory root = _internal.parent.parent.parent;
+    if (isManagedApple && pins.signedIos) {
+      if (!shorebirdSignedIosValid(root, paths)) {
+        throw ShorebirdOriginException('The signed iOS installation failed verification.');
+      }
+      return;
+    }
+    if (!isManagedApple || !shorebirdAppleMountsValid(root.path, paths)) {
       throw ShorebirdOriginException(
         'Select a protected Apple installation on the boot Data volume.',
       );

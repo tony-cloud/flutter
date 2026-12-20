@@ -83,6 +83,19 @@ shorebird_bootstrap_descriptor() {
   ' "$1"
 }
 
+shorebird_bootstrap_signed_identity() {
+  printf '%s' '__SHOREBIRD_SIGNED_IOS_IDENTITY__'
+}
+
+shorebird_bootstrap_signed_claim() {
+  local record="$1/.shorebird-install/signed-ios.json"
+  local layout="$1/flutter/bin/cache/shorebird/layout" authority="$1/.shorebird-install/cache-authority.json"
+  [[ "$(shorebird_bootstrap_signed_identity)" =~ ^[0-9A-F]{40}$ ||
+     -e "$record" || -L "$record" ||
+     ( -f "$layout" && "$(< "$layout")" == shorebird-apple-signed-ios-v1 ) ||
+     ( -f "$authority" && "$(< "$authority")" == *shorebird-apple-signed-ios-v1* ) ]]
+}
+
 # Select pins from a trusted bin/internal directory, prior to loading any
 # script from a writable Flutter installation.
 shorebird_bootstrap_describe() {
@@ -115,6 +128,10 @@ shorebird_bootstrap_describe() {
 
   case "$SB_PROFILE" in
     legacy)
+      local root="${SB_INTERNAL%/bin/internal}"
+      if shorebird_bootstrap_signed_claim "${root%/flutter}"; then
+        shorebird_bootstrap_error 'Signed iOS requires the installed hardened toolchain descriptor.'
+      fi
       if [[ "${SHOREBIRD_SECURITY_PROFILE:-legacy}" != legacy || -e "$SB_INTERNAL/shorebird_install.tsv" ]] || {
         [[ -f "$SB_INTERNAL/shorebird_dart_sdk.pins" ]] &&
           LC_ALL=C awk '$1=="contract_version" && $2~/^[23]$/ {found=1} END{exit !found}' "$SB_INTERNAL/shorebird_dart_sdk.pins"
@@ -313,6 +330,50 @@ while (@ARGV) {
   return 0
 }
 
+# A signed layout is a request for verification. Only the pinned launcher can
+# admit the image, including this bootstrap and the installed Perl verifier.
+shorebird_bootstrap_verify_signed_ios() {
+  local root="$1" parent="${1%/*}" mount launcher requirement
+  local identity
+  identity="$(shorebird_bootstrap_signed_identity)"
+  mount="${parent%/*}"
+  launcher="$mount/shorebird"
+  [[ -f "$root/.shorebird-install/signed-ios.json" && ! -L "$root/.shorebird-install/signed-ios.json" &&
+     -f "$root/flutter/bin/cache/shorebird/layout" && ! -L "$root/flutter/bin/cache/shorebird/layout" &&
+     "$(< "$root/flutter/bin/cache/shorebird/layout")" == shorebird-apple-signed-ios-v1 &&
+     "$identity" =~ ^[0-9A-F]{40}$ && "$SB_LOCAL_SCOPE" == darwin-arm64-ios-arm64-aot-link &&
+     "$SB_HOST" == darwin-arm64 && "$SB_PROFILE" == hardened &&
+     ( "$SB_INTERNAL" == "$root/bin/internal" || "$SB_INTERNAL" == "$root/flutter/bin/internal" ) &&
+     -f "$launcher" && -x "$launcher" && ! -L "$launcher" ]] || return 1
+  # Check the mount before the signature check so a writable copy cannot
+  # replace the executable between codesign and --verify-install.
+  /usr/bin/env -i LC_ALL=C /usr/bin/perl -T -e '
+    my ($mount, $root, $cli) = @ARGV;
+    $^O eq "darwin" && length(pack("J", 0)) == 8 && $> && $> == $< or die "Invalid Apple host\n";
+    $root =~ m{\A/} && $root !~ m{//|/\.\.?(?:/|\z)|/\z} or die "Invalid installation path\n";
+    $cli eq "$mount/shorebird" && $cli =~ m{\A(/[^\x00-\x1f]+/shorebird)\z} or die "Invalid launcher path\n";
+    $cli = $1;
+    my @file = lstat $cli;
+    @file && -f _ && $file[3] == 1 or die "Invalid launcher\n";
+    my $path = $root;
+    my $image = 1;
+    while ($path) {
+        my @info = lstat $path;
+        @info && -d _ && (!$image || $info[0] == $file[0]) or die "Invalid installation ancestor\n";
+        $image = 0 if $path eq $mount;
+        $path =~ s{/[^/]+\z}{} or die "Invalid installation ancestor\n";
+    }
+    my $buffer = "\0" x 2168;
+    CORE::syscall(345, $cli, $buffer) == 0 or die "Cannot inspect launcher mount\n";
+    my $flags = unpack("L", substr($buffer, 64, 4));
+    substr($buffer, 72, 5) eq "apfs\0" && ($flags & 0x201001) == 0x1001 &&
+        unpack("Z*", substr($buffer, 88, 1024)) eq $mount or die "Invalid launcher mount\n";
+  ' -- "$mount" "$root" "$launcher" || return 1
+  requirement='anchor apple generic and identifier "org.open-shorebird.signed-ios-cli" and certificate leaf[subject.OU] = "43FN6K7B4C" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf = H"'"$identity"'"'
+  /usr/bin/env -i LC_ALL=C /usr/bin/codesign --verify --strict -R "$requirement" "$launcher" || return 1
+  /usr/bin/env -i LC_ALL=C "$launcher" --verify-install "$root"
+}
+
 shorebird_bootstrap_verify_installation() {
   local root="$1" parent="${1%/*}" marker
   marker="$SB_TOOLCHAIN"$'\t'"$SB_HOST"
@@ -321,6 +382,13 @@ shorebird_bootstrap_verify_installation() {
      -f "$SB_INTERNAL/shorebird_install.tsv" &&
      "$(< "$SB_INTERNAL/shorebird_install.tsv")" == "$marker" ]] ||
     shorebird_bootstrap_error 'Select the authenticated toolchain installation for this host.'
+  if shorebird_bootstrap_signed_claim "$root"; then
+    [[ -z "${FLUTTER_TOOL_ARGS:-}${DART_VM_OPTIONS:-}" ]] &&
+      shorebird_bootstrap_verify_signed_ios "$root" ||
+      shorebird_bootstrap_error 'Signed iOS verification failed. Select the authenticated read-only installation.'
+    export SHOREBIRD_ARTIFACT_OFFLINE=1
+    return
+  fi
   local args=()
   if [[ -n "$SB_LOCAL_SCOPE_SHA" ]]; then
     args=("$SB_LOCAL_SCOPE_SHA" "$SB_TOOLCHAIN" "$SB_CATALOG" "$SB_ENGINE" "$SB_UPSTREAM" "$SB_DART"

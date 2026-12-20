@@ -50,10 +50,67 @@ PERL
   $?.success? && output.empty?
 end
 
+# Check the image before codesign so a writable copy cannot replace the CLI.
+def shorebird_signed_ios_mount?(mount, paths)
+  probe = <<'PERL'
+my $mount = shift @ARGV;
+$^O eq "darwin" && length(pack("J", 0)) == 8 && $> && $> == $< or die "Invalid Apple host\n";
+my $device;
+for my $argument (@ARGV) {
+    my ($path) = $argument =~ m{\A(/[^\x00]*)\z} or die "Invalid signed iOS path\n";
+    my @info = lstat $path;
+    @info && (-d _ || -f _) or die "Invalid signed iOS path\n";
+    $device //= $info[0];
+    my $buffer = "\0" x 2168;
+    CORE::syscall(345, $path, $buffer) == 0 or die "Cannot inspect signed iOS mount\n";
+    my $flags = unpack("L", substr($buffer, 64, 4));
+    $device == $info[0] && substr($buffer, 72, 5) eq "apfs\0" && ($flags & 0x201001) == 0x1001 &&
+        unpack("Z*", substr($buffer, 88, 1024)) eq $mount or die "Invalid signed iOS mount\n";
+}
+PERL
+  system('/usr/bin/env', '-i', 'LC_ALL=C', '/usr/bin/perl', '-T', '-e', probe, '--',
+         mount, *paths, unsetenv_others: true)
+end
+
+def shorebird_signed_ios_valid?(identity, root, framework)
+  return false unless identity =~ /\A[0-9A-F]{40}\z/ && root =~ %r{\A/.+/[a-f0-9]{64}/darwin-arm64\z}
+  mount = File.dirname(File.dirname(root))
+  cli = File.join(mount, 'shorebird')
+  return false unless File.lstat(cli).file? && File.lstat(cli).nlink == 1 && File.executable?(cli)
+  paths = [cli, mount, File.dirname(root), root, framework]
+  return false unless paths.all? { |path| File.realpath(path) == path } && shorebird_signed_ios_mount?(mount, paths)
+
+  # Each pod target calls this hook. Keep the verified image open and recheck
+  # its mount and file identity before reusing the result for the same paths.
+  previous = @shorebird_signed_ios_cli
+  if previous && @shorebird_signed_ios_root == root && File.identical?(previous, cli) && previous.pread(1, 0).bytesize == 1
+    return true
+  end
+  previous.close if previous
+  @shorebird_signed_ios_cli = nil
+  requirement = 'anchor apple generic and identifier "org.open-shorebird.signed-ios-cli" and ' \
+                'certificate leaf[subject.OU] = "43FN6K7B4C" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and ' \
+                'certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf = H"' + identity + '"'
+  opened = File.open(cli, 'rb')
+  return false unless system('/usr/bin/env', '-i', 'LC_ALL=C', '/usr/bin/codesign', '--verify', '--strict',
+                             '-R', requirement, cli, unsetenv_others: true)
+  return false unless File.identical?(opened, cli) &&
+                      system('/usr/bin/env', '-i', 'LC_ALL=C', cli, '--verify-install', root, framework,
+                             unsetenv_others: true)
+  return false unless File.identical?(opened, cli)
+  @shorebird_signed_ios_root = root
+  @shorebird_signed_ios_cli = opened
+  true
+ensure
+  opened.close if opened && opened != @shorebird_signed_ios_cli
+end
+
 # CocoaPods generates every build configuration during an ARM64 Release install.
 # The protected producer supplies a single framework for their link settings.
 def shorebird_apple_release_only?(flutter_root, platform)
   invalid = 'Select the root-owned Apple installation using its enrolled build account.'
+  identity = '__SHOREBIRD_SIGNED_IOS_IDENTITY__'
+  signed_claim = identity =~ /\A[0-9A-F]{40}\z/
   managed_root = ENV['SHOREBIRD_MANAGED_FLUTTER_ROOT']
   raise invalid if managed_root && managed_root != flutter_root
 
@@ -69,10 +126,27 @@ def shorebird_apple_release_only?(flutter_root, platform)
   lock_claim = lock.lines.any? { |line| scopes.values.any? { |value| line.strip == "local_scope #{value}" } }
   scope_claim = scopes.values.any? { |value| shorebird_apple_metadata_claim?(scope_path, 'scope', value, 16 * 1024) }
   immutable_claim = shorebird_apple_metadata_claim?(authority_path, 'layout', 'shorebird-apple-immutable-v1', 1024)
-  return false unless lock_claim || scope_claim || immutable_claim || managed_root
+  layout = 'shorebird-apple-signed-ios-v1'
+  record = File.join(metadata, 'signed-ios.json')
+  layout_path = File.join(flutter_root, 'bin', 'cache', 'shorebird', 'layout')
+  signed_claim ||= File.exist?(record) || File.symlink?(record) ||
+                 shorebird_apple_metadata_claim?(authority_path, 'layout', layout, 1024) ||
+                 (File.file?(layout_path) && File.binread(layout_path, 1025).include?(layout))
+  return false unless signed_claim || lock_claim || scope_claim || immutable_claim || managed_root
 
   protected_install = true
   raise invalid unless lock.lines.any? { |line| line.strip == "local_scope #{kind}" }
+  engine = File.join(flutter_root, 'bin', 'cache', 'artifacts', 'engine')
+  if signed_claim
+    invalid = 'Select the verified read-only Shorebird iOS installation.'
+    framework = File.join(engine, 'ios-release', 'Flutter.xcframework', 'ios-arm64', 'Flutter.framework', 'Flutter')
+    authority = %({"build_uid":#{Process.uid},"layout":"#{layout}","schema_version":1})
+    raise invalid unless platform == :ios && File.lstat(record).file? &&
+                         File.binread(layout_path, 1025) == layout + "\n" &&
+                         File.binread(authority_path, 1025) == authority &&
+                         shorebird_signed_ios_valid?(identity, root, framework)
+    return true
+  end
   verifier = File.join(internal, 'shorebird_sdk_members.pl')
   info = File.lstat(verifier)
   raise invalid unless info.file? && info.uid == 0 && (info.mode & 0o7777) == 0o644
@@ -94,7 +168,6 @@ def shorebird_apple_release_only?(flutter_root, platform)
 
   # The selected verifier is protected only after the caller checks its mount.
   inputs = [lock_path, scope_path, authority_path, metadata, verifier]
-  engine = File.join(flutter_root, 'bin', 'cache', 'artifacts', 'engine')
   framework = if platform == :ios
                 File.join(engine, 'ios-release', 'Flutter.xcframework', 'ios-arm64', 'Flutter.framework', 'Flutter')
               else
@@ -127,7 +200,7 @@ def shorebird_apple_release_only?(flutter_root, platform)
   @shorebird_verified_apple_installation = key
   true
 rescue SystemCallError
-  raise invalid if protected_install || managed_root
+  raise invalid if protected_install || managed_root || signed_claim || lock_claim || scope_claim || immutable_claim
   false
 end
 

@@ -43,6 +43,7 @@ class ShorebirdArtifactPins {
     this._floor,
     this._localReleaseTrustSha,
     this._localScopeKind,
+    this.signedIos,
   );
 
   factory ShorebirdArtifactPins.load(
@@ -165,6 +166,10 @@ class ShorebirdArtifactPins {
     }
     String? localReleaseTrustSha;
     final String? localScopeKind = values['local_scope'];
+    final bool signedIos = shorebirdSignedIosClaimed(internal.parent.parent.parent);
+    if (signedIos && localScopeKind != shorebirdIosAotLinkScope) {
+      _fail('A signed iOS installation requires the native iOS AOT link scope.');
+    }
     if (local) {
       final _SdkPin? localSdk = sdk['dart-sdk-$_localHost.zip'];
       if (Abi.current() != Abi.macosArm64 ||
@@ -176,7 +181,15 @@ class ShorebirdArtifactPins {
           !shorebirdDigestPattern.hasMatch(values['local_scope_sha256'] ?? '')) {
         _fail('SDK lock v3 requires the protected native Darwin arm64 P4 scope.');
       }
-      localReleaseTrustSha = _checkLocalScope(internal, values, id, root, floor, localSdk);
+      localReleaseTrustSha = _checkLocalScope(
+        internal,
+        values,
+        id,
+        root,
+        floor,
+        localSdk,
+        signedIos: signedIos,
+      );
     }
     final String? pinnedLineage = lineage is String ? lineage : null;
     for (final MapEntry<String, String?> assertion in <String, String?>{
@@ -204,6 +217,7 @@ class ShorebirdArtifactPins {
       floor,
       localReleaseTrustSha,
       localScopeKind,
+      signedIos,
     );
   }
 
@@ -220,6 +234,7 @@ class ShorebirdArtifactPins {
   final int _floor;
   final String? _localReleaseTrustSha;
   final String? _localScopeKind;
+  final bool signedIos;
   bool get appleInterpreter => _localScopeKind == shorebirdAppleInterpreterScope;
   bool get iosAotLink => _localScopeKind == shorebirdIosAotLinkScope;
   String get toolchainHex => toolchainId.substring('sha256:'.length);
@@ -232,8 +247,9 @@ class ShorebirdArtifactPins {
     String id,
     String releaseRoot,
     int floor,
-    _SdkPin sdk,
-  ) {
+    _SdkPin sdk, {
+    required bool signedIos,
+  }) {
     final Directory flutter = internal.parent.parent;
     final Directory root = flutter.parent;
     final Directory protected = root.childDirectory('.shorebird-install');
@@ -387,6 +403,23 @@ class ShorebirdArtifactPins {
     if (apple) {
       final List<int> authority = pinnedFile('.shorebird-install/cache-authority.json', 1024);
       pinnedFile('flutter/bin/internal/shorebird_sdk_members.pl', 64 * 1024);
+      if (signedIos) {
+        pinnedFile('.shorebird-install/signed-ios.json', 256 * 1024);
+        final List<int> layout = pinnedFile('flutter/bin/cache/shorebird/layout', 1024);
+        final ProcessResult current = Process.runSync('/usr/bin/id', <String>[
+          '-u',
+        ], includeParentEnvironment: false);
+        final String user = (current.stdout as String).trim();
+        if (current.exitCode != 0 ||
+            !RegExp(r'^[1-9][0-9]*$').hasMatch(user) ||
+            utf8.decode(authority) !=
+                '{"build_uid":$user,"layout":"$shorebirdSignedIosLayout","schema_version":1}' ||
+            utf8.decode(layout) != '$shorebirdSignedIosLayout\n' ||
+            !shorebirdSignedIosValid(root, protectedPaths)) {
+          _fail('The signed iOS CLI or installed toolchain failed verification.');
+        }
+        return releaseTrustSha;
+      }
       if (!shorebirdAppleMountsValid(root.path, protectedPaths)) {
         _fail('Select a protected Apple installation on the boot Data volume.');
       }

@@ -601,10 +601,12 @@ class Cache {
     }
     final Directory shorebird = getRoot().childDirectory('shorebird');
     final Directory directory = shorebird.childDirectory(name);
+    final FileSystemEntityType expected = managedApple && shorebirdArtifactResolver.pins.signedIos
+        ? FileSystemEntityType.link
+        : FileSystemEntityType.directory;
     if (_fileSystem.typeSync(shorebird.path, followLinks: false) !=
             FileSystemEntityType.directory ||
-        _fileSystem.typeSync(directory.path, followLinks: false) !=
-            FileSystemEntityType.directory) {
+        _fileSystem.typeSync(directory.path, followLinks: false) != expected) {
       throwToolExit('Managed Flutter cache $name is unavailable. Repair the installed SDK.');
     }
     if (managedApple) {
