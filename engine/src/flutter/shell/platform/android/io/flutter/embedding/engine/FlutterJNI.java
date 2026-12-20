@@ -434,7 +434,7 @@ public class FlutterJNI {
     FlutterJNI.displayWidth = width;
     FlutterJNI.displayHeight = height;
     FlutterJNI.displayDensity = density;
-    if (!FlutterJNI.loadLibraryCalled) {
+    if (!FlutterJNI.loadLibraryCalled || !isAttached()) {
       return;
     }
     nativeUpdateDisplayMetrics(nativeShellHolderId);
@@ -556,7 +556,8 @@ public class FlutterJNI {
    * a Java Native Interface (JNI).
    */
   public boolean isAttached() {
-    return nativeShellHolderId != null;
+    Long holderId = nativeShellHolderId;
+    return holderId != null && holderId != 0;
   }
 
   /**
@@ -571,7 +572,9 @@ public class FlutterJNI {
     ensureNotAttachedToNative();
     shellHolderLock.writeLock().lock();
     try {
-      nativeShellHolderId = performNativeAttach(this);
+      long holderId = performNativeAttach(this);
+      // Native returns zero on failure. FlutterEngine checks isAttached() after this call.
+      nativeShellHolderId = holderId == 0 ? null : holderId;
     } finally {
       shellHolderLock.writeLock().unlock();
     }
@@ -616,13 +619,20 @@ public class FlutterJNI {
             initialRoute,
             entrypointArgs,
             engineId);
+    return requireSpawnedJNI(spawnedJNI);
+  }
+
+  @VisibleForTesting
+  @NonNull
+  static FlutterJNI requireSpawnedJNI(@Nullable FlutterJNI spawnedJNI) {
     Preconditions.checkState(
-        spawnedJNI.nativeShellHolderId != null && spawnedJNI.nativeShellHolderId != 0,
+        spawnedJNI != null && spawnedJNI.isAttached(),
         "Failed to spawn new JNI connected shell from existing shell.");
 
     return spawnedJNI;
   }
 
+  @Nullable
   private native FlutterJNI nativeSpawn(
       long nativeSpawningShellId,
       @Nullable String entrypointFunctionName,
@@ -659,14 +669,14 @@ public class FlutterJNI {
   private native void nativeDestroy(long nativeShellHolderId);
 
   private void ensureNotAttachedToNative() {
-    if (nativeShellHolderId != null) {
+    if (isAttached()) {
       throw new RuntimeException(
           "Cannot execute operation because FlutterJNI is attached to native.");
     }
   }
 
   private void ensureAttachedToNative() {
-    if (nativeShellHolderId == null) {
+    if (!isAttached()) {
       throw new RuntimeException(
           "Cannot execute operation because FlutterJNI is not attached to native.");
     }
@@ -1898,7 +1908,7 @@ public class FlutterJNI {
 
   /** Whether the SurfaceControl swapchain required for hcpp is enabled and active. */
   public boolean IsSurfaceControlEnabled() {
-    return nativeIsSurfaceControlEnabled(nativeShellHolderId);
+    return isAttached() && nativeIsSurfaceControlEnabled(nativeShellHolderId);
   }
 
   private native boolean nativeIsSurfaceControlEnabled(long nativeShellHolderId);

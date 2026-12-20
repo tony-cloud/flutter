@@ -8,7 +8,10 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -51,6 +54,43 @@ import io.flutter.plugin.platform.PlatformViewsController;
 @RunWith(AndroidJUnit4.class)
 @TargetApi(API_LEVELS.API_24) // LocaleList and scriptCode are API 24+.
 public class FlutterJNITest {
+  @Test
+  public void rejectedAttachLeavesJniDetachedAndAllowsRetry() {
+    FlutterJNI jni = spy(new FlutterJNI());
+    doReturn(0L, 1L).when(jni).performNativeAttach(jni);
+
+    jni.attachToNative();
+
+    assertFalse(jni.isAttached());
+    jni.dispatchEmptyPlatformMessage("test", 1);
+    jni.dispatchPlatformMessage("test", ByteBuffer.allocateDirect(1), 1, 2);
+    assertFalse(jni.IsSurfaceControlEnabled());
+    assertThrows(RuntimeException.class, jni::detachFromNativeAndReleaseResources);
+    assertThrows(RuntimeException.class, () -> jni.spawn(null, null, null, null, 2L));
+
+    jni.attachToNative();
+    assertTrue(jni.isAttached());
+    assertThrows(RuntimeException.class, jni::attachToNative);
+  }
+
+  @Test
+  public void spawnRequiresAnAttachedJni() throws Exception {
+    assertThrows(IllegalStateException.class, () -> FlutterJNI.requireSpawnedJNI(null));
+    FlutterJNI jni = new FlutterJNI();
+    assertThrows(IllegalStateException.class, () -> FlutterJNI.requireSpawnedJNI(jni));
+
+    // Native spawn writes the boxed holder directly into the Java field.
+    java.lang.reflect.Field holder = FlutterJNI.class.getDeclaredField("nativeShellHolderId");
+    holder.setAccessible(true);
+    holder.set(jni, 0L);
+    assertFalse(jni.isAttached());
+    assertThrows(IllegalStateException.class, () -> FlutterJNI.requireSpawnedJNI(jni));
+    assertThrows(RuntimeException.class, jni::detachFromNativeAndReleaseResources);
+
+    holder.set(jni, 1L);
+    assertSame(jni, FlutterJNI.requireSpawnedJNI(jni));
+  }
+
     @Test
     public void shorebirdAssetPreservesExactBytes() throws Exception {
         Context context = mock(Context.class);

@@ -2,6 +2,8 @@ package test.io.flutter.embedding.engine;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyInt;
@@ -11,6 +13,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -28,6 +31,7 @@ import io.flutter.embedding.engine.FlutterEngine;
 import io.flutter.embedding.engine.FlutterEngine.EngineLifecycleListener;
 import io.flutter.embedding.engine.FlutterEngineGroup;
 import io.flutter.embedding.engine.FlutterJNI;
+import io.flutter.embedding.engine.deferredcomponents.DeferredComponentManager;
 import io.flutter.embedding.engine.loader.FlutterLoader;
 import io.flutter.embedding.engine.plugins.FlutterPlugin;
 import io.flutter.embedding.engine.plugins.PluginRegistry;
@@ -86,6 +90,37 @@ public class FlutterEngineTest {
     // Make sure to not forget to remove the mock exception in the generated plugin registration
     // mock, or everything subsequent will break.
     GeneratedPluginRegistrant.pluginRegistrationException = null;
+  }
+
+  @Test
+  public void itReportsRejectedNativeAttachBeforeRegisteringPlugins() {
+    DeferredComponentManager manager = mock(DeferredComponentManager.class);
+    FlutterInjector.reset();
+    FlutterInjector.setInstance(
+        new FlutterInjector.Builder().setDeferredComponentManager(manager).build());
+    try {
+      FlutterLoader loader = mock(FlutterLoader.class);
+      FlutterEngine existing = new FlutterEngine(ctx, loader, flutterJNI);
+      when(loader.automaticallyRegisterPlugins()).thenReturn(true);
+      FlutterJNI rejected = spy(new FlutterJNI());
+      doReturn(0L).when(rejected).performNativeAttach(rejected);
+
+      RuntimeException failure =
+          assertThrows(RuntimeException.class, () -> new FlutterEngine(ctx, loader, rejected));
+      assertEquals(
+          "FlutterEngine failed to attach to its native Object reference.", failure.getMessage());
+      assertEquals(existing, FlutterEngine.engineForId(1));
+      assertNull(FlutterEngine.engineForId(2));
+      verify(rejected, never()).addEngineLifecycleListener(any());
+      verify(rejected, never()).setPlatformMessageHandler(any());
+      verify(manager, never()).setJNI(rejected);
+      verify(manager).setDeferredComponentChannel(existing.getDeferredComponentChannel());
+      verify(manager, times(1)).setDeferredComponentChannel(any());
+      assertTrue(GeneratedPluginRegistrant.getRegisteredEngines().isEmpty());
+      existing.destroy();
+    } finally {
+      FlutterInjector.reset();
+    }
   }
 
   @Test

@@ -352,6 +352,21 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
     this.flutterJNI = flutterJNI;
 
     this.dartExecutor = new DartExecutor(flutterJNI, assetManager, engineId);
+
+    if (flutterLoader == null) {
+      flutterLoader = injector.flutterLoader();
+    }
+
+    if (!flutterJNI.isAttached()) {
+      flutterLoader.startInitialization(context.getApplicationContext());
+      flutterLoader.ensureInitializationComplete(context, dartVmArgs);
+    }
+
+    // DartExecutor checks for an already running, spawned engine in its constructor.
+    // Attach before registering callbacks or redirecting shared deferred component requests.
+    if (!flutterJNI.isAttached()) {
+      attachToJni();
+    }
     this.dartExecutor.onAttachedToJNI();
 
     DeferredComponentManager deferredComponentManager =
@@ -380,15 +395,6 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
 
     this.localizationPlugin = new LocalizationPlugin(context, localizationChannel);
 
-    if (flutterLoader == null) {
-      flutterLoader = injector.flutterLoader();
-    }
-
-    if (!flutterJNI.isAttached()) {
-      flutterLoader.startInitialization(context.getApplicationContext());
-      flutterLoader.ensureInitializationComplete(context, dartVmArgs);
-    }
-
     PlatformViewsController2 platformViewsController2 = new PlatformViewsController2();
     platformViewsController2.setRegistry(platformViewsController.getRegistry());
     platformViewsController2.setFlutterJNI(flutterJNI);
@@ -401,13 +407,6 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
     flutterJNI.setLocalizationPlugin(localizationPlugin);
     flutterJNI.setDeferredComponentManager(injector.deferredComponentManager());
     flutterJNI.setSettingsChannel(settingsChannel);
-
-    // It should typically be a fresh, unattached JNI. But on a spawned engine, the JNI instance
-    // is already attached to a native shell. In that case, the Java FlutterEngine is created around
-    // an existing shell.
-    if (!flutterJNI.isAttached()) {
-      attachToJni();
-    }
 
     this.renderer = new FlutterRenderer(flutterJNI);
     this.platformViewsController = platformViewsController;
@@ -439,6 +438,7 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
     flutterJNI.attachToNative();
 
     if (!isAttachedToJni()) {
+      idToEngine.remove(engineId);
       throw new RuntimeException("FlutterEngine failed to attach to its native Object reference.");
     }
   }
