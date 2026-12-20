@@ -294,6 +294,21 @@ abstract class UnpackIOS extends UnpackDarwin {
       sdkRoot,
       environment.fileSystem,
     );
+    final Directory source = environment.fileSystem.directory(
+      environment.artifacts.getArtifactPath(
+        Artifact.flutterFramework,
+        platform: TargetPlatform.ios,
+        mode: buildMode,
+        environmentType: environmentType,
+      ),
+    );
+    final Directory framework = environment.outputDir.childDirectory(
+      FlutterDarwinPlatform.ios.frameworkName,
+    );
+    final bool readOnlySource = source.existsSync() && source.statSync().mode & 0x80 == 0;
+    if (readOnlySource) {
+      await _removePreviousFramework(environment, source, framework);
+    }
     await copyFramework(
       environment,
       environmentType: environmentType,
@@ -301,11 +316,19 @@ abstract class UnpackIOS extends UnpackDarwin {
       targetPlatform: TargetPlatform.ios,
       buildMode: buildMode,
     );
+    // Apple openrsync can ignore --chmod. Only change the fresh copy, before lipo and codesign.
+    if (readOnlySource) {
+      await _makeWritable(environment, <String>[
+        '/bin/chmod',
+        '-R',
+        '-P',
+        'u+w',
+        framework.absolute.path,
+      ]);
+    }
     await _copyFrameworkDysm(environment, sdkRoot: sdkRoot, environmentType: environmentType);
 
-    final File frameworkBinary = environment.outputDir
-        .childDirectory(FlutterDarwinPlatform.ios.frameworkName)
-        .childFile(FlutterDarwinPlatform.ios.binaryName);
+    final File frameworkBinary = framework.childFile(FlutterDarwinPlatform.ios.binaryName);
     final String frameworkBinaryPath = frameworkBinary.path;
     if (!frameworkBinary.existsSync()) {
       throw Exception('Binary $frameworkBinaryPath does not exist, cannot thin');
@@ -313,6 +336,53 @@ abstract class UnpackIOS extends UnpackDarwin {
     await thinFramework(environment, frameworkBinaryPath, archs);
 
     await _signFramework(environment, frameworkBinary, buildMode);
+  }
+
+  Future<void> _removePreviousFramework(
+    Environment environment,
+    Directory source,
+    Directory framework,
+  ) async {
+    final FileSystem fs = environment.fileSystem;
+    final FileSystemEntityType type = fs.typeSync(framework.path, followLinks: false);
+    if (type != FileSystemEntityType.notFound && type != FileSystemEntityType.directory) {
+      throw Exception('Expected a directory at ${framework.path}');
+    }
+    final String input = source.resolveSymbolicLinksSync();
+    final String output = fs.path.join(
+      framework.parent.resolveSymbolicLinksSync(),
+      framework.basename,
+    );
+    if (fs.path.equals(input, output) ||
+        fs.path.isWithin(input, output) ||
+        fs.path.isWithin(output, input)) {
+      throw Exception('Flutter framework output overlaps the SDK framework: $output');
+    }
+
+    if (type == FileSystemEntityType.notFound) {
+      return;
+    }
+    // Only directories need write access to unlink old files, which may be hard links.
+    await _makeWritable(environment, <String>[
+      '/usr/bin/find',
+      '-P',
+      output,
+      '-type',
+      'd',
+      '-exec',
+      '/bin/chmod',
+      'u+w',
+      '{}',
+      '+',
+    ]);
+    framework.deleteSync(recursive: true);
+  }
+
+  Future<void> _makeWritable(Environment environment, List<String> command) async {
+    final ProcessResult result = await environment.processManager.run(command);
+    if (result.exitCode != 0) {
+      throw Exception('Failed to make the copied Flutter.framework writable: ${result.stderr}');
+    }
   }
 
   Future<void> _copyFrameworkDysm(

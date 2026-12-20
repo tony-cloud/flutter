@@ -370,7 +370,7 @@ shorebird_bootstrap_verify_signed_ios() {
         unpack("Z*", substr($buffer, 88, 1024)) eq $mount or die "Invalid launcher mount\n";
   ' -- "$mount" "$root" "$launcher" || return 1
   requirement='anchor apple generic and identifier "org.open-shorebird.signed-ios-cli" and certificate leaf[subject.OU] = "43FN6K7B4C" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf = H"'"$identity"'"'
-  /usr/bin/env -i LC_ALL=C /usr/bin/codesign --verify --strict -R "$requirement" "$launcher" || return 1
+  /usr/bin/env -i LC_ALL=C /usr/bin/codesign --verify --strict -R "=$requirement" "$launcher" || return 1
   /usr/bin/env -i LC_ALL=C "$launcher" --verify-install "$root"
 }
 

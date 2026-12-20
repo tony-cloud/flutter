@@ -18,7 +18,6 @@ import 'package:flutter_tools/src/build_system/targets/ios.dart';
 import 'package:flutter_tools/src/globals.dart' as globals;
 import 'package:flutter_tools/src/ios/xcodeproj.dart';
 import 'package:flutter_tools/src/project.dart';
-import 'package:flutter_tools/src/reporting/reporting.dart';
 import 'package:test/fake.dart';
 import 'package:unified_analytics/unified_analytics.dart';
 
@@ -920,7 +919,6 @@ flavors:
     late FakeCommand adHocCodesignCommand;
 
     setUp(() {
-      final FileSystem fileSystem = MemoryFileSystem.test();
       outputDir = fileSystem.directory('output');
       binary = outputDir.childDirectory('Flutter.framework').childFile('Flutter');
 
@@ -980,6 +978,58 @@ flavors:
       adHocCodesignCommand = FakeCommand(
         command: <String>['codesign', '--force', '--sign', '-', '--timestamp=none', binary.path],
       );
+    });
+
+    testWithoutContext('replaces an immutable framework before thinning and signing', () async {
+      final Directory source = fileSystem.directory(
+        copyPhysicalFrameworkCommand.command[6].toString(),
+      )..createSync();
+      final File input = source.childFile('Flutter')..writeAsStringSync('original');
+      final Directory framework = binary.parent;
+      final File signature = framework.childDirectory('_CodeSignature').childFile('CodeResources')
+        ..createSync(recursive: true);
+      framework.childLink('old').createSync(source.absolute.path);
+      final environment = Environment.test(
+        fileSystem.currentDirectory,
+        processManager: processManager,
+        artifacts: artifacts,
+        logger: logger,
+        fileSystem: fileSystem,
+        outputDir: outputDir,
+        defines: <String, String>{kIosArchs: 'arm64', kSdkRoot: 'path/to/iPhoneOS.sdk'},
+      );
+      processManager.addCommands(<FakeCommand>[
+        FakeCommand(
+          command: <String>[
+            '/usr/bin/find',
+            '-P',
+            framework.absolute.path,
+            '-type',
+            'd',
+            '-exec',
+            '/bin/chmod',
+            'u+w',
+            '{}',
+            '+',
+          ],
+        ),
+        FakeCommand(
+          command: copyPhysicalFrameworkCommand.command,
+          onRun: (_) {
+            expect(signature.existsSync(), isFalse);
+            expect(framework.existsSync(), isFalse);
+            binary.createSync(recursive: true);
+          },
+        ),
+        FakeCommand(command: <String>['/bin/chmod', '-R', '-P', 'u+w', framework.absolute.path]),
+        lipoCommandNonFatResult,
+        lipoVerifyArm64Command,
+        xattrCommand,
+        adHocCodesignCommand,
+      ]);
+      await const DebugUnpackIOS().build(environment);
+      expect(input.readAsStringSync(), 'original');
+      expect(processManager, hasNoRemainingExpectations);
     });
 
     testWithoutContext('iphonesimulator', () async {

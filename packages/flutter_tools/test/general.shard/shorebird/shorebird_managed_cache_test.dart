@@ -689,7 +689,7 @@ define_singleton_method(:system) do |*command|
     Kernel.system('/usr/bin/env', '-i', 'LC_ALL=C', *command, unsetenv_others: true)
   when '/usr/bin/codesign'
     raise 'bad signature check' unless command[1, 3] == ['--verify', '--strict', '-R'] &&
-      command[4].include?('identifier "org.open-shorebird.signed-ios-cli"') &&
+      command[4].start_with?('=anchor apple generic and identifier "org.open-shorebird.signed-ios-cli"') &&
       command[4].end_with?('certificate leaf = H"' + 'B'*40 + '"') && command[5] == cli
     puts 'signature'
     ARGV[1] != 'signature'

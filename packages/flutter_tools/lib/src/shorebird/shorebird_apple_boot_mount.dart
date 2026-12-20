@@ -233,7 +233,7 @@ bool shorebirdSignedIosValid(Directory installation, Iterable<String> protectedP
         '--verify',
         '--strict',
         '-R',
-        _signedIosRequirement,
+        '=$_signedIosRequirement',
         cli,
       ]);
       if (signature.exitCode != 0) {

@@ -93,7 +93,7 @@ def shorebird_signed_ios_valid?(identity, root, framework)
                 'certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf = H"' + identity + '"'
   opened = File.open(cli, 'rb')
   return false unless system('/usr/bin/env', '-i', 'LC_ALL=C', '/usr/bin/codesign', '--verify', '--strict',
-                             '-R', requirement, cli, unsetenv_others: true)
+                             '-R', '=' + requirement, cli, unsetenv_others: true)
   return false unless File.identical?(opened, cli) &&
                       system('/usr/bin/env', '-i', 'LC_ALL=C', cli, '--verify-install', root, framework,
                              unsetenv_others: true)
