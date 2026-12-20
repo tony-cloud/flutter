@@ -11,6 +11,7 @@ import 'package:file/file.dart';
 import 'package:file/local.dart';
 import 'package:file/memory.dart';
 import 'package:flutter_tools/src/artifacts.dart';
+import 'package:flutter_tools/src/base/io.dart' show ProcessException;
 import 'package:flutter_tools/src/build_info.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_build_manifest.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_deployment_trust.dart';
@@ -554,31 +555,70 @@ void main() {
       return path;
     }
 
-    test('Android binds the libflutter.so of every engine jar Gradle resolved', () {
-      final Uint8List other = armEngineFixture();
+    test('Android signs the exact stripped ELF32 and ELF64 load segments', () async {
+      // Include the ELF header in PT_LOAD, as in the release engine.
+      final Uint8List raw64 = _elf64Fixture(machine: 0xb7);
+      _put64(raw64, 0x48, 0);
+      _put64(raw64, 0x60, 0x180);
+      _put64(raw64, 0x68, 0x180);
+      _put64(raw64, 0x28, 0x380);
+      _put16(raw64, 0x3a, 64);
+      _put16(raw64, 0x3c, 2);
+      _put16(raw64, 0x3e, 1);
+      final Uint8List raw32 = armEngineFixture();
+      _put32(raw32, 0x38, 0);
+      _put32(raw32, 0x44, 0x180);
+      _put32(raw32, 0x48, 0x180);
+      _put32(raw32, 0x20, 0x180);
+      _put16(raw32, 0x2e, 40);
+      _put16(raw32, 0x30, 2);
+      _put16(raw32, 0x32, 1);
+      final stripped64 = Uint8List.fromList(raw64)
+        ..fillRange(40, 48, 0)
+        ..fillRange(60, 64, 0);
+      final stripped32 = Uint8List.fromList(raw32)
+        ..fillRange(32, 36, 0)
+        ..fillRange(48, 52, 0);
+      expect(measureShorebirdModuleImage(raw64), isNot(measureShorebirdModuleImage(stripped64)));
+      expect(measureShorebirdModuleImage(raw32), isNot(measureShorebirdModuleImage(stripped32)));
       final String arm64 = writeJar('arm64_v8a_release', <String, List<int>>{
-        'lib/arm64-v8a/libflutter.so': _elf64Fixture(machine: 0xb7),
+        'lib/arm64-v8a/libflutter.so': raw64,
         'META-INF/MANIFEST.MF': utf8.encode('Manifest-Version: 1.0\n'),
       });
       final String arm = writeJar('armeabi_v7a_release', <String, List<int>>{
-        'lib/armeabi-v7a/libflutter.so': other,
+        'lib/armeabi-v7a/libflutter.so': raw32,
       });
-      update(
-        env(<String, String>{
-          kShorebirdAndroidSigningCertEnvVar: 'ab' * 32,
-          kShorebirdAndroidEngineJarsEnvVar: jsonEncode(<String>[arm64, arm]),
-        }),
-        TargetPlatform.android,
+      await withEngineStrip(
+        fs,
+        () => update(
+          env(<String, String>{
+            kShorebirdAndroidSigningCertEnvVar: 'ab' * 32,
+            kShorebirdAndroidEngineStripEnvVar: fixtureStripPath,
+            kShorebirdAndroidEngineJarsEnvVar: jsonEncode(<String>[arm64, arm]),
+          }),
+          TargetPlatform.android,
+        ),
+        count: 2,
+        transform: (File input, File output) {
+          final Uint8List image = input.readAsBytesSync();
+          final is64 = image[4] == 2;
+          expect(image, is64 ? raw64 : raw32);
+          output.writeAsBytesSync(is64 ? stripped64 : stripped32);
+        },
       );
       final Map<String, Object?> manifest = manifestOf(
         fs.file('/shorebird.yaml').readAsStringSync(),
       );
       expect(manifest['modules'], <Object>[
-        <String, String>{'platform': 'android', 'arch': 'aarch64', 'measurement': _elfGolden},
+        <String, String>{
+          'platform': 'android',
+          'arch': 'aarch64',
+          'measurement': measureShorebirdModuleImage(stripped64),
+        },
         <String, String>{
           'platform': 'android',
           'arch': 'arm',
-          'measurement': measureShorebirdModuleImage(other),
+          'measurement': measureShorebirdModuleImage(stripped32),
         },
       ]);
       expect(
@@ -587,7 +627,83 @@ void main() {
       );
     });
 
-    test('Android refuses to sign without a measurable engine library for each jar', () {
+    test('Android refuses missing, relative, or renamed strip tools', () {
+      final String jar = writeJar('arm64', <String, List<int>>{
+        'lib/arm64-v8a/libflutter.so': _elf64Fixture(machine: 0xb7),
+      });
+      fs.file('/llvm-objcopy').createSync();
+      fs.file('llvm-strip').createSync();
+      for (final path in <String?>[
+        null,
+        '',
+        'llvm-strip',
+        '/llvm-objcopy',
+        '/missing/llvm-strip',
+      ]) {
+        expect(
+          () =>
+              shorebirdAndroidEngineModuleMeasurements(jsonEncode(<String>[jar]), fs, strip: path),
+          refusedWith(kShorebirdAndroidEngineStripEnvVar),
+        );
+      }
+    });
+
+    test('Android refuses failed strip and malformed or substituted engine output', () async {
+      final Uint8List raw = _elf64Fixture(machine: 0xb7);
+      // Put a writable segment after both measured segments.
+      _put64(raw, 0x40 + 56 + 8, 0x380);
+      final String jar = writeJar('arm64', <String, List<int>>{'lib/arm64-v8a/libflutter.so': raw});
+      Future<void> refused(void Function(File, File) transform, {int exitCode = 0}) =>
+          withEngineStrip(
+            fs,
+            () {
+              expect(
+                () => update(
+                  env(<String, String>{
+                    kShorebirdAndroidEngineJarsEnvVar: jsonEncode(<String>[jar]),
+                    kShorebirdAndroidEngineStripEnvVar: fixtureStripPath,
+                  }),
+                  TargetPlatform.android,
+                ),
+                throwsFormatException,
+              );
+              expect(
+                fs.file('/shorebird.yaml').readAsStringSync(),
+                isNot(contains(kShorebirdBuildManifestKey)),
+              );
+            },
+            transform: transform,
+            exitCode: exitCode,
+          );
+
+      await refused((File input, File output) => input.copySync(output.path), exitCode: 1);
+      await refused(
+        (File input, File output) => throw const ProcessException(fixtureStripPath, <String>[]),
+      );
+      await refused((File input, File output) {});
+      await refused((File input, File output) => fs.link(output.path).createSync(input.path));
+      await refused((File input, File output) => output.writeAsBytesSync(<int>[0x7f]));
+      await refused((File input, File output) => output.writeAsBytesSync(_elf64Fixture()));
+      await refused(
+        (File input, File output) =>
+            output.writeAsBytesSync(input.readAsBytesSync().sublist(0, 0x301)),
+      );
+      await refused(
+        (File input, File output) =>
+            output.writeAsBytesSync(input.readAsBytesSync().sublist(0, 0x380)),
+      );
+      // ELF identity outside PT_LOAD, fields next to the strip exceptions,
+      // program flags, and both non-writable load segments.
+      for (final offset in <int>[7, 39, 48, 59, 0x44, 0x100, 0x31f]) {
+        await refused((File input, File output) {
+          final Uint8List bytes = input.readAsBytesSync();
+          bytes[offset] ^= 1;
+          output.writeAsBytesSync(bytes);
+        });
+      }
+    });
+
+    test('Android refuses to sign without a measurable engine library for each jar', () async {
       final String good = writeJar('arm64_v8a_release', <String, List<int>>{
         'lib/arm64-v8a/libflutter.so': _elf64Fixture(machine: 0xb7),
       });
@@ -597,42 +713,47 @@ void main() {
             .writeAsStringSync('app_id: app\nbase_url: https://updates.example.com\n');
         expect(
           () => update(
-            env(<String, String>{kShorebirdAndroidEngineJarsEnvVar: ?jars}),
+            env(<String, String>{
+              kShorebirdAndroidEngineJarsEnvVar: ?jars,
+              kShorebirdAndroidEngineStripEnvVar: fixtureStripPath,
+            }),
             TargetPlatform.android,
           ),
           refusedWith(reason),
         );
       }
 
-      refused(null, kShorebirdAndroidEngineJarsEnvVar);
-      refused('', kShorebirdAndroidEngineJarsEnvVar);
-      refused('/a.jar', 'JSON array');
-      refused('[]', 'non-empty JSON array');
-      refused('[1]', 'non-empty JSON array');
-      refused(jsonEncode(<String>['/missing.jar']), 'missing');
-      refused(
-        jsonEncode(<String>[
-          writeJar('empty', <String, List<int>>{
-            'classes.jar': <int>[1],
-          }),
-        ]),
-        'exactly one lib/<abi>/libflutter.so',
-      );
-      refused(
-        jsonEncode(<String>[
-          writeJar('mips', <String, List<int>>{'lib/mips/libflutter.so': _elf64Fixture()}),
-        ]),
-        'unsupported ABI mips',
-      );
-      refused(jsonEncode(<String>[good, good]), 'Two engine jars');
-      refused(
-        jsonEncode(<String>[
-          writeJar('not_elf', <String, List<int>>{
-            'lib/arm64-v8a/libflutter.so': utf8.encode('not an ELF'),
-          }),
-        ]),
-        'Unsupported android engine header',
-      );
+      await withEngineStrip(fs, () {
+        refused(null, kShorebirdAndroidEngineJarsEnvVar);
+        refused('', kShorebirdAndroidEngineJarsEnvVar);
+        refused('/a.jar', 'JSON array');
+        refused('[]', 'non-empty JSON array');
+        refused('[1]', 'non-empty JSON array');
+        refused(jsonEncode(<String>['/missing.jar']), 'missing');
+        refused(
+          jsonEncode(<String>[
+            writeJar('empty', <String, List<int>>{
+              'classes.jar': <int>[1],
+            }),
+          ]),
+          'exactly one lib/<abi>/libflutter.so',
+        );
+        refused(
+          jsonEncode(<String>[
+            writeJar('mips', <String, List<int>>{'lib/mips/libflutter.so': _elf64Fixture()}),
+          ]),
+          'unsupported ABI mips',
+        );
+        refused(jsonEncode(<String>[good, good]), 'Two engine jars');
+        refused(
+          jsonEncode(<String>[
+            writeJar('not_elf', <String, List<int>>{
+              'lib/arm64-v8a/libflutter.so': utf8.encode('not an ELF'),
+            }),
+          ]),
+          'Unsupported android engine header',
+        );
+      });
     });
 
     test('macOS measures the one slice of a single-architecture local engine', () {

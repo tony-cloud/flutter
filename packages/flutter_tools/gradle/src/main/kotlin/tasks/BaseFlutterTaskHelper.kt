@@ -118,7 +118,7 @@ object BaseFlutterTaskHelper {
                 args("--shorebird-trace-file=$it")
             }
             baseFlutterTask.shorebirdEngineJars?.let {
-                environment(ShorebirdEngineJars.environment(it.files))
+                environment(ShorebirdEngineJars.environment(it.files, baseFlutterTask.shorebirdEngineStrip?.orNull?.asFile))
             }
             args("-dTargetFile=${baseFlutterTask.targetPath}")
             args("-dTargetPlatform=android")

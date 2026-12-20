@@ -5,6 +5,77 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:file/file.dart';
+import 'package:flutter_tools/src/base/context.dart';
+import 'package:flutter_tools/src/base/io.dart';
+import 'package:process/process.dart';
+import 'package:test/fake.dart';
+import 'package:test/test.dart';
+
+const fixtureStripPath = '/NDK & tools/llvm-strip';
+
+/// Runs the real signing path against a simulated NDK symlink and process.
+Future<T> withEngineStrip<T>(
+  FileSystem fs,
+  T Function() body, {
+  void Function(File input, File output)? transform,
+  int exitCode = 0,
+  int count = 1,
+}) async {
+  if (!fs.file(fixtureStripPath).existsSync()) {
+    final File target = fs.file('/NDK & tools/llvm-objcopy')..createSync(recursive: true);
+    fs.link(fixtureStripPath).createSync(target.path);
+  }
+  final strip = _EngineStrip(fs, transform, exitCode);
+  final T result = await context.run<T>(
+    body: body,
+    overrides: <Type, Generator>{ProcessManager: () => strip},
+  );
+  expect(strip.workDirectories, hasLength(count));
+  for (final String dir in strip.workDirectories) {
+    expect(fs.directory(dir).existsSync(), isFalse);
+  }
+  return result;
+}
+
+class _EngineStrip extends Fake implements ProcessManager {
+  _EngineStrip(this.fs, this.transform, this.exitCode);
+
+  final FileSystem fs;
+  final void Function(File input, File output)? transform;
+  final int exitCode;
+  final workDirectories = <String>[];
+
+  @override
+  ProcessResult runSync(
+    List<dynamic> command, {
+    String? workingDirectory,
+    Map<String, String>? environment,
+    bool includeParentEnvironment = true,
+    bool runInShell = false,
+    Encoding? stdoutEncoding,
+    Encoding? stderrEncoding,
+  }) {
+    expect(command.take(3), <String>[fixtureStripPath, '--strip-unneeded', '-o']);
+    expect(command, hasLength(5));
+    expect(includeParentEnvironment, isFalse);
+    expect(runInShell, isFalse);
+    final File output = fs.file(command[3]);
+    final File input = fs.file(command[4]);
+    expect(output.parent.path, input.parent.path);
+    expect(output.existsSync(), isFalse);
+    expect(input.existsSync(), isTrue);
+    expect(environment!.keys, everyElement(isIn(<String>['SystemRoot', 'TMPDIR', 'TEMP', 'TMP'])));
+    workDirectories.add(input.parent.path);
+    if (transform != null) {
+      transform!(input, output);
+    } else {
+      input.copySync(output.path);
+    }
+    return ProcessResult(1, exitCode, '', '');
+  }
+}
+
 /// A little-endian ARM ELF32 shared object with a read/execute load segment.
 Uint8List armEngineFixture({int salt = 0}) {
   final binary = Uint8List(0x200)..setRange(0, 7, <int>[0x7f, 0x45, 0x4c, 0x46, 1, 1, 1]);

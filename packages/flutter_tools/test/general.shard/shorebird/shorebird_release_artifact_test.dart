@@ -416,19 +416,24 @@ void main() {
   group('Android app bundle', () {
     late Map<String, List<int>> aab;
 
-    setUp(() {
+    setUp(() async {
       final String arm64 = zip('/gradle/arm64_v8a_release.jar', <String, List<int>>{
         'lib/arm64-v8a/libflutter.so': _elf(0xb7),
       });
       final String arm = zip('/gradle/armeabi_v7a_release.jar', <String, List<int>>{
         'lib/armeabi-v7a/libflutter.so': armEngineFixture(salt: 5),
       });
-      final String yaml = signedYaml(
-        TargetPlatform.android,
-        extra: <String, String>{
-          kShorebirdAndroidSigningCertEnvVar: 'a' * 64,
-          kShorebirdAndroidEngineJarsEnvVar: jsonEncode(<String>[arm64, arm]),
-        },
+      final String yaml = await withEngineStrip(
+        fs,
+        () => signedYaml(
+          TargetPlatform.android,
+          extra: <String, String>{
+            kShorebirdAndroidSigningCertEnvVar: 'a' * 64,
+            kShorebirdAndroidEngineStripEnvVar: fixtureStripPath,
+            kShorebirdAndroidEngineJarsEnvVar: jsonEncode(<String>[arm64, arm]),
+          },
+        ),
+        count: 2,
       );
       aab = <String, List<int>>{
         'base/assets/flutter_assets/shorebird.yaml': utf8.encode(yaml),
@@ -672,7 +677,7 @@ void main() {
 
   testUsingContext(
     'protocol 3 reports only the baseline and policy from the verified snapshot',
-    () {
+    () async {
       const original = '/out/Host.apk';
       const app = '00000000-0000-4000-8000-000000000001';
       const version = '1.0.0+1';
@@ -712,15 +717,19 @@ void main() {
           }),
         ),
       );
-      final String yaml = signedYaml(
-        TargetPlatform.android,
-        appId: app,
-        extra: <String, String>{
-          kShorebirdSelectionProtocolEnvVar: '3',
-          kShorebirdNativeSelectionManifest: input,
-          kShorebirdAndroidEngineJarsEnvVar: jsonEncode(<String>[engineJar]),
-          kShorebirdAndroidSigningCertEnvVar: 'a' * 64,
-        },
+      final String yaml = await withEngineStrip(
+        fs,
+        () => signedYaml(
+          TargetPlatform.android,
+          appId: app,
+          extra: <String, String>{
+            kShorebirdSelectionProtocolEnvVar: '3',
+            kShorebirdNativeSelectionManifest: input,
+            kShorebirdAndroidEngineStripEnvVar: fixtureStripPath,
+            kShorebirdAndroidEngineJarsEnvVar: jsonEncode(<String>[engineJar]),
+            kShorebirdAndroidSigningCertEnvVar: 'a' * 64,
+          },
+        ),
       );
       void replaceOriginal(List<int> image) => zip(original, <String, List<int>>{
         yamlPath: utf8.encode(yaml),
@@ -833,17 +842,21 @@ void main() {
 
     testUsingContext(
       'passes shell-sensitive staged APK names directly to java.exe',
-      () {
+      () async {
         final Uint8List engine = _elf(0xb7);
         final String engineJar = zip('/test-engine.jar', <String, List<int>>{
           'lib/arm64-v8a/libflutter.so': engine,
         });
-        final String policy = signedYaml(
-          TargetPlatform.android,
-          extra: <String, String>{
-            kShorebirdAndroidSigningCertEnvVar: digest,
-            kShorebirdAndroidEngineJarsEnvVar: jsonEncode(<String>[engineJar]),
-          },
+        final String policy = await withEngineStrip(
+          fs,
+          () => signedYaml(
+            TargetPlatform.android,
+            extra: <String, String>{
+              kShorebirdAndroidSigningCertEnvVar: digest,
+              kShorebirdAndroidEngineStripEnvVar: fixtureStripPath,
+              kShorebirdAndroidEngineJarsEnvVar: jsonEncode(<String>[engineJar]),
+            },
+          ),
         );
         zip(original, <String, List<int>>{
           'assets/flutter_assets/shorebird.yaml': utf8.encode(policy),

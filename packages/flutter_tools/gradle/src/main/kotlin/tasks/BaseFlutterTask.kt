@@ -6,7 +6,10 @@ package com.flutter.gradle.tasks
 
 import org.gradle.api.DefaultTask
 import org.gradle.api.file.FileCollection
+import org.gradle.api.file.RegularFile
+import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputFile
 import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.Optional
@@ -128,6 +131,11 @@ open class BaseFlutterTask : DefaultTask() {
     @get:InputFiles
     @get:PathSensitive(PathSensitivity.NONE)
     var shorebirdEngineJars: FileCollection? = null
+
+    @get:Optional
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    var shorebirdEngineStrip: Provider<RegularFile>? = null
 
     // Shorebird-specific: a digest of SHOREBIRD_PUBLIC_KEY, which flutter
     // assemble writes into the generated shorebird.yaml, so the task reruns

@@ -31,11 +31,14 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart' show ArchiveFile, ZipDecoder;
+import 'package:collection/collection.dart' show ListEquality;
 import 'package:crypto/crypto.dart' show sha256;
 
 import '../artifacts.dart';
 import '../base/file_system.dart';
+import '../base/io.dart';
 import '../build_info.dart';
+import '../globals.dart' as globals;
 import 'shorebird_deployment_trust.dart';
 import 'shorebird_ed25519.dart';
 import 'shorebird_release_trust.dart';
@@ -78,8 +81,11 @@ const kShorebirdWindowsSigningCertEnvVar = 'SHOREBIRD_WINDOWS_SIGNING_CERT_SHA25
 /// (`io.flutter:<abi>_release`) that Gradle resolved for the variant being
 /// built, each carrying `lib/<abi>/libflutter.so`. The Flutter Gradle
 /// plugin sets it for hardened builds only (hardening P6, contract §12):
-/// these are the exact libraries the APK or app bundle packages.
+/// AGP strips these libraries before packaging them.
 const kShorebirdAndroidEngineJarsEnvVar = 'SHOREBIRD_ANDROID_ENGINE_JARS';
+
+/// Absolute path of the variant NDK's llvm-strip, including its symlink name.
+const kShorebirdAndroidEngineStripEnvVar = 'SHOREBIRD_ANDROID_ENGINE_STRIP';
 
 const kShorebirdBuildManifestKey = 'shorebird_build_manifest';
 const _kTokenPrefix = 'v2.';
@@ -147,7 +153,7 @@ class _Reader {
   final ByteData _data;
 
   void _check(int offset, int length) {
-    if (offset < 0 || length < 0 || offset + length > bytes.length) {
+    if (offset < 0 || length < 0 || length > bytes.length - offset) {
       throw const FormatException('Module image is truncated');
     }
   }
@@ -173,36 +179,81 @@ class _Reader {
   }
 }
 
-String _measureElf(Uint8List image) {
-  final r = _Reader(image);
-  if (image.length < 0x34 || image[5] != 1) {
-    throw const FormatException('Unsupported ELF image');
-  }
-  final bool is64 = switch (image[4]) {
-    1 => false,
-    2 => true,
-    _ => throw const FormatException('Unsupported ELF class'),
-  };
-  final int phoff = is64 ? r.u64(0x20) : r.u32(0x1c);
-  final int phentsize = r.u16(is64 ? 0x36 : 0x2a);
-  final int phnum = r.u16(is64 ? 0x38 : 0x2c);
-  if (phentsize != (is64 ? 56 : 32) || phnum == 0xffff) {
-    throw const FormatException('Unsupported ELF program headers');
-  }
-  final m = _Measurer(is64 ? 'elf64' : 'elf32');
-  for (var i = 0; i < phnum; i++) {
-    final int at = phoff + i * phentsize;
-    final int type = r.u32(at);
-    final int flags = is64 ? r.u32(at + 4) : r.u32(at + 24);
-    final int offset = is64 ? r.u64(at + 8) : r.u32(at + 4);
-    final int vaddr = is64 ? r.u64(at + 16) : r.u32(at + 8);
-    final int filesz = is64 ? r.u64(at + 32) : r.u32(at + 16);
-    // PT_LOAD without PF_W.
-    if (type == 1 && flags & 2 == 0 && filesz > 0) {
-      m.region(const <int>[], vaddr, r.slice(offset, filesz));
+typedef _ElfRegion = ({int offset, int address, int size});
+
+class _ElfImage extends _Reader {
+  _ElfImage(super.bytes, {bool validateAllLoads = false}) {
+    if (bytes.length < 0x34 || bytes[5] != 1) {
+      throw const FormatException('Unsupported ELF image');
+    }
+    is64 = switch (bytes[4]) {
+      1 => false,
+      2 => true,
+      _ => throw const FormatException('Unsupported ELF class'),
+    };
+    final int phoff = is64 ? u64(0x20) : u32(0x1c);
+    final int phentsize = u16(is64 ? 0x36 : 0x2a);
+    final int phnum = u16(is64 ? 0x38 : 0x2c);
+    if (phentsize != (is64 ? 56 : 32) || phnum == 0xffff) {
+      throw const FormatException('Unsupported ELF program headers');
+    }
+    programHeaders = slice(phoff, phentsize * phnum);
+    for (var i = 0; i < phnum; i++) {
+      final int at = phoff + i * phentsize;
+      // Only PT_LOAD segments contribute to the loaded image.
+      if (u32(at) != 1) {
+        continue;
+      }
+      final int flags = is64 ? u32(at + 4) : u32(at + 24);
+      final int offset = is64 ? u64(at + 8) : u32(at + 4);
+      final int vaddr = is64 ? u64(at + 16) : u32(at + 8);
+      final int filesz = is64 ? u64(at + 32) : u32(at + 16);
+      // Signing must reject truncated loads even if PF_W excludes their
+      // contents from the measurement.
+      if (validateAllLoads && filesz != 0) {
+        _check(offset, filesz);
+      }
+      if (flags & 2 == 0 && filesz > 0) {
+        regions.add((offset: offset, address: vaddr, size: filesz));
+      }
+    }
+    if (regions.isEmpty) {
+      throw const FormatException('Module has no measurable region');
     }
   }
-  return m.finish();
+
+  late final bool is64;
+  late final Uint8List programHeaders;
+  final regions = <_ElfRegion>[];
+
+  String measure() {
+    final m = _Measurer(is64 ? 'elf64' : 'elf32');
+    for (final _ElfRegion region in regions) {
+      m.region(const <int>[], region.address, slice(region.offset, region.size));
+    }
+    return m.finish();
+  }
+
+  void validateStripped(_ElfImage stripped) {
+    // Strip rewrites e_shoff, e_shnum and e_shstrndx. These exceptions apply
+    // only to the comparison. The measurement includes their final values.
+    const equal = ListEquality<int>();
+    final headerSize = is64 ? 64 : 52;
+    final shoff = is64 ? 40 : 32;
+    final flags = is64 ? 48 : 36;
+    if (!equal.equals(slice(0, shoff), stripped.slice(0, shoff)) ||
+        !equal.equals(slice(flags, 12), stripped.slice(flags, 12)) ||
+        !equal.equals(programHeaders, stripped.programHeaders)) {
+      throw const FormatException('llvm-strip changed the engine ELF or program headers');
+    }
+    for (final _ElfRegion region in regions) {
+      final int start = region.offset < headerSize ? headerSize : region.offset;
+      final int size = region.offset + region.size - start;
+      if (size > 0 && !equal.equals(slice(start, size), stripped.slice(start, size))) {
+        throw const FormatException('llvm-strip changed a non-writable engine PT_LOAD segment');
+      }
+    }
+  }
 }
 
 const _kMhMagic64 = 0xfeedfacf;
@@ -288,7 +339,7 @@ String measureShorebirdModuleImage(Uint8List image) {
       image[1] == 0x45 &&
       image[2] == 0x4c &&
       image[3] == 0x46) {
-    return _measureElf(image);
+    return _ElfImage(image).measure();
   }
   if (image.length >= 4 && _Reader(image).u32(0) == _kMhMagic64) {
     return _measureMachO(image).$2;
@@ -415,6 +466,7 @@ String shorebirdEngineHeaderArch(String platform, Uint8List image) {
       _ => null,
     };
   } else if (platform != 'windows' &&
+      image.length >= 20 &&
       r.u32(0) == 0x464c457f &&
       image[5] == 1 &&
       image[6] == 1 &&
@@ -452,12 +504,10 @@ String shorebirdDeploymentPlatform(TargetPlatform target) {
 
 final _kAndroidEngineLibrary = RegExp(r'^lib/([^/]+)/libflutter\.so$');
 
-/// The `libflutter.so` measurements of the Android engine jars listed in
-/// [jars] (the [kShorebirdAndroidEngineJarsEnvVar] value), one per ABI,
-/// sorted by arch. Every jar must carry exactly one engine library, and no
-/// ABI may appear twice.
-List<ShorebirdModuleMeasurement> shorebirdAndroidEngineModuleMeasurements(
+/// The same variant inputs feed the asset build key and the signed manifest.
+(List<File>, File) shorebirdAndroidEngineInputs(
   String? jars,
+  String? strip,
   FileSystem fileSystem,
 ) {
   if (jars == null || jars.trim().isEmpty) {
@@ -478,12 +528,70 @@ List<ShorebirdModuleMeasurement> shorebirdAndroidEngineModuleMeasurements(
       '$kShorebirdAndroidEngineJarsEnvVar must be a non-empty JSON array of paths',
     );
   }
-  final measurements = <String, String>{};
+  final files = <File>[];
   for (final String path in decoded.cast<String>()) {
     final File jar = fileSystem.file(path);
-    if (!jar.existsSync()) {
-      throw FormatException('Hardened build cannot measure the engine module: $path is missing');
+    if (!fileSystem.path.isAbsolute(path) || !jar.existsSync()) {
+      throw FormatException(
+        'Hardened build cannot measure the engine module: $path is missing or relative',
+      );
     }
+    files.add(jar);
+  }
+  // LLVM dispatches on argv[0]. Resolving this symlink can invoke llvm-objcopy.
+  if (strip == null ||
+      !fileSystem.path.isAbsolute(strip) ||
+      !const <String>{'llvm-strip', 'llvm-strip.exe'}.contains(fileSystem.path.basename(strip)) ||
+      !fileSystem.file(strip).existsSync()) {
+    throw const FormatException(
+      'A hardened Android build requires $kShorebirdAndroidEngineStripEnvVar '
+      'to point to the absolute path of the variant NDK llvm-strip',
+    );
+  }
+  return (files, fileSystem.file(strip));
+}
+
+Uint8List _stripAndroidEngine(File tool, Uint8List image, String abi) {
+  final FileSystem fs = tool.fileSystem;
+  final Directory temp = fs.systemTempDirectory.createTempSync('shorebird-engine-');
+  try {
+    final File input = temp.childFile('libflutter.so')..writeAsBytesSync(image);
+    final File output = temp.childFile('stripped.so');
+    final ProcessResult result = globals.processManager.runSync(
+      <String>[tool.path, '--strip-unneeded', '-o', output.path, input.path],
+      includeParentEnvironment: false,
+      environment: <String, String>{
+        if (globals.platform.isWindows) 'SystemRoot': ?globals.platform.environment['SystemRoot'],
+        'TMPDIR': temp.path,
+        'TEMP': temp.path,
+        'TMP': temp.path,
+      },
+    );
+    if (result.exitCode != 0) {
+      throw FormatException('llvm-strip failed for $abi (exit ${result.exitCode})');
+    }
+    if (fs.typeSync(output.path, followLinks: false) != FileSystemEntityType.file) {
+      throw FormatException('llvm-strip produced no regular output file for $abi');
+    }
+    return output.readAsBytesSync();
+  } on ProcessException {
+    throw FormatException('Could not run llvm-strip for $abi');
+  } finally {
+    temp.deleteSync(recursive: true);
+  }
+}
+
+/// Measures the engines after the same NDK strip step as AGP, sorted by arch.
+/// Each jar must carry exactly one library, and no ABI may appear twice.
+List<ShorebirdModuleMeasurement> shorebirdAndroidEngineModuleMeasurements(
+  String? jars,
+  FileSystem fileSystem, {
+  required String? strip,
+}) {
+  final (List<File> files, File tool) = shorebirdAndroidEngineInputs(jars, strip, fileSystem);
+  final measurements = <String, String>{};
+  for (final jar in files) {
+    final String path = jar.path;
     final decoder = ZipDecoder();
     final libraries = <ArchiveFile>[
       for (final ArchiveFile entry in decoder.decodeBytes(jar.readAsBytesSync()).files)
@@ -513,7 +621,14 @@ List<ShorebirdModuleMeasurement> shorebirdAndroidEngineModuleMeasurements(
     if (shorebirdEngineHeaderArch('android', image) != arch) {
       throw FormatException('$path carries an engine with the wrong ELF header for $abi');
     }
-    measurements[arch] = measureShorebirdModuleImage(image);
+    final raw = _ElfImage(image, validateAllLoads: true);
+    final Uint8List output = _stripAndroidEngine(tool, image, abi);
+    if (shorebirdEngineHeaderArch('android', output) != arch) {
+      throw FormatException('llvm-strip produced a wrong ELF header for $abi');
+    }
+    final stripped = _ElfImage(output, validateAllLoads: true);
+    raw.validateStripped(stripped);
+    measurements[arch] = stripped.measure();
   }
   return <ShorebirdModuleMeasurement>[
     for (final String arch in measurements.keys.toList()..sort())
@@ -630,6 +745,7 @@ List<ShorebirdModuleMeasurement> shorebirdEngineModuleMeasurements({
       return shorebirdAndroidEngineModuleMeasurements(
         environment[kShorebirdAndroidEngineJarsEnvVar],
         fileSystem,
+        strip: environment[kShorebirdAndroidEngineStripEnvVar],
       );
     case TargetPlatform.linux_riscv64:
     case TargetPlatform.fuchsia_arm64:

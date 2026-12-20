@@ -17,6 +17,7 @@ import 'package:yaml/yaml.dart';
 
 import '../../src/shorebird_native_selection.dart';
 import '../../src/shorebird_replacement.dart';
+import 'shorebird_engine_fixtures.dart';
 import 'shorebird_release_trust_fixtures.dart' as release_trust;
 
 void main() {
@@ -457,7 +458,7 @@ base_url: https://updates.example.com
       expect(explicit.containsKey('security_development_exceptions'), isFalse);
     });
 
-    test('hardened toolchain_id round-trips through YamlEditor and loadYaml', () {
+    test('hardened toolchain_id round-trips through YamlEditor and loadYaml', () async {
       final fs = MemoryFileSystem.test();
       fs.file('/shorebird.yaml')
         ..createSync()
@@ -491,21 +492,25 @@ base_url: https://updates.example.com
             '${base64.encode(<int>[0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20, ...List<int>.filled(32, 7)])}\n'
             '-----END PRIVATE KEY-----\n',
           );
-      updateShorebirdYaml(
-        '',
-        '/shorebird.yaml',
-        environment: hardenedEnv(<String, String>{
-          'SHOREBIRD_BUILD_MANIFEST_SIGNING_KEY': '/manifest.pem',
-          'SHOREBIRD_RELEASE_TRUST': '/release-trust.json',
-          'SHOREBIRD_RELEASE_ROOT': base64.encode(utf8.encode(release_trust.operatorRoot)),
-          kShorebirdAndroidSigningCertEnvVar: 'a' * 64,
-          kShorebirdAndroidEngineJarsEnvVar: jsonEncode(<String>['/arm64_v8a_release.jar']),
-        }),
-        fileSystem: fs,
-        targetPlatform: TargetPlatform.android,
-        buildMode: BuildMode.release,
-        artifacts: Artifacts.test(fileSystem: fs),
-        clock: () => DateTime.utc(2027),
+      await withEngineStrip(
+        fs,
+        () => updateShorebirdYaml(
+          '',
+          '/shorebird.yaml',
+          environment: hardenedEnv(<String, String>{
+            'SHOREBIRD_BUILD_MANIFEST_SIGNING_KEY': '/manifest.pem',
+            'SHOREBIRD_RELEASE_TRUST': '/release-trust.json',
+            'SHOREBIRD_RELEASE_ROOT': base64.encode(utf8.encode(release_trust.operatorRoot)),
+            kShorebirdAndroidSigningCertEnvVar: 'a' * 64,
+            kShorebirdAndroidEngineStripEnvVar: fixtureStripPath,
+            kShorebirdAndroidEngineJarsEnvVar: jsonEncode(<String>['/arm64_v8a_release.jar']),
+          }),
+          fileSystem: fs,
+          targetPlatform: TargetPlatform.android,
+          buildMode: BuildMode.release,
+          artifacts: Artifacts.test(fileSystem: fs),
+          clock: () => DateTime.utc(2027),
+        ),
       );
       final String text = fs.file('/shorebird.yaml').readAsStringSync();
       expect(text.trimRight().split('\n').last, startsWith('shorebird_build_manifest: v2.'));

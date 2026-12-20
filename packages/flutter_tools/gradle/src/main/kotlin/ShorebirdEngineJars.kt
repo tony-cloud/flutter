@@ -4,11 +4,15 @@
 
 package com.flutter.gradle
 
+import com.android.build.api.variant.AndroidComponentsExtension
 import groovy.json.JsonOutput
+import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.gradle.api.artifacts.component.ComponentIdentifier
 import org.gradle.api.artifacts.component.ModuleComponentIdentifier
 import org.gradle.api.file.FileCollection
+import org.gradle.api.file.RegularFile
+import org.gradle.api.provider.Provider
 import java.io.File
 
 /**
@@ -27,6 +31,8 @@ import java.io.File
 object ShorebirdEngineJars {
     /** JSON array of absolute jar paths, read by flutter_tools. */
     const val ENGINE_JARS_ENV = "SHOREBIRD_ANDROID_ENGINE_JARS"
+
+    const val ENGINE_STRIP_ENV = "SHOREBIRD_ANDROID_ENGINE_STRIP"
 
     private const val SECURITY_PROFILE_ENV = "SHOREBIRD_SECURITY_PROFILE"
     private val hardenedProfiles = setOf("hardened", "hardened-diversified")
@@ -51,8 +57,7 @@ object ShorebirdEngineJars {
 
     /**
      * The engine jars of [variantName]'s runtime classpath, resolved lazily
-     * when the task's inputs are computed, or null when [environment] is not
-     * hardened (so a legacy build never resolves anything extra).
+     * when the task's inputs are computed, or null outside hardened builds.
      */
     fun forVariant(
         project: Project,
@@ -64,14 +69,41 @@ object ShorebirdEngineJars {
             return null
         }
         val configuration =
-            project.configurations.findByName("${variantName}RuntimeClasspath") ?: return null
+            project.configurations.getByName("${variantName}RuntimeClasspath")
         return configuration.incoming
             .artifactView {
                 componentFilter { isEngineComponent(it, buildMode) }
             }.files
     }
 
-    /** The `flutter assemble` environment entry for [jars]. */
-    fun environment(jars: Collection<File>): Map<String, String> =
-        mapOf(ENGINE_JARS_ENV to JsonOutput.toJson(jars.map { it.absolutePath }.sorted()))
+    /** Use the same NDK as AGP without depending on its downstream packaging tasks. */
+    fun stripTool(
+        project: Project,
+        osName: String = System.getProperty("os.name")
+    ): Provider<RegularFile> {
+        val host =
+            when {
+                osName.startsWith("Mac", ignoreCase = true) || osName.equals("Darwin", ignoreCase = true) -> "darwin-x86_64"
+                osName.startsWith("Linux", ignoreCase = true) -> "linux-x86_64"
+                osName.startsWith("Windows", ignoreCase = true) -> "windows-x86_64"
+                else -> throw GradleException("Unsupported Android NDK host: $osName")
+            }
+        val executable = if (host == "windows-x86_64") "llvm-strip.exe" else "llvm-strip"
+        val sdk = project.extensions.getByType(AndroidComponentsExtension::class.java).sdkComponents
+        return sdk.ndkDirectory.map { it.file("toolchains/llvm/prebuilt/$host/bin/$executable") }
+    }
+
+    fun environment(
+        jars: Collection<File>,
+        strip: File?
+    ): Map<String, String> {
+        if (strip == null || !strip.isFile || !strip.canExecute()) {
+            throw GradleException("Hardened Android builds require an executable NDK llvm-strip. Checked $strip")
+        }
+        // LLVM selects strip mode from argv[0]. Resolving symlinks can rename it to llvm-objcopy.
+        return mapOf(
+            ENGINE_JARS_ENV to JsonOutput.toJson(jars.map { it.absolutePath }.sorted()),
+            ENGINE_STRIP_ENV to strip.absolutePath
+        )
+    }
 }

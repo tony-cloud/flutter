@@ -6,9 +6,11 @@ import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
 
+import '../base/file_system.dart';
 import '../build_info.dart';
 import '../build_system/build_system.dart';
 import 'shorebird_aot_link.dart';
+import 'shorebird_build_manifest.dart';
 import 'shorebird_dd.dart';
 import 'shorebird_interpreter.dart';
 import 'shorebird_native_selection.dart';
@@ -68,6 +70,33 @@ mixin ShorebirdPublicKeyBuildKey on Target {
         'SHOREBIRD_AOT_PATCH_KEY_ID',
       ])
         key: ?environment.platform.environment[key],
+    });
+  }
+}
+
+/// AGP can replace a resolved jar or update the NDK in place. Both affect the
+/// signed engine measurements even when the paths passed to assemble are stable.
+mixin ShorebirdAndroidEngineBuildKey on Target {
+  @override
+  String? buildKeyFor(Environment environment) {
+    final String? key = super.buildKeyFor(environment);
+    final Map<String, String> env = environment.platform.environment;
+    final String? profile = env[kShorebirdSecurityProfileEnvVar];
+    if (profile != 'hardened' && profile != 'hardened-diversified') {
+      return key;
+    }
+    final (List<File> jars, File strip) = shorebirdAndroidEngineInputs(
+      env[kShorebirdAndroidEngineJarsEnvVar],
+      env[kShorebirdAndroidEngineStripEnvVar],
+      environment.fileSystem,
+    );
+    return _withShorebirdDigest(key, <String, String>{
+      kShorebirdSecurityProfileEnvVar: profile!,
+      kShorebirdAndroidEngineJarsEnvVar: jsonEncode(<String>[for (final jar in jars) jar.path]),
+      kShorebirdAndroidEngineStripEnvVar: strip.path,
+      'stripSha256': sha256.convert(strip.readAsBytesSync()).toString(),
+      for (final (int i, File jar) in jars.indexed)
+        'jarSha256$i': sha256.convert(jar.readAsBytesSync()).toString(),
     });
   }
 }

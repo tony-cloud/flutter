@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+import 'dart:convert';
+
 import 'package:analyzer/dart/analysis/utilities.dart';
 import 'package:analyzer/dart/ast/ast.dart';
 import 'package:analyzer/dart/ast/visitor.dart';
@@ -22,6 +24,7 @@ import 'package:flutter_tools/src/build_system/targets/macos.dart';
 import 'package:flutter_tools/src/build_system/targets/web.dart';
 import 'package:flutter_tools/src/build_system/targets/windows.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_build_key.dart';
+import 'package:flutter_tools/src/shorebird/shorebird_build_manifest.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_dd.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_yaml.dart';
 import 'package:flutter_tools/src/web/compile.dart';
@@ -149,6 +152,48 @@ void main() {
     bool changes(Target target, Map<String, String> processEnvironment) =>
         target.buildKeyFor(environmentWith(processEnvironment)) !=
         target.buildKeyFor(environmentWith(noValues));
+
+    for (final mode in <BuildMode>[BuildMode.debug, BuildMode.profile, BuildMode.release]) {
+      test('hardened Android ${mode.cliName} assets track every jar and the NDK strip tool', () {
+        final AndroidAssetBundle target = mode == BuildMode.debug
+            ? const DebugAndroidApplication()
+            : const AotAndroidAssetBundle();
+        final File first = fileSystem.file('/arm.jar')..writeAsStringSync('arm');
+        final File second = fileSystem.file('/arm64.jar')..writeAsStringSync('arm64');
+        final File tool = fileSystem.file('/llvm-strip')..writeAsStringSync('NDK');
+        final env = <String, String>{
+          kShorebirdAndroidEngineJarsEnvVar: jsonEncode(<String>[first.path, second.path]),
+          kShorebirdAndroidEngineStripEnvVar: tool.path,
+        };
+        String? key() =>
+            target.buildKeyFor(environmentWith(env)..defines[kBuildMode] = mode.cliName);
+        expect(
+          key(),
+          target.buildKeyFor(environmentWith(noValues)..defines[kBuildMode] = mode.cliName),
+        );
+        for (final profile in <String>['hardened', 'hardened-diversified']) {
+          env[kShorebirdSecurityProfileEnvVar] = profile;
+          expect(changes(const CopyAssets(), env), isFalse);
+          final String before = key()!;
+          expect(key(), before);
+          expect(before, isNot(contains(tool.path)));
+          expect(before, isNot(contains(first.path)));
+          for (final file in <File>[first, second, tool]) {
+            final String value = file.readAsStringSync();
+            file.writeAsStringSync('x' * value.length);
+            expect(key(), isNot(before), reason: file.path);
+            file.writeAsStringSync(value);
+            expect(key(), before);
+          }
+          final String all = env[kShorebirdAndroidEngineJarsEnvVar]!;
+          env[kShorebirdAndroidEngineJarsEnvVar] = jsonEncode(<String>[first.path]);
+          expect(key(), isNot(before));
+          env[kShorebirdAndroidEngineJarsEnvVar] = all;
+        }
+        tool.deleteSync();
+        expect(key, throwsFormatException);
+      });
+    }
 
     test('baseline policy overrides invalidate asset stamps without secrets', () {
       const target = CopyAssets();

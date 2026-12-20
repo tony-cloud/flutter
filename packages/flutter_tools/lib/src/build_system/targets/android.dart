@@ -26,7 +26,8 @@ import 'native_assets.dart';
 /// expected to be in the root output directory.
 ///
 /// All assets and manifests are included from flutter_assets/**.
-abstract class AndroidAssetBundle extends Target with ShorebirdPublicKeyBuildKey {
+abstract class AndroidAssetBundle extends Target
+    with ShorebirdPublicKeyBuildKey, ShorebirdAndroidEngineBuildKey {
   const AndroidAssetBundle();
 
   @override

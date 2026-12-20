@@ -756,6 +756,7 @@ class FlutterPlugin : Plugin<Project> {
                     shorebirdTraceFile = shorebirdTraceFileValue
                     shorebirdEngineJars =
                         ShorebirdEngineJars.forVariant(project, variant.name, variantBuildMode, System.getenv())
+                    shorebirdEngineStrip = shorebirdEngineJars?.let { ShorebirdEngineJars.stripTool(project) }
                     codeSizeDirectory = codeSizeDirectoryValue
                     deferredComponents = deferredComponentsValue
                     validateDeferredComponents = validateDeferredComponentsValue
