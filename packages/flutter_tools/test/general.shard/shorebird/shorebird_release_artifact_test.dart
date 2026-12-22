@@ -1134,6 +1134,91 @@ void main() {
     );
   });
 
+  test('re-verification accepts valid update_service_spki_pins and refuses tampered pins', () {
+    const pinA = 'sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
+    const pinB = 'sha256/AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=';
+    final Uint8List image = _elf(0x3e);
+    write(
+      fs.path.join(
+        artifacts.getArtifactPath(
+          Artifact.linuxDesktopPath,
+          platform: TargetPlatform.linux_x64,
+          mode: BuildMode.release,
+        ),
+        'libflutter_linux_gtk.so',
+      ),
+      image,
+    );
+    final String baselinePath = '/spki-baseline.so';
+    final Uint8List baseline = _elf(0x3e, salt: 1);
+    write(baselinePath, baseline);
+    final String selectionFile = '/spki-selection.json';
+    const appId = '00000000-0000-4000-8000-000000000001';
+    write(
+      selectionFile,
+      utf8.encode(
+        jsonEncode(<String, Object?>{
+          'version': 1,
+          'mode': 'sealed',
+          'app_id': appId,
+          'release_version': '1.0.0+1',
+          'platform': 'linux',
+          'arches': <String>['x86_64'],
+          'entries': <Object?>[
+            <String, Object?>{
+              'scope': <String, Object?>{
+                'app_id': appId,
+                'release_version': '1.0.0+1',
+                'platform': 'linux',
+                'arch': 'x86_64',
+                'base_artifact_hash': sha256.convert(baseline).toString(),
+                'host_abi_hash': null,
+                'runtime_profile': 'native-aot',
+              },
+              'original_baseline_path': baselinePath,
+            },
+          ],
+        }),
+      ),
+    );
+    fs.file('/build/shorebird.yaml')
+      ..createSync(recursive: true)
+      ..writeAsStringSync(
+        'app_id: $appId\n'
+        'base_url: https://updates.example.com\n'
+        'selection_protocol: 3\n'
+        'aot_patch_app_build_id: 1.0.0+1\n'
+        'patch_verification: strict\n'
+        'patch_response_verification: required\n'
+        'update_service_spki_pins: $pinA,$pinB\n',
+      );
+    updateShorebirdYaml(
+      null,
+      '/build/shorebird.yaml',
+      environment: env(<String, String>{
+        kShorebirdSelectionProtocolEnvVar: '3',
+        kShorebirdNativeSelectionManifest: selectionFile,
+      })..remove(kShorebirdPublicKeyEnvVar),
+      fileSystem: fs,
+      targetPlatform: TargetPlatform.linux_x64,
+      buildMode: BuildMode.release,
+      artifacts: artifacts,
+      clock: () => DateTime.utc(2027, 3),
+    );
+    final String yaml = fs.file('/build/shorebird.yaml').readAsStringSync();
+    write('/linux-spki/data/flutter_assets/shorebird.yaml', utf8.encode(yaml));
+    write('/linux-spki/lib/libflutter_linux_gtk.so', image);
+    final ShorebirdArtifactReport report = verify('/linux-spki', 'linux');
+    expect(report.manifests, hasLength(1));
+
+    // Tampering update_service_spki_pins post-signing is refused by config_digest_mismatch.
+    write(
+      '/linux-spki/data/flutter_assets/shorebird.yaml',
+      utf8.encode(yaml.replaceFirst(pinB, 'sha256/AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=')),
+    );
+    expect(() => verify('/linux-spki', 'linux'), refusedWith('config_digest_mismatch'));
+  });
+
   test('re-verification is only for hardened toolchains', () {
     expect(
       () => ShorebirdExpectedPolicy.fromEnvironment(const <String, String>{}),

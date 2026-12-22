@@ -71,4 +71,52 @@ void main() {
       }
     });
   }
+
+  group('update_service_spki_pins', () {
+    const pinA = 'sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
+    const pinB = 'sha256/AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=';
+    final DateTime time = DateTime.utc(2030);
+
+    test('accepts 2..8 unique canonical pins on hardened protocol 3 non-dev YAML', () {
+      for (final profile in <String>['hardened', 'hardened-diversified']) {
+        final yaml =
+            'app_id: app\n'
+            'base_url: https://updates.example.com\n'
+            'security_profile: $profile\n'
+            'selection_protocol: 3\n'
+            'security_development_exceptions: false\n'
+            'update_service_spki_pins: $pinA,$pinB\n';
+        expect(
+          () => verifyShorebirdSignedUpdateServiceTrust(loadYaml(yaml) as YamlMap, yaml, time),
+          returnsNormally,
+        );
+      }
+    });
+
+    test('rejects single, duplicate, non-canonical, quoted, nested, dev, or non-v3 pins', () {
+      const base =
+          'app_id: app\n'
+          'base_url: https://updates.example.com\n'
+          'security_profile: hardened\n'
+          'selection_protocol: 3\n'
+          'security_development_exceptions: false\n';
+      final cases = <String>[
+        '${base}update_service_spki_pins: $pinA\n',
+        '${base}update_service_spki_pins: $pinA,$pinA\n',
+        '${base}update_service_spki_pins: $pinA,sha256/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\n',
+        '${base}update_service_spki_pins: "$pinA,$pinB"\n',
+        '${base}nested:\n  update_service_spki_pins: $pinA,$pinB\n',
+        'app_id: app\nbase_url: https://updates.example.com\nsecurity_profile: hardened\nselection_protocol: 3\nsecurity_development_exceptions: true\nupdate_service_spki_pins: $pinA,$pinB\n',
+        'app_id: app\nbase_url: https://updates.example.com\nsecurity_profile: hardened\nselection_protocol: 2\nsecurity_development_exceptions: false\nupdate_service_spki_pins: $pinA,$pinB\n',
+        'app_id: app\nbase_url: http://updates.example.com\nsecurity_profile: hardened\nselection_protocol: 3\nsecurity_development_exceptions: false\nupdate_service_spki_pins: $pinA,$pinB\n',
+      ];
+      for (final yaml in cases) {
+        expect(
+          () => verifyShorebirdSignedUpdateServiceTrust(loadYaml(yaml) as YamlMap, yaml, time),
+          throwsFormatException,
+          reason: yaml,
+        );
+      }
+    });
+  });
 }
