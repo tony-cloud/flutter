@@ -20,7 +20,7 @@ vars = {
   "dart_sdk_revision": "1599596cb5ab57885c69b8c07fe5e28272767d5d",
   "dart_sdk_git": "https://github.com/tony-cloud/dart-sdk.git",
   "updater_git": "https://github.com/tony-cloud/shorebird-updater.git",
-  "updater_rev": "d50e7c55d4571ac5be3434ac077721cd3bbb1f50",
+  "updater_rev": "e10cdaf83e61af8af10cde4c77b4cbb87813532b",
 
   # Do not download the Emscripten SDK by default.
   # This prevents us from downloading the Emscripten toolchain for builds

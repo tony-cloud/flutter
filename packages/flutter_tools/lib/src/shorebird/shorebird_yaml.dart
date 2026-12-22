@@ -87,13 +87,18 @@ String _compiledYaml(Map<String, dynamic> compiled) {
   final yamlEditor = YamlEditor('');
   final serialized = Map<String, dynamic>.of(compiled);
   final Object? certificate = serialized.remove(kShorebirdUpdateServiceCaDer);
+  final Object? spkiPins = serialized.remove(kShorebirdUpdateServiceSpkiPins);
   yamlEditor.update(<Object?>[], serialized);
-  final text = yamlEditor.toString();
-  if (certificate == null) {
-    return text;
+  var text = yamlEditor.toString();
+  if (certificate != null) {
+    final prefix = text.endsWith('\n') ? text : '$text\n';
+    text = '$prefix$kShorebirdUpdateServiceCaDer: $certificate\n';
   }
-  final prefix = text.endsWith('\n') ? text : '$text\n';
-  return '$prefix$kShorebirdUpdateServiceCaDer: $certificate\n';
+  if (spkiPins != null) {
+    final prefix = text.endsWith('\n') ? text : '$text\n';
+    text = '$prefix$kShorebirdUpdateServiceSpkiPins: $spkiPins\n';
+  }
+  return text;
 }
 
 /// Appends the signed build manifest (hardening P3, release root P4, v3 for
@@ -121,7 +126,8 @@ String signHardenedShorebirdYaml(
   }
   final developmentExceptions = compiled[kShorebirdSecurityDevelopmentExceptionsKey] == true;
   final DateTime now = (clock ?? DateTime.now)().toUtc();
-  if (compiled.containsKey(kShorebirdUpdateServiceCaDer)) {
+  if (compiled.containsKey(kShorebirdUpdateServiceCaDer) ||
+      compiled.containsKey(kShorebirdUpdateServiceSpkiPins)) {
     verifyShorebirdSignedUpdateServiceTrust(loadYaml(text) as YamlMap, text, now);
   }
   final (
@@ -412,20 +418,31 @@ Map<String, dynamic> compileShorebirdYaml(
     );
   }
   final bool hardened = profile == 'hardened' || profile == 'hardened-diversified';
+  final bool firstPartyTlsAllowed =
+      hardened &&
+      (developmentExceptionsValue == null || developmentExceptionsValue == 'false') &&
+      (yamlMap['selection_protocol'] == 3 ||
+          (!yamlMap.containsKey('selection_protocol') &&
+              environment[kShorebirdSelectionProtocolEnvVar] == '3'));
   final String? certificate = shorebirdUpdateServiceCaValue(
     yamlMap,
     text: yamlMap.span.text,
     compiled: false,
-    allowed:
-        hardened &&
-        (developmentExceptionsValue == null || developmentExceptionsValue == 'false') &&
-        (yamlMap['selection_protocol'] == 3 ||
-            (!yamlMap.containsKey('selection_protocol') &&
-                environment[kShorebirdSelectionProtocolEnvVar] == '3')),
+    allowed: firstPartyTlsAllowed,
   );
   if (certificate != null) {
     validateShorebirdPrivateUpdateBase(yamlMap['base_url']);
     verifyShorebirdUpdateServiceCertificate(certificate, certificationTime ?? DateTime.now());
+  }
+  final String? spkiPins = shorebirdUpdateServiceSpkiPinsValue(
+    yamlMap,
+    text: yamlMap.span.text,
+    compiled: false,
+    allowed: firstPartyTlsAllowed,
+  );
+  if (spkiPins != null) {
+    validateShorebirdPrivateUpdateBase(yamlMap['base_url']);
+    verifyShorebirdUpdateServiceSpkiPins(spkiPins);
   }
   if (profile.isEmpty || profile == 'legacy') {
     if (developmentExceptionsValue == 'true') {
@@ -467,6 +484,10 @@ Map<String, dynamic> compileShorebirdYaml(
   );
   if (certificate != null) {
     secured[kShorebirdUpdateServiceCaDer] = certificate;
+    secured[kShorebirdSecurityDevelopmentExceptionsKey] = false;
+  }
+  if (spkiPins != null) {
+    secured[kShorebirdUpdateServiceSpkiPins] = spkiPins;
     secured[kShorebirdSecurityDevelopmentExceptionsKey] = false;
   }
   return secured;

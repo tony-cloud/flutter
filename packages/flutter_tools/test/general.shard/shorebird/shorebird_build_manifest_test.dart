@@ -1120,6 +1120,34 @@ void main() {
         refusedWith('update_service_ca_der'),
       );
       expect(signerCalled, isFalse);
+
+      // Operator-configured SPKI pins (current + backup) are preserved in canonical
+      // compiled YAML and invalid/single-pin sets fail closed before signing.
+      const pinA = 'sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
+      const pinB = 'sha256/AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=';
+      fs
+          .file('/shorebird.yaml')
+          .writeAsStringSync('${config}update_service_spki_pins: $pinA,$pinB\n');
+      update(producer, TargetPlatform.linux_x64);
+      final String pinnedResult = fs.file('/shorebird.yaml').readAsStringSync();
+      expect(pinnedResult.split('\n'), contains('update_service_spki_pins: $pinA,$pinB'));
+      expect(pinnedResult.split('\n'), contains('security_development_exceptions: false'));
+
+      fs
+          .file('/shorebird.yaml')
+          .writeAsStringSync('${config}update_service_spki_pins: $pinA\n');
+      expect(
+        () => update(
+          external,
+          TargetPlatform.linux_x64,
+          runSigner: (List<String> _) {
+            signerCalled = true;
+            return '';
+          },
+        ),
+        refusedWith('update_service_spki_pins'),
+      );
+      expect(signerCalled, isFalse);
     });
 
     test('an external signer is checked before its output is used', () {

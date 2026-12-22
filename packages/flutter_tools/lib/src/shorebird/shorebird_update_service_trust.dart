@@ -15,6 +15,11 @@ import 'package:yaml/yaml.dart';
 import 'shorebird_ed25519.dart';
 
 const kShorebirdUpdateServiceCaDer = 'update_service_ca_der';
+const kShorebirdUpdateServiceSpkiPins = 'update_service_spki_pins';
+const _kSpkiPinPrefix = 'sha256/';
+const _kMinSpkiPins = 2;
+const _kMaxSpkiPins = 8;
+const _kMaxSpkiPinsBytes = 512;
 
 /// Reads the opted-in first-party origin from its canonical signed spelling.
 Uri validateShorebirdPrivateUpdateBase(Object? value) {
@@ -213,21 +218,134 @@ void verifyShorebirdUpdateServiceCertificate(String value, DateTime now) {
   }
 }
 
+/// Extracts the exact flat YAML scalar for `update_service_spki_pins`,
+/// rejecting nested and indirectly typed values before pin parsing.
+String? shorebirdUpdateServiceSpkiPinsValue(
+  YamlMap yaml, {
+  required String text,
+  required bool compiled,
+  required bool allowed,
+}) {
+  final seen = HashSet<YamlNode>.identity();
+  void rejectNested(YamlNode node) {
+    if (!seen.add(node)) {
+      return;
+    }
+    if (node is YamlMap) {
+      for (final MapEntry<Object?, YamlNode> entry in node.nodes.entries) {
+        final Object? key = entry.key;
+        if (key == kShorebirdUpdateServiceSpkiPins ||
+            (key is YamlScalar && key.value == kShorebirdUpdateServiceSpkiPins)) {
+          throw const FormatException(
+            'update_service_spki_pins must be a flat top-level value',
+          );
+        }
+        rejectNested(entry.value);
+      }
+    }
+    if (node is YamlList) {
+      node.nodes.forEach(rejectNested);
+    }
+  }
+
+  yaml.nodes.values.forEach(rejectNested);
+  if (!yaml.containsKey(kShorebirdUpdateServiceSpkiPins)) {
+    return null;
+  }
+  if (!allowed) {
+    throw const FormatException(
+      'update_service_spki_pins requires a production protocol-3 build',
+    );
+  }
+  final Object? value = yaml[kShorebirdUpdateServiceSpkiPins];
+  if (value is! String ||
+      value.isEmpty ||
+      value.length > _kMaxSpkiPinsBytes ||
+      !RegExp(r'^[\x20-\x7e]+$').hasMatch(value)) {
+    throw const FormatException('invalid update_service_spki_pins encoding');
+  }
+  final exact = '$kShorebirdUpdateServiceSpkiPins: $value';
+  if (compiled) {
+    if (text.split('\n').where((String line) => line == exact).length != 1) {
+      throw const FormatException('invalid compiled update_service_spki_pins spelling');
+    }
+  } else {
+    final String escaped = RegExp.escape(value);
+    final Iterable<RegExpMatch> matches = RegExp(
+      '''^$kShorebirdUpdateServiceSpkiPins:[ \\t]+(?:$escaped|'$escaped'|"$escaped")[ \\t]*(?:#.*)?\\r?\$''',
+      multiLine: true,
+    ).allMatches(text);
+    if (matches.length != 1) {
+      throw const FormatException('update_service_spki_pins needs a literal scalar');
+    }
+  }
+  return value;
+}
+
+/// Validates a comma-separated list of 2 to 8 distinct canonical `sha256/<b64>`
+/// SPKI pins (requiring at least current + backup).
+void verifyShorebirdUpdateServiceSpkiPins(String value) {
+  if (value.isEmpty || value.length > _kMaxSpkiPinsBytes) {
+    throw const FormatException('invalid update_service_spki_pins');
+  }
+  final List<String> parts = value.split(',');
+  if (parts.length < _kMinSpkiPins || parts.length > _kMaxSpkiPins) {
+    throw const FormatException(
+      'update_service_spki_pins requires between 2 and 8 distinct pins (current + backup)',
+    );
+  }
+  final seen = <String>{};
+  for (final String part in parts) {
+    if (!part.startsWith(_kSpkiPinPrefix)) {
+      throw const FormatException('update_service_spki_pins entries must start with sha256/');
+    }
+    final String b64 = part.substring(_kSpkiPinPrefix.length);
+    if (b64.length != 44 || !RegExp(r'^[A-Za-z0-9+/]{43}=$').hasMatch(b64)) {
+      throw const FormatException(
+        'update_service_spki_pins entries must be 44-character canonical base64 SHA-256 digests',
+      );
+    }
+    final Uint8List raw;
+    try {
+      raw = base64.decode(b64);
+    } on FormatException {
+      throw const FormatException('invalid update_service_spki_pins base64');
+    }
+    if (raw.length != 32 || base64.encode(raw) != b64) {
+      throw const FormatException('invalid update_service_spki_pins canonical digest');
+    }
+    if (!seen.add(b64)) {
+      throw const FormatException('update_service_spki_pins must not contain duplicates');
+    }
+  }
+}
+
 /// Verifies the signed declaration using the same profile and origin rules as
 /// the compiler. A missing field keeps the ordinary trust configuration.
 void verifyShorebirdSignedUpdateServiceTrust(YamlMap yaml, String text, DateTime now) {
+  final bool allowed =
+      yaml['selection_protocol'] == 3 &&
+      const <String>{'hardened', 'hardened-diversified'}.contains(yaml['security_profile']) &&
+      yaml['security_development_exceptions'] == false;
   final String? value = shorebirdUpdateServiceCaValue(
     yaml,
     text: text,
     compiled: true,
-    allowed:
-        yaml['selection_protocol'] == 3 &&
-        const <String>{'hardened', 'hardened-diversified'}.contains(yaml['security_profile']) &&
-        yaml['security_development_exceptions'] == false,
+    allowed: allowed,
   );
   if (value != null) {
     validateShorebirdPrivateUpdateBase(yaml['base_url']);
     verifyShorebirdUpdateServiceCertificate(value, now);
+  }
+  final String? pins = shorebirdUpdateServiceSpkiPinsValue(
+    yaml,
+    text: text,
+    compiled: true,
+    allowed: allowed,
+  );
+  if (pins != null) {
+    validateShorebirdPrivateUpdateBase(yaml['base_url']);
+    verifyShorebirdUpdateServiceSpkiPins(pins);
   }
 }
 
