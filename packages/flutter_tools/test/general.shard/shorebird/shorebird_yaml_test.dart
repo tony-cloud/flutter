@@ -523,6 +523,108 @@ base_url: https://updates.example.com
       expect(text, contains(RegExp('^toolchain_id: $toolchainId\$', multiLine: true)));
     });
 
+    test(
+      'hardened-diversified with update_service_spki_pins signs v3 manifest and rejects invalid pins',
+      () async {
+        const pinA = 'sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
+        const pinB = 'sha256/AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=';
+        final fs = MemoryFileSystem.test();
+        fs.file('/release-trust.json').writeAsStringSync(release_trust.operatorBundle());
+        final engine = Uint8List(0x100);
+        engine.setRange(0, 7, <int>[0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
+        ByteData.sublistView(engine)
+          ..setUint16(0x10, 3, Endian.little)
+          ..setUint16(0x12, 0xb7, Endian.little)
+          ..setUint64(0x20, 0x40, Endian.little)
+          ..setUint16(0x36, 56, Endian.little)
+          ..setUint16(0x38, 1, Endian.little)
+          ..setUint32(0x40, 1, Endian.little)
+          ..setUint32(0x44, 5, Endian.little)
+          ..setUint64(0x48, 0x80, Endian.little)
+          ..setUint64(0x50, 0x1080, Endian.little)
+          ..setUint64(0x60, 0x40, Endian.little)
+          ..setUint64(0x68, 0x40, Endian.little);
+        final jar = Archive()
+          ..addFile(ArchiveFile('lib/arm64-v8a/libflutter.so', engine.length, engine));
+        fs.file('/arm64_v8a_release.jar').writeAsBytesSync(ZipEncoder().encode(jar)!);
+        fs
+            .file('/manifest.pem')
+            .writeAsStringSync(
+              '-----BEGIN PRIVATE KEY-----\n'
+              '${base64.encode(<int>[0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20, ...List<int>.filled(32, 7)])}\n'
+              '-----END PRIVATE KEY-----\n',
+            );
+        final Map<String, String> nativeEnv = writeNativeSelectionManifest(fs);
+        final env = diversifiedEnv(<String, String>{
+          ...nativeEnv,
+          'SHOREBIRD_SELECTION_PROTOCOL': '3',
+          'SHOREBIRD_BUILD_MANIFEST_SIGNING_KEY': '/manifest.pem',
+          'SHOREBIRD_RELEASE_TRUST': '/release-trust.json',
+          'SHOREBIRD_RELEASE_ROOT': base64.encode(utf8.encode(release_trust.operatorRoot)),
+          kShorebirdAndroidSigningCertEnvVar: 'a' * 64,
+          kShorebirdAndroidEngineStripEnvVar: fixtureStripPath,
+          kShorebirdAndroidEngineJarsEnvVar: jsonEncode(<String>['/arm64_v8a_release.jar']),
+        })..remove('SHOREBIRD_PUBLIC_KEY');
+        fs.file('/shorebird.yaml')
+          ..createSync()
+          ..writeAsStringSync(
+            'app_id: $nativeSelectionAppId\n'
+            'base_url: https://updates.example.com\n'
+            'aot_patch_app_build_id: 1.0.0+1\n'
+            'selection_protocol: 3\n'
+            'update_service_spki_pins: $pinA,$pinB\n',
+          );
+        await withEngineStrip(
+          fs,
+          () => updateShorebirdYaml(
+            '',
+            '/shorebird.yaml',
+            environment: env,
+            fileSystem: fs,
+            targetPlatform: TargetPlatform.android,
+            buildMode: BuildMode.release,
+            artifacts: Artifacts.test(fileSystem: fs),
+            clock: () => DateTime.utc(2027),
+          ),
+        );
+        final String text = fs.file('/shorebird.yaml').readAsStringSync();
+        expect(text.trimRight().split('\n').last, startsWith('shorebird_build_manifest: v3.'));
+        expect(text, contains('\nupdate_service_spki_pins: $pinA,$pinB\n'));
+        expect(text, contains('\nsecurity_development_exceptions: false\n'));
+        final loaded = loadYaml(text) as YamlMap;
+        expect(loaded['security_profile'], 'hardened-diversified');
+        expect(loaded['security_contract_version'], 3);
+        expect(loaded['diversification_profile_id'], profileId);
+
+        // Single or duplicate SPKI pins must be rejected before signing.
+        for (final badPins in <String>[pinA, '$pinA,$pinA']) {
+          fs.file('/shorebird.yaml').writeAsStringSync(
+            'app_id: $nativeSelectionAppId\n'
+            'base_url: https://updates.example.com\n'
+            'aot_patch_app_build_id: 1.0.0+1\n'
+            'selection_protocol: 3\n'
+            'update_service_spki_pins: $badPins\n',
+          );
+          await expectLater(
+            withEngineStrip(
+              fs,
+              () => updateShorebirdYaml(
+                '',
+                '/shorebird.yaml',
+                environment: env,
+                fileSystem: fs,
+                targetPlatform: TargetPlatform.android,
+                buildMode: BuildMode.release,
+                artifacts: Artifacts.test(fileSystem: fs),
+                clock: () => DateTime.utc(2027),
+              ),
+            ),
+            throwsFormatException,
+          );
+        }
+      },
+    );
+
     test('hardened rejects bad or missing toolchain id and missing trust root', () {
       expectRejected(
         hardenedYaml,
