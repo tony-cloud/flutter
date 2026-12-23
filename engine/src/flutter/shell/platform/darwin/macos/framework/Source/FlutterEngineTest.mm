@@ -239,6 +239,7 @@ TEST_F(FlutterEngineTest, FullInterpreterNeverUsesNativeOrElfRoute) {
          @"app_id: fixture\naot_patch_full_replacement: invalid\n",
          @"app_id: fixture\nselection_protocol: 2\naot_patch_full_replacement: true\n"
        ]) {
+    flutter::shorebird::Updater::ResetLaunchStateForTesting();
     ShorebirdCustomProject* project =
         [[ShorebirdCustomProject alloc] initWithAssetsPath:@"/signed/custom/flutter_assets"
                                                ICUDataPath:@"/signed/icudtl.dat"];
@@ -268,9 +269,11 @@ TEST_F(FlutterEngineTest, FullInterpreterNeverUsesNativeOrElfRoute) {
     EXPECT_FALSE(usedPublicInitializer);
     EXPECT_FALSE(createdAotData);
   }
+  flutter::shorebird::Updater::ResetLaunchStateForTesting();
 }
 
 TEST_F(FlutterEngineTest, LegacyProfileKeepsPublicInitializerAndElfRoute) {
+  flutter::shorebird::Updater::ResetLaunchStateForTesting();
   ShorebirdRoutingEngine* engine =
       [[ShorebirdRoutingEngine alloc] initWithName:@"native-test"
                                            project:GetFlutterEngine().project
@@ -289,6 +292,7 @@ TEST_F(FlutterEngineTest, LegacyProfileKeepsPublicInitializerAndElfRoute) {
   EXPECT_TRUE(engine.usedNativeConfiguration);
   EXPECT_TRUE(engine.usedElfLoader);
   EXPECT_FALSE(engine.usedPrivateInitializer);
+  flutter::shorebird::Updater::ResetLaunchStateForTesting();
 }
 
 #endif
