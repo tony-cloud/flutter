@@ -17,10 +17,10 @@ vars = {
   'llvm_git': 'https://llvm.googlesource.com',
   'dart_ai_rev': '9c96bfe5f091c9451eff5b59c9bffeb2e806b875',
   'skia_revision': '8df24be66531469e576a806749a0202ae26b8d08',
-  "dart_sdk_revision": "cf6c3659e9567199feb52352e8b18cf0d3703690",
+  "dart_sdk_revision": "0527e36d43b591fa90dbfaa6693bc3960e04c395",
   "dart_sdk_git": "https://github.com/tony-cloud/dart-sdk.git",
   "updater_git": "https://github.com/tony-cloud/shorebird-updater.git",
-  "updater_rev": "56b5fe2ee1f3688998f6ad8aec132b3358b8bc99",
+  "updater_rev": "df7adfaa4d6353c8599b6e9c375368bf22a06ec9",
 
   # Do not download the Emscripten SDK by default.
   # This prevents us from downloading the Emscripten toolchain for builds

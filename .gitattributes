@@ -37,3 +37,10 @@ bin/dart          text eol=lf
 *.jar    binary
 *.png    binary
 *.zip    binary
+
+# Preserve exact bytes for frozen Shorebird cryptographic/TLS test fixtures.
+packages/flutter_tools/test/general.shard/shorebird/fixtures/**/*.json text eol=lf
+packages/flutter_tools/test/general.shard/shorebird/fixtures/**/*.txt  text eol=lf
+packages/flutter_tools/test/general.shard/shorebird/fixtures/**/*.yaml text eol=lf
+packages/flutter_tools/test/general.shard/shorebird/fixtures/**/*.bin  binary
+packages/flutter_tools/test/general.shard/shorebird/fixtures/**/*.zst  binary
