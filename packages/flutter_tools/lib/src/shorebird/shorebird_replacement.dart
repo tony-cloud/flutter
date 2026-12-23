@@ -100,7 +100,14 @@ class ShorebirdReplacementInputs {
   ) {
     final component = ByteData.sublistView(bytes, offset, offset + length);
     if (environment['SHOREBIRD_SECURITY_PROFILE'] != 'hardened-diversified') {
-      if (component.getUint32(0, Endian.little) != kCanonicalMagic) {
+      if ((environment['SHOREBIRD_DIVERSIFICATION_PROFILE_ID'] ?? '').isNotEmpty) {
+        throw const FormatException(
+          'SHOREBIRD_DIVERSIFICATION_PROFILE_ID requires SHOREBIRD_SECURITY_PROFILE=hardened-diversified',
+        );
+      }
+      if (length <= 8 ||
+          component.getUint32(0, Endian.little) != kCanonicalMagic ||
+          component.getUint32(4, Endian.little) == 0) {
         throw const FormatException('Replacement base must contain a DBC3 component');
       }
       return;
@@ -113,7 +120,7 @@ class ShorebirdReplacementInputs {
       );
     }
     final String digest = match.group(1)!;
-    if (length < 40 ||
+    if (length <= 40 ||
         component.getUint32(0, Endian.little) != kProfiledMagic ||
         component.getUint32(4, Endian.little) != 3) {
       throw const FormatException(

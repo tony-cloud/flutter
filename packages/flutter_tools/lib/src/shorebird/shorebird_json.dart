@@ -4,6 +4,8 @@
 
 import 'dart:convert';
 
+const _kMaxJsonDepth = 128;
+
 /// JSON's standard decoder accepts duplicate keys. Reject them before using
 /// that decoded object, including keys spelled with different Unicode escapes.
 Object? decodeShorebirdJson(String source, {required String document}) {
@@ -26,7 +28,10 @@ Object? decodeShorebirdJson(String source, {required String document}) {
     return jsonDecode(source.substring(start, offset)) as String;
   }
 
-  void value() {
+  void value(int depth) {
+    if (depth > _kMaxJsonDepth) {
+      throw FormatException('$document JSON exceeds maximum nesting depth');
+    }
     whitespace();
     final String token = source[offset];
     if (token == '{' || token == '[') {
@@ -42,7 +47,7 @@ Object? decodeShorebirdJson(String source, {required String document}) {
           whitespace();
           offset++;
         }
-        value();
+        value(depth + 1);
         whitespace();
         if (source[offset] == ',') {
           offset++;
@@ -59,6 +64,6 @@ Object? decodeShorebirdJson(String source, {required String document}) {
     }
   }
 
-  value();
+  value(0);
   return decoded;
 }

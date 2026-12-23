@@ -8,7 +8,7 @@ library;
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:archive/archive.dart' show ArchiveFile, ZipDecoder, ZipFileHeader;
+import 'package:archive/archive.dart' show ArchiveException, ArchiveFile, ZipDecoder, ZipFileHeader;
 import 'package:crypto/crypto.dart' show sha256;
 import 'package:yaml/yaml.dart';
 
@@ -177,7 +177,7 @@ ShorebirdVerifiedManifest verifyShorebirdBuildManifest(
     );
   }
   final String config = text.substring(0, at);
-  if (config.contains('\n$_kManifestPrefix') || config.startsWith(_kManifestPrefix)) {
+  if (config.contains(kShorebirdBuildManifestKey)) {
     _fail('manifest_malformed', 'the build manifest appears more than once');
   }
   final String token = line.substring(_kManifestPrefix.length);
@@ -494,6 +494,31 @@ bool _relativePath(String path) {
       !path.split('/').any((String part) => part.isEmpty || part == '.' || part == '..');
 }
 
+bool _zipLocalHeaderMatches(Uint8List bytes, ZipFileHeader header) {
+  final int? offset = header.localHeaderOffset;
+  if (offset == null || offset < 0 || offset + 30 > bytes.length) {
+    return false;
+  }
+  final data = ByteData.sublistView(bytes, offset, offset + 30);
+  if (data.getUint32(0, Endian.little) != 0x04034b50) {
+    return false;
+  }
+  final int fnLen = data.getUint16(26, Endian.little);
+  if (offset + 30 + fnLen > bytes.length) {
+    return false;
+  }
+  final List<int> expected = utf8.encode(header.filename);
+  if (expected.length != fnLen) {
+    return false;
+  }
+  for (var i = 0; i < fnLen; i++) {
+    if (bytes[offset + 30 + i] != expected[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 Map<String, Uint8List Function()> _entries(FileSystem fs, String path) {
   switch (fs.typeSync(path, followLinks: false)) {
     case FileSystemEntityType.directory:
@@ -505,21 +530,58 @@ Map<String, Uint8List Function()> _entries(FileSystem fs, String path) {
                 entity.readAsBytesSync,
       };
     case FileSystemEntityType.file:
+      final Uint8List zipBytes = fs.file(path).readAsBytesSync();
       final decoder = ZipDecoder();
-      final List<ArchiveFile> files = decoder.decodeBytes(fs.file(path).readAsBytesSync()).files;
+      final List<ArchiveFile> files;
+      try {
+        files = decoder.decodeBytes(zipBytes).files;
+      } on ArchiveException {
+        _fail('artifact_ambiguous', '$path is not a valid ZIP archive');
+      } on FormatException {
+        _fail('artifact_ambiguous', '$path is not a valid ZIP archive');
+      }
+      if (decoder.directory.numberOfThisDisk != 0 ||
+          decoder.directory.diskWithTheStartOfTheCentralDirectory != 0 ||
+          decoder.directory.totalCentralDirectoryEntries != decoder.directory.fileHeaders.length ||
+          decoder.directory.fileHeaders.isEmpty) {
+        _fail('artifact_ambiguous', '$path has an invalid ZIP central directory');
+      }
       final names = <String>{};
+      final kinds = <String, bool>{};
       final appleNames = <String, String>{};
       final bool caseInsensitive = path.endsWith('.ipa');
       for (final ZipFileHeader header in decoder.directory.fileHeaders) {
-        final String name = header.filename.endsWith('/')
+        final bool isDir = header.filename.endsWith('/');
+        final String name = isDir
             ? header.filename.substring(0, header.filename.length - 1)
             : header.filename;
-        if (!_relativePath(name) || !names.add(name)) {
+        final int os = header.versionMadeBy >> 8;
+        final int type =
+            (os == 3 || os == 19) ? (((header.externalFileAttributes ?? 0) >> 16) & 0xf000) : 0;
+        if (header.file == null ||
+            !_zipLocalHeaderMatches(zipBytes, header) ||
+            header.diskNumberStart != 0 ||
+            !_relativePath(name) ||
+            !names.add(name)) {
           _fail('artifact_ambiguous', '$path contains an invalid or duplicate ZIP member $name');
+        }
+        if (type == 0xa000 || (type != 0 && type != 0x8000 && type != 0x4000)) {
+          _fail('artifact_ambiguous', '$path contains symbolic or unsupported ZIP member $name');
+        }
+        final bool entryIsDir = isDir || type == 0x4000;
+        if (kinds.putIfAbsent(name, () => entryIsDir) != entryIsDir) {
+          _fail('artifact_ambiguous', '$path contains conflicting ZIP member $name');
+        }
+        final List<String> parts = name.split('/');
+        for (var i = 1; i < parts.length; i++) {
+          final String parent = parts.take(i).join('/');
+          if (!kinds.putIfAbsent(parent, () => true)) {
+            _fail('artifact_ambiguous', '$path traverses a non-directory ZIP member $parent');
+          }
         }
         if (caseInsensitive) {
           var prefix = '';
-          for (final String part in name.split('/')) {
+          for (final part in parts) {
             prefix = '$prefix/$part';
             if (appleNames.putIfAbsent(prefix.toLowerCase(), () => prefix) != prefix) {
               _fail('artifact_ambiguous', '$path contains case aliases');
@@ -723,7 +785,11 @@ List<Map<String, Object?>> _publicationTargets({
       }
       final Object? decoded;
       try {
-        decoded = decodeShorebirdJson(utf8.decode(bytes), document: 'release scope');
+        final String text = utf8.decode(bytes);
+        if (utf8.encode(text).length != bytes.length) {
+          throw const FormatException('invalid UTF-8 encoding');
+        }
+        decoded = decodeShorebirdJson(text, document: 'release scope');
       } on FormatException {
         _fail('artifact_scope', 'invalid final-host release scope');
       }
@@ -1053,7 +1119,8 @@ ShorebirdArtifactReport verifyShorebirdReleaseArtifact({
       }
       final Map<String, Uint8List Function()> split = _entries(fileSystem, apk);
       for (final String name in split.keys) {
-        if (name.endsWith('/$_yamlName') ||
+        if (name == _yamlName ||
+            name.endsWith('/$_yamlName') ||
             (_looksLikeEngine(name) && !androidPath.hasMatch(name))) {
           _fail('artifact_ambiguous', '$apk contains an unexpected loader candidate $name');
         }

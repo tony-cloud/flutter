@@ -154,5 +154,118 @@ void main() {
         );
       }
     });
+
+    testWithoutContext('refuses truncated, header-only, trailing-byte, and zero-version components', () {
+      final fileSystem = MemoryFileSystem.test();
+      Uint8List buildSbr(List<int> component, {List<int> trailing = const <int>[]}) {
+        const hostAbi = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+        final List<int> hash = sha256.convert(component).bytes;
+        final manifest = BytesBuilder();
+        void u32(BytesBuilder b, int v) {
+          b.add((ByteData(4)..setUint32(0, v, Endian.little)).buffer.asUint8List());
+        }
+
+        u32(manifest, 1);
+        manifest.add(<int>[
+          for (var i = 0; i < hostAbi.length; i += 2)
+            int.parse(hostAbi.substring(i, i + 2), radix: 16),
+        ]);
+        manifest.add(hash);
+        manifest.add(hash);
+        for (var i = 0; i < 4; i++) {
+          u32(manifest, 0);
+        }
+        final Uint8List metadata = manifest.takeBytes();
+        final wrapper = BytesBuilder()..add(<int>[83, 66, 82, 80, 76, 67, 69, 0]);
+        u32(wrapper, 1);
+        u32(wrapper, metadata.length);
+        u32(wrapper, component.length);
+        u32(wrapper, 0);
+        wrapper.add(metadata);
+        wrapper.add(component);
+        wrapper.add(trailing);
+        return wrapper.takeBytes();
+      }
+
+      final profileDigest = <int>[
+        for (var i = 7; i < profileId.length; i += 2)
+          int.parse(profileId.substring(i, i + 2), radix: 16),
+      ];
+      final validDbp3 = <int>[0x33, 0x50, 0x42, 0x44, 3, 0, 0, 0, ...profileDigest, 0x42];
+      final validDbc3 = <int>[0x33, 0x43, 0x42, 0x44, 3, 0, 0, 0, 0x42];
+
+      void expectRejected(
+        Uint8List bytes, {
+        bool diversified = false,
+        Map<String, String> extraEnv = const <String, String>{},
+        required String reason,
+      }) {
+        final File file = fileSystem.file('/private/boundary.sbr')..createSync(recursive: true);
+        file.writeAsBytesSync(bytes);
+        final env = <String, String>{
+          kShorebirdReplacementBaseEnvVar: file.path,
+          kShorebirdHostAbiEnvVar: 'a' * 64,
+          kShorebirdAotBaseSnapshotHashEnvVar: sha256.convert(bytes).toString(),
+          if (diversified) ...<String, String>{
+            kShorebirdSecurityProfileEnvVar: 'hardened-diversified',
+            kShorebirdDiversificationProfileIdEnvVar: profileId,
+          },
+          ...extraEnv,
+        };
+        expect(
+          () => ShorebirdReplacementInputs.read(fileSystem, env),
+          throwsFormatException,
+          reason: reason,
+        );
+      }
+
+      // Truncated DBP3 (< 40 bytes) and header-only DBP3 (exact 40 bytes, no bytecode payload).
+      expectRejected(
+        buildSbr(<int>[0x33, 0x50, 0x42, 0x44, 3, 0, 0, 0, ...profileDigest.take(31)]),
+        diversified: true,
+        reason: 'DBP3 truncated at 39 bytes',
+      );
+      expectRejected(
+        buildSbr(<int>[0x33, 0x50, 0x42, 0x44, 3, 0, 0, 0, ...profileDigest]),
+        diversified: true,
+        reason: 'DBP3 header-only (40 bytes, 0 payload)',
+      );
+      // Trailing bytes after component.
+      expectRejected(
+        buildSbr(validDbp3, trailing: const <int>[0]),
+        diversified: true,
+        reason: 'DBP3 with trailing byte',
+      );
+      // Missing bytes (truncated file).
+      final Uint8List fullDbp3 = buildSbr(validDbp3);
+      expectRejected(
+        Uint8List.sublistView(fullDbp3, 0, fullDbp3.length - 1),
+        diversified: true,
+        reason: 'DBP3 truncated by 1 byte',
+      );
+      // Header-only DBC3 (8 bytes, 0 payload) and format version 0.
+      expectRejected(
+        buildSbr(const <int>[0x33, 0x43, 0x42, 0x44, 3, 0, 0, 0]),
+        reason: 'DBC3 header-only (8 bytes, 0 payload)',
+      );
+      expectRejected(
+        buildSbr(const <int>[0x33, 0x43, 0x42, 0x44, 0, 0, 0, 0, 0x42]),
+        reason: 'DBC3 format version 0',
+      );
+      // DBC3 with trailing byte.
+      expectRejected(
+        buildSbr(validDbc3, trailing: const <int>[0xff]),
+        reason: 'DBC3 with trailing byte',
+      );
+      // Non-diversified profile with stray SHOREBIRD_DIVERSIFICATION_PROFILE_ID.
+      expectRejected(
+        buildSbr(validDbc3),
+        extraEnv: const <String, String>{
+          kShorebirdSecurityProfileEnvVar: 'hardened',
+          kShorebirdDiversificationProfileIdEnvVar: profileId,
+        },
+        reason: 'DBC3 with stray diversification profile ID',
+      );
+    });
   });
 }

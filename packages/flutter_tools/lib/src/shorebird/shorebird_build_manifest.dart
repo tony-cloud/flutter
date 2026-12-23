@@ -30,7 +30,7 @@ library;
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:archive/archive.dart' show ArchiveFile, ZipDecoder;
+import 'package:archive/archive.dart' show ArchiveException, ArchiveFile, ZipDecoder, ZipFileHeader;
 import 'package:collection/collection.dart' show ListEquality;
 import 'package:crypto/crypto.dart' show sha256;
 
@@ -213,7 +213,8 @@ class _ElfImage extends _Reader {
       if (validateAllLoads && filesz != 0) {
         _check(offset, filesz);
       }
-      if (flags & 2 == 0 && filesz > 0) {
+      if (flags & 2 == 0 && filesz != 0) {
+        _check(offset, filesz);
         regions.add((offset: offset, address: vaddr, size: filesz));
       }
     }
@@ -257,6 +258,19 @@ class _ElfImage extends _Reader {
 }
 
 const _kMhMagic64 = 0xfeedfacf;
+const _kLinkeditSegname = <int>[
+  0x5f,
+  0x5f,
+  0x4c,
+  0x49,
+  0x4e,
+  0x4b,
+  0x45,
+  0x44,
+  0x49,
+  0x54,
+  0x00,
+];
 
 /// Measures one thin 64-bit Mach-O image; returns (cputype, measurement).
 (int, String) _measureMachO(Uint8List image) {
@@ -269,8 +283,12 @@ const _kMhMagic64 = 0xfeedfacf;
   final int end = 32 + r.u32(20);
   r.slice(32, end - 32);
   final m = _Measurer('macho64');
+  const equal = ListEquality<int>();
   var at = 32;
   for (var i = 0; i < ncmds; i++) {
+    if (at + 8 > end) {
+      throw const FormatException('Module image is truncated');
+    }
     final int cmd = r.u32(at);
     final int cmdsize = r.u32(at + 4);
     if (cmdsize < 8 || at + cmdsize > end) {
@@ -286,7 +304,7 @@ const _kMhMagic64 = 0xfeedfacf;
       if (72 + nsects * 80 > cmdsize) {
         throw const FormatException('Module image is truncated');
       }
-      final linkedit = ascii.decode(segname.takeWhile((int b) => b != 0).toList()) == '__LINKEDIT';
+      final bool linkedit = equal.equals(segname.sublist(0, _kLinkeditSegname.length), _kLinkeditSegname);
       if (initprot & 2 == 0 && !linkedit) {
         for (var s = 0; s < nsects; s++) {
           final int sect = at + 72 + s * 80;
@@ -414,9 +432,15 @@ bool shorebirdIsIosDeviceEngine(Uint8List image) {
   }
   final int count = reader.u32(16);
   final int end = 32 + reader.u32(20);
+  if (end > reader.bytes.length) {
+    return false;
+  }
   var device = false;
   var offset = 32;
   for (var index = 0; index < count; index++) {
+    if (offset + 8 > end) {
+      return false;
+    }
     final int command = reader.u32(offset);
     final int length = reader.u32(offset + 4);
     if (length < 8 || offset + length > end) {
@@ -581,6 +605,31 @@ Uint8List _stripAndroidEngine(File tool, Uint8List image, String abi) {
   }
 }
 
+bool _zipLocalHeaderMatches(Uint8List bytes, ZipFileHeader header) {
+  final int? offset = header.localHeaderOffset;
+  if (offset == null || offset < 0 || offset + 30 > bytes.length) {
+    return false;
+  }
+  final data = ByteData.sublistView(bytes, offset, offset + 30);
+  if (data.getUint32(0, Endian.little) != 0x04034b50) {
+    return false;
+  }
+  final int fnLen = data.getUint16(26, Endian.little);
+  if (offset + 30 + fnLen > bytes.length) {
+    return false;
+  }
+  final List<int> expected = utf8.encode(header.filename);
+  if (expected.length != fnLen) {
+    return false;
+  }
+  for (var i = 0; i < fnLen; i++) {
+    if (bytes[offset + 30 + i] != expected[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /// Measures the engines after the same NDK strip step as AGP, sorted by arch.
 /// Each jar must carry exactly one library, and no ABI may appear twice.
 List<ShorebirdModuleMeasurement> shorebirdAndroidEngineModuleMeasurements(
@@ -592,18 +641,51 @@ List<ShorebirdModuleMeasurement> shorebirdAndroidEngineModuleMeasurements(
   final measurements = <String, String>{};
   for (final jar in files) {
     final String path = jar.path;
+    final Uint8List jarBytes = jar.readAsBytesSync();
     final decoder = ZipDecoder();
-    final libraries = <ArchiveFile>[
-      for (final ArchiveFile entry in decoder.decodeBytes(jar.readAsBytesSync()).files)
-        if (entry.isFile && _kAndroidEngineLibrary.hasMatch(entry.name)) entry,
-    ];
-    final names = <String>{};
-    if (<String>[
-      for (final header in decoder.directory.fileHeaders)
-        if (!names.add(header.filename)) header.filename,
-    ].isNotEmpty) {
-      throw FormatException('$path contains duplicate ZIP member names');
+    final List<ArchiveFile> archiveFiles;
+    try {
+      archiveFiles = decoder.decodeBytes(jarBytes).files;
+    } on ArchiveException {
+      throw FormatException('$path is not a valid ZIP archive');
+    } on FormatException {
+      throw FormatException('$path is not a valid ZIP archive');
     }
+    if (decoder.directory.numberOfThisDisk != 0 ||
+        decoder.directory.diskWithTheStartOfTheCentralDirectory != 0 ||
+        decoder.directory.totalCentralDirectoryEntries != decoder.directory.fileHeaders.length ||
+        decoder.directory.fileHeaders.isEmpty) {
+      throw FormatException('$path has an invalid ZIP central directory');
+    }
+    final names = <String>{};
+    for (final ZipFileHeader header in decoder.directory.fileHeaders) {
+      final bool isDir = header.filename.endsWith('/');
+      final String name = isDir
+          ? header.filename.substring(0, header.filename.length - 1)
+          : header.filename;
+      final int os = header.versionMadeBy >> 8;
+      final int type = (os == 3 || os == 19) ? (((header.externalFileAttributes ?? 0) >> 16) & 0xf000) : 0;
+      if (header.file == null ||
+          !_zipLocalHeaderMatches(jarBytes, header) ||
+          header.diskNumberStart != 0 ||
+          name.contains(r'\') ||
+          name.contains('\u0000') ||
+          name.contains(':') ||
+          name.split('/').any((String part) => part.isEmpty || part == '.' || part == '..') ||
+          !names.add(name) ||
+          type == 0xa000 ||
+          (type != 0 && type != 0x8000 && type != 0x4000)) {
+        throw FormatException('$path contains an invalid, symbolic, or duplicate ZIP member');
+      }
+    }
+    if (archiveFiles.any((ArchiveFile entry) => entry.isSymbolicLink)) {
+      throw FormatException('$path contains symbolic ZIP members');
+    }
+    final libraries = <ArchiveFile>[
+      for (final ArchiveFile entry in archiveFiles)
+        if (entry.isFile && !entry.isSymbolicLink && _kAndroidEngineLibrary.hasMatch(entry.name))
+          entry,
+    ];
     if (libraries.length != 1) {
       throw FormatException(
         '$path must carry exactly one lib/<abi>/libflutter.so, not ${libraries.length}',

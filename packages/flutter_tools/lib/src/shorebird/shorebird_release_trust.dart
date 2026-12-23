@@ -18,6 +18,7 @@ library;
 
 import 'dart:convert';
 
+import 'package:collection/collection.dart' show ListEquality;
 import 'package:crypto/crypto.dart' show sha256;
 
 import '../base/file_system.dart';
@@ -203,16 +204,21 @@ List<_Key> _keys(Object? value, String what, {required bool delegated}) {
   return keys;
 }
 
-/// Parses a canonical JSON payload; any other encoding (whitespace,
+/// Parses a canonical JSON payload; any other encoding (BOM, whitespace,
 /// reordered or duplicated keys) is refused.
 Object? _payload(List<int> bytes, String what) {
+  final String text;
   final Object? value;
   try {
-    value = jsonDecode(utf8.decode(bytes));
+    text = utf8.decode(bytes);
+    if (utf8.encode(text).length != bytes.length) {
+      _malformed('$what payload is not canonical UTF-8');
+    }
+    value = decodeShorebirdJson(text, document: what);
   } on FormatException {
     _malformed('$what is not JSON');
   }
-  if (_canonical(value) != utf8.decode(bytes)) {
+  if (_canonical(value) != text) {
     _malformed('$what payload is not canonical JSON');
   }
   return value;
@@ -258,7 +264,7 @@ _Root _parseRoot(List<int> payload) {
   final Map<String, Object?> map = _object(envelope, const <String>{'payload', 'signatures'}, what);
   final List<int> payload = _b64(map['payload'], '$what.payload');
   final Object? list = map['signatures'];
-  if (list is! List<Object?> || list.isEmpty) {
+  if (list is! List<Object?> || list.isEmpty || list.length > 2 * _kMaxKeys) {
     _malformed('$what needs signatures');
   }
   final signatures = <String, List<int>>{};
@@ -393,7 +399,11 @@ ShorebirdReleaseTrust verifyShorebirdReleaseTrust(
   }
   final Object? decoded;
   try {
-    decoded = decodeShorebirdJson(utf8.decode(bundle), document: 'release trust');
+    final String text = utf8.decode(bundle);
+    if (utf8.encode(text).length != bundle.length) {
+      throw const FormatException('invalid UTF-8 encoding');
+    }
+    decoded = decodeShorebirdJson(text, document: 'release trust');
   } on FormatException {
     _malformed('release trust is not JSON');
   }
@@ -410,19 +420,20 @@ ShorebirdReleaseTrust verifyShorebirdReleaseTrust(
   if (chain is! List<Object?> || chain.length > _kMaxRootChain) {
     _malformed('root chain');
   }
+  const byteEquality = ListEquality<int>();
   for (final (int index, Object? envelope) in chain.indexed) {
     final (List<int> payload, Map<String, List<int>> signatures) = _open(envelope, 'root chain');
     final _Root next = _parseRoot(payload);
     if (next.version <= root.version) {
       if (index != 0 ||
-          base64.encode(payload) != base64.encode(pinnedRoot) ||
+          !byteEquality.equals(payload, pinnedRoot) ||
           _countValid(kShorebirdReleaseRootSignatureDomain, payload, signatures, root.keys) <
               root.threshold) {
         _fail('trust_unverified', 'invalid pinned or repeated root');
       }
       continue;
     }
-    if (next.version != root.version + 1) {
+    if (next.version - 1 != root.version) {
       _fail('trust_unverified', 'root chain gap');
     }
     if (_countValid(kShorebirdReleaseRootSignatureDomain, payload, signatures, root.keys) <
@@ -474,9 +485,16 @@ ShorebirdReleaseTrust verifyShorebirdReleaseTrust(
     for (final ShorebirdSigningRole role in ShorebirdSigningRole.values)
       role: _keys(rolesMap[role.wireName], 'delegated ${role.wireName} keys', delegated: true),
   };
+  final int totalDelegatedKeys = roles.values.fold(0, (int sum, List<_Key> k) => sum + k.length);
+  if (totalDelegatedKeys > _kMaxKeys) {
+    _malformed('delegated keys must have at most $_kMaxKeys keys');
+  }
   final Object? revoked = delegations['revoked_key_ids'];
+  final seenRevoked = <String>{};
   if (revoked is! List<Object?> ||
-      !revoked.every((Object? id) => id is String && _idPattern.hasMatch(id))) {
+      !revoked.every(
+        (Object? id) => id is String && _idPattern.hasMatch(id) && seenRevoked.add(id),
+      )) {
     _malformed('revoked key IDs');
   }
   final List<String> revokedIds = revoked.cast<String>();
@@ -490,6 +508,11 @@ ShorebirdReleaseTrust verifyShorebirdReleaseTrust(
       _malformed('role separation');
     }
   }
+  final DateTime issuedAt = _time(_string(delegations, 'issued_at', 'delegations'), 'issued_at');
+  final DateTime expiresAt = _time(_string(delegations, 'expires_at', 'delegations'), 'expires_at');
+  if (!issuedAt.isBefore(expiresAt)) {
+    _malformed('delegations expires_at must be after issued_at');
+  }
   return ShorebirdReleaseTrust._(
     rootVersion: root.version,
     rootSha256: 'sha256:${sha256.convert(root.payload)}',
@@ -497,8 +520,8 @@ ShorebirdReleaseTrust verifyShorebirdReleaseTrust(
     delegationsSha256: sha256.convert(payload).toString(),
     compactBundle: _canonical(decoded),
     rootExpiresAt: root.expiresAt,
-    issuedAt: _time(_string(delegations, 'issued_at', 'delegations'), 'issued_at'),
-    expiresAt: _time(_string(delegations, 'expires_at', 'delegations'), 'expires_at'),
+    issuedAt: issuedAt,
+    expiresAt: expiresAt,
     rootKeyIds: rootIds.toList(),
     roles: roles,
     revoked: revokedIds,
@@ -526,6 +549,9 @@ ShorebirdReleaseTrust loadShorebirdReleaseTrust(
   if (!trustFile.existsSync()) {
     throw FormatException('$kShorebirdReleaseTrustEnvVar does not exist: $trustPath');
   }
+  if (trustFile.lengthSync() > kShorebirdReleaseTrustMaxBytes) {
+    throw const FormatException('$kShorebirdReleaseTrustEnvVar exceeds the 32 KiB limit');
+  }
   final String minimum = environment[kShorebirdReleaseMinDelegationsVersionEnvVar] ?? '';
   if (minimum.isNotEmpty && !RegExp(r'^[1-9][0-9]{0,8}$').hasMatch(minimum)) {
     throw const FormatException(
@@ -537,6 +563,9 @@ ShorebirdReleaseTrust loadShorebirdReleaseTrust(
     pinnedRoot = base64.decode(pin);
   } on FormatException {
     throw const FormatException('$kShorebirdReleaseRootEnvVar is not base64');
+  }
+  if (base64.encode(pinnedRoot) != pin) {
+    throw const FormatException('$kShorebirdReleaseRootEnvVar is not canonical base64');
   }
   try {
     return verifyShorebirdReleaseTrust(
