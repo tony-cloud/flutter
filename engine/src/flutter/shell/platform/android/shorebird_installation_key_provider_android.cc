@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 #include "flutter/shell/platform/android/shorebird_installation_key_provider_android.h"
 
+#include <algorithm>
 #include <atomic>
 #include <utility>
 
@@ -51,10 +52,24 @@ bool ReadBytes(JNIEnv* env, jbyteArray array, uint8_t* bytes, size_t length) {
 }
 
 void WipeKeyArray(JNIEnv* env, jbyteArray array) {
+  if (!array) {
+    return;
+  }
+  const jsize len = env->GetArrayLength(array);
+  if (ClearException(env) || len <= 0) {
+    return;
+  }
   constexpr GrantKey zeros{};
-  env->SetByteArrayRegion(array, 0, zeros.size(),
-                         reinterpret_cast<const jbyte*>(zeros.data()));
-  ClearException(env);
+  const auto chunk_max = static_cast<jsize>(zeros.size());
+  for (jsize offset = 0; offset < len;) {
+    const jsize chunk = std::min(chunk_max, len - offset);
+    env->SetByteArrayRegion(array, offset, chunk,
+                            reinterpret_cast<const jbyte*>(zeros.data()));
+    if (ClearException(env)) {
+      return;
+    }
+    offset += chunk;
+  }
 }
 
 class AndroidKeyStore final : public InstallationKeyStore {

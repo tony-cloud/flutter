@@ -24,6 +24,7 @@
 #include "flutter/shell/common/shorebird/updater.h"
 #include "flutter/shell/common/switches.h"
 #include "fml/logging.h"
+#include "openssl/crypto.h"
 #include "shell/platform/embedder/embedder.h"
 #include "third_party/dart/runtime/include/dart_native_api.h"
 
@@ -361,11 +362,20 @@ void BindInterpreterOperations(Settings& settings) {
               [attempt, id = patch.selection_id](
                   const shorebird::InterpreterArtifactDigest& digest,
                   std::string_view key_id, uint8_t* out) {
+                if (!out) {
+                  return false;
+                }
                 auto& updater = shorebird::Updater::Instance();
-                return updater.AllowsStartupWork(attempt) &&
-                       updater.ResolveInterpreterKeyV3(id, digest.data(),
-                                                       key_id, out) &&
-                       updater.AllowsStartupWork(attempt);
+                if (!updater.AllowsStartupWork(attempt) ||
+                    !updater.ResolveInterpreterKeyV3(id, digest.data(),
+                                                     key_id, out)) {
+                  return false;
+                }
+                if (!updater.AllowsStartupWork(attempt)) {
+                  OPENSSL_cleanse(out, 32);
+                  return false;
+                }
+                return true;
               };
         }
         patch.allow_operation = [attempt] {

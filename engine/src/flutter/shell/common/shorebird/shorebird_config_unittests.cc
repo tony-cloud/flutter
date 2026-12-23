@@ -167,6 +167,52 @@ TEST(Shorebird, V2OriginalBytecodeStreamIsIndependentOwnedAndFreshOnEveryOpen) {
   EXPECT_FALSE(ConfigurePreparedSelection(config, assets.path(), "ios", "x86_64"));
 }
 
+TEST(Shorebird, InitializeWithReleaseBaselineRejectsMismatchedBaseline) {
+  ResetReleaseBaselineForTesting();
+  const fml::ScopedCleanupClosure reset_baseline(
+      ResetReleaseBaselineForTesting);
+  ScopedMockUpdater fixture;
+  fml::ScopedTemporaryDirectory assets;
+  auto write = [&](const char* name, const std::string& data) {
+    std::ofstream stream(fml::paths::JoinPaths({assets.path(), name}),
+                         std::ios::binary);
+    stream << data;
+  };
+  const std::string hash(64, 'a');
+  const auto scope =
+      R"({"app_id":"app","release_version":"1.0+1","platform":"ios","arch":"aarch64","base_artifact_hash":")" +
+      hash +
+      R"(","host_abi_hash":null,"runtime_profile":"interpreter-structural"})";
+  write("shorebird_release_scope_ios_aarch64.json", scope);
+  write(shorebird::kInterpreterBaseAsset, "original-released-bytecode");
+
+  shorebird::AppConfig first;
+  first.release_version = "1.0+1";
+  first.yaml_config =
+      "selection_protocol: 2\napp_id: app\n"
+      "aot_patch_runtime_mode: dart-bytecode-interpreter\n"
+      "aot_patch_structural_updates: true\naot_patch_base_snapshot_hash: " +
+      hash + "\n";
+  const InstalledShorebirdPolicy first_policy(first.yaml_config);
+  ASSERT_TRUE(first_policy.admitted());
+  first.startup_attempt = first_policy.attempt();
+  ASSERT_TRUE(
+      ConfigurePreparedSelection(first, assets.path(), "ios", "aarch64"));
+  ASSERT_EQ(InitializeWithReleaseBaseline(first),
+            shorebird::StartupResult::kAdmitted);
+
+  write(shorebird::kInterpreterBaseAsset, "mutated-released-bytecode");
+  shorebird::AppConfig second = first;
+  const InstalledShorebirdPolicy second_policy(second.yaml_config);
+  ASSERT_TRUE(second_policy.admitted());
+  second.startup_attempt = second_policy.attempt();
+  ASSERT_TRUE(
+      ConfigurePreparedSelection(second, assets.path(), "ios", "aarch64"));
+  EXPECT_EQ(InitializeWithReleaseBaseline(second),
+            shorebird::StartupResult::kConfigurationRefused);
+  EXPECT_FALSE(fixture.updater().AllowsStartupWork(second_policy.attempt()));
+}
+
 TEST(Shorebird, MacFullScopeAcceptsBothWireArchitecturesAndRejectsReplay) {
   fml::ScopedTemporaryDirectory assets;
   {

@@ -183,23 +183,33 @@ shorebird::StartupResult InitializeWithReleaseBaseline(
     return updater.InitForStartup(config, establish_host);
   }
   {
-    std::lock_guard<std::mutex> lock(baseline_mutex);
-    if (baseline_bytes && (baseline_identity != config.release_scope_json ||
-                           *baseline_bytes != *config.release_baseline)) {
+    bool mismatch = false;
+    {
+      std::lock_guard<std::mutex> lock(baseline_mutex);
+      mismatch = baseline_bytes &&
+                 (baseline_identity != config.release_scope_json ||
+                  *baseline_bytes != *config.release_baseline);
+    }
+    if (mismatch) {
       return RefuseShorebirdConfiguration(config.startup_attempt);
     }
   }
   auto previous = std::exchange(attempt_baseline, config.release_baseline);
   const auto result = updater.InitForStartup(config, establish_host);
   attempt_baseline = std::move(previous);
-  if (result == shorebird::StartupResult::kAdmitted &&
-      updater.AllowsStartupWork(config.startup_attempt)) {
-    std::lock_guard<std::mutex> lock(baseline_mutex);
-    if (!baseline_bytes) {
-      baseline_identity = config.release_scope_json;
-      baseline_bytes = config.release_baseline;
-    } else if (baseline_identity != config.release_scope_json ||
-               *baseline_bytes != *config.release_baseline) {
+  if (result == shorebird::StartupResult::kAdmitted) {
+    bool mismatch = false;
+    {
+      std::lock_guard<std::mutex> lock(baseline_mutex);
+      if (!baseline_bytes) {
+        baseline_identity = config.release_scope_json;
+        baseline_bytes = config.release_baseline;
+      } else if (baseline_identity != config.release_scope_json ||
+                 *baseline_bytes != *config.release_baseline) {
+        mismatch = true;
+      }
+    }
+    if (mismatch) {
       return RefuseShorebirdConfiguration(config.startup_attempt);
     }
   }

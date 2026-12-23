@@ -4,6 +4,8 @@
 
 #include "flutter/runtime/shorebird/patch_mapping.h"
 
+#include <utility>
+
 #include "third_party/dart/runtime/include/dart_native_api.h"
 
 namespace flutter {
@@ -14,8 +16,15 @@ std::shared_ptr<PatchMapping> PatchMapping::CreateIsolateData(
     return nullptr;
   }
   const uint8_t* data = entry->isolate_data();
-  size_t size = Dart_SnapshotDataSize(data);
-  return std::shared_ptr<PatchMapping>(new PatchMapping(entry, data, size));
+  if (data == nullptr) {
+    return nullptr;
+  }
+  const intptr_t size = Dart_SnapshotDataSize(data);
+  if (size <= 0) {
+    return nullptr;
+  }
+  return std::shared_ptr<PatchMapping>(
+      new PatchMapping(std::move(entry), data, static_cast<size_t>(size)));
 }
 
 std::shared_ptr<PatchMapping> PatchMapping::CreateIsolateInstructions(
@@ -24,8 +33,15 @@ std::shared_ptr<PatchMapping> PatchMapping::CreateIsolateInstructions(
     return nullptr;
   }
   const uint8_t* data = entry->isolate_instructions();
-  size_t size = Dart_SnapshotInstrSize(data);
-  return std::shared_ptr<PatchMapping>(new PatchMapping(entry, data, size));
+  if (data == nullptr) {
+    return nullptr;
+  }
+  const intptr_t size = Dart_SnapshotInstrSize(data);
+  if (size <= 0) {
+    return nullptr;
+  }
+  return std::shared_ptr<PatchMapping>(
+      new PatchMapping(std::move(entry), data, static_cast<size_t>(size)));
 }
 
 PatchMapping::PatchMapping(std::shared_ptr<PatchCacheEntry> entry,

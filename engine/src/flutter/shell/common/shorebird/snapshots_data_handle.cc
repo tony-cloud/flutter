@@ -1,5 +1,9 @@
 #include "flutter/shell/common/shorebird/snapshots_data_handle.h"
 
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+
 #include "third_party/dart/runtime/include/dart_native_api.h"
 
 namespace flutter {
@@ -39,21 +43,32 @@ size_t SnapshotsDataHandle::AbsoluteOffsetForIndex(BlobsIndex index) {
 
 BlobsIndex SnapshotsDataHandle::IndexForAbsoluteOffset(int64_t offset,
                                                        BlobsIndex start_index) {
-  size_t start_offset = AbsoluteOffsetForIndex(start_index);
+  if (blobs_.empty()) {
+    return {0, 0};
+  }
+  const size_t start_offset = AbsoluteOffsetForIndex(start_index);
+  const size_t full_size = FullSize();
+  size_t dest_offset = 0;
   if (offset < 0) {
-    if ((size_t)abs(offset) > start_offset) {
+    const uint64_t abs_offset = static_cast<uint64_t>(-(offset + 1)) + 1;
+    if (abs_offset > start_offset) {
       FML_LOG(WARNING)
           << "Offset is before the beginning of SnapshotsData. Returning 0, 0";
       return {0, 0};
     }
-  } else if (offset + start_offset >= FullSize()) {
-    FML_LOG(WARNING) << "Target offset is past the end of SnapshotsData ("
-                     << offset + start_offset << ", blobs size:" << FullSize()
-                     << "). Returning last blob index and offset";
-    return {blobs_.size(), blobs_.back()->GetSize()};
+    dest_offset = start_offset - static_cast<size_t>(abs_offset);
+  } else {
+    const uint64_t pos_offset = static_cast<uint64_t>(offset);
+    if (start_offset >= full_size || pos_offset >= full_size - start_offset) {
+      FML_LOG(WARNING) << "Target offset is past the end of SnapshotsData ("
+                       << start_offset << " + " << pos_offset
+                       << ", blobs size:" << full_size
+                       << "). Returning last blob index and offset";
+      return {blobs_.size(), blobs_.back()->GetSize()};
+    }
+    dest_offset = start_offset + static_cast<size_t>(pos_offset);
   }
 
-  size_t dest_offset = start_offset + offset;
   BlobsIndex index = {0, 0};
   for (const auto& blob : blobs_) {
     if (dest_offset < blob->GetSize()) {
@@ -70,9 +85,17 @@ BlobsIndex SnapshotsDataHandle::IndexForAbsoluteOffset(int64_t offset,
 
 std::unique_ptr<SnapshotsDataHandle> SnapshotsDataHandle::createForSnapshots(
     const DartSnapshot& base_snapshot) {
-  return createForSnapshots(
-      base_snapshot, Dart_SnapshotDataSize(base_snapshot.GetDataMapping()),
-      Dart_SnapshotInstrSize(base_snapshot.GetInstructionsMapping()));
+  const intptr_t data_size =
+      Dart_SnapshotDataSize(base_snapshot.GetDataMapping());
+  const intptr_t instructions_size =
+      Dart_SnapshotInstrSize(base_snapshot.GetInstructionsMapping());
+  if (data_size <= 0 || instructions_size <= 0) {
+    FML_LOG(ERROR) << "Invalid snapshot sizes: data=" << data_size
+                   << " instructions=" << instructions_size;
+    return nullptr;
+  }
+  return createForSnapshots(base_snapshot, static_cast<size_t>(data_size),
+                            static_cast<size_t>(instructions_size));
 }
 
 std::unique_ptr<SnapshotsDataHandle> SnapshotsDataHandle::createForSnapshots(
@@ -119,15 +142,16 @@ uintptr_t SnapshotsDataHandle::Read(uint8_t* buffer, uintptr_t length) {
       // We have read all blobs.
       break;
     }
-    intptr_t remaining_blob_length =
-        blobs_[current_index_.blob]->GetSize() - current_index_.offset;
-    if (remaining_blob_length <= 0) {
+    const size_t blob_size = blobs_[current_index_.blob]->GetSize();
+    if (current_index_.offset >= blob_size) {
       // We have read all bytes in this blob.
       current_index_.blob++;
       current_index_.offset = 0;
       continue;
     }
-    intptr_t bytes_to_read = fmin(length - bytes_read, remaining_blob_length);
+    const size_t remaining_blob_length = blob_size - current_index_.offset;
+    const size_t bytes_to_read = std::min<size_t>(
+        static_cast<size_t>(length - bytes_read), remaining_blob_length);
     memcpy(buffer + bytes_read,
            blobs_[current_index_.blob]->GetMapping() + current_index_.offset,
            bytes_to_read);
@@ -148,7 +172,9 @@ int64_t SnapshotsDataHandle::Seek(int64_t offset, int32_t whence) {
       start_index = {0, 0};
       break;
     case SEEK_END:
-      start_index = {blobs_.size(), blobs_.back()->GetSize()};
+      start_index = blobs_.empty()
+                        ? BlobsIndex{0, 0}
+                        : BlobsIndex{blobs_.size(), blobs_.back()->GetSize()};
       break;
     default:
       FML_CHECK(false) << "Unrecognized whence value in Seek: " << whence;

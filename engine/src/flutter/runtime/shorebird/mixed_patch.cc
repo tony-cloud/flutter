@@ -14,6 +14,7 @@
 #include "openssl/sha.h"
 #include "third_party/dart/runtime/bin/elf_loader.h"
 #include "third_party/dart/runtime/include/dart_mixed_mode_api.h"
+#include "third_party/dart/runtime/include/dart_native_api.h"
 
 namespace flutter {
 namespace shorebird {
@@ -76,9 +77,16 @@ const char* ParseVmcode(const uint8_t* bytes,
   if (release_text == nullptr) {
     return "no release text to check the patch against";
   }
+  const uint32_t expected_text_size = ReadU32(bytes + 112);
+  const intptr_t actual_text_size = Dart_SnapshotInstrSize(release_text);
+  if (actual_text_size <= 0 ||
+      static_cast<uint64_t>(expected_text_size) !=
+          static_cast<uint64_t>(actual_text_size)) {
+    return "patch release text size mismatch";
+  }
   // The release text hash covers the shipped App.framework _kDartSnapshotText
   // region, `release text image size` bytes long (COMPILER_LINKER.md 6.1).
-  SHA256(release_text, ReadU32(bytes + 112), digest);
+  SHA256(release_text, expected_text_size, digest);
   if (memcmp(digest, bytes + 48, sizeof(digest)) != 0) {
     return "patch was linked against a different release";
   }

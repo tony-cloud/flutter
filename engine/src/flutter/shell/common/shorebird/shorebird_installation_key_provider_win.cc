@@ -210,8 +210,13 @@ class PrivateSecurity {
       if (!IsValidSid(sid)) {
         return false;
       }
-      has_user = has_user || EqualSid(user_, sid);
-      has_system = has_system || IsWellKnownSid(sid, WinLocalSystemSid);
+      const bool is_user = EqualSid(user_, sid) != FALSE;
+      const bool is_system = IsWellKnownSid(sid, WinLocalSystemSid) != FALSE;
+      if (!is_user && !is_system) {
+        return false;
+      }
+      has_user = has_user || is_user;
+      has_system = has_system || is_system;
     }
     return has_user && has_system;
   }

@@ -1,3 +1,4 @@
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -243,6 +244,35 @@ TEST(SnapshotsDataHandle, CreateForSnapshotsKeepsEmptyInstructionsRegion) {
                                                         instructions.size());
 
   EXPECT_EQ(handle->FullSize(), data.size());
+}
+
+TEST(SnapshotsDataHandle, SeekEmptyBlobsDoesNotCrash) {
+  std::vector<std::string> blobs = {};
+  std::unique_ptr<SnapshotsDataHandle> blobs_handle = MakeHandle(blobs);
+
+  EXPECT_EQ(blobs_handle->FullSize(), 0u);
+  EXPECT_EQ(blobs_handle->Seek(0, SEEK_SET), 0);
+  EXPECT_EQ(blobs_handle->Seek(0, SEEK_END), 0);
+  EXPECT_EQ(blobs_handle->Seek(-1, SEEK_CUR), 0);
+  EXPECT_EQ(blobs_handle->Seek(10, SEEK_CUR), 0);
+
+  uint8_t buffer[4] = {};
+  EXPECT_EQ(blobs_handle->Read(buffer, sizeof(buffer)), 0u);
+}
+
+TEST(SnapshotsDataHandle, SeekExtremeOffsetsDoesNotOverflow) {
+  std::vector<std::string> blobs = {"abc", "def", "ghi", "jkl"};
+  std::unique_ptr<SnapshotsDataHandle> blobs_handle = MakeHandle(blobs);
+  const auto full_size = static_cast<int64_t>(blobs_handle->FullSize());
+
+  EXPECT_EQ(blobs_handle->Seek(4, SEEK_SET), 4);
+  EXPECT_EQ(blobs_handle->Seek(std::numeric_limits<int64_t>::min(), SEEK_CUR),
+            0);
+  EXPECT_EQ(blobs_handle->Seek(4, SEEK_SET), 4);
+  EXPECT_EQ(blobs_handle->Seek(std::numeric_limits<int64_t>::max(), SEEK_CUR),
+            full_size);
+  EXPECT_EQ(blobs_handle->Seek(std::numeric_limits<int64_t>::min(), SEEK_END),
+            0);
 }
 
 }  // namespace testing

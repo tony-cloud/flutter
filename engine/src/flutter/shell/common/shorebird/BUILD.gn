@@ -219,6 +219,7 @@ source_set("shorebird") {
     "//flutter/runtime/shorebird:interpreter_patch",
     "//flutter/shell/common",
     "//flutter/shell/platform/embedder:embedder_headers",
+    "//flutter/third_party/boringssl",
     "//flutter/third_party/rapidjson",
   ]
 }

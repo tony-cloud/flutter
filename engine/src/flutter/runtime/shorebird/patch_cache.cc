@@ -47,7 +47,15 @@ std::shared_ptr<PatchCacheEntry> PatchCacheEntry::Create(
       Dart_LoadELF(path.c_str(), 0, &error, &isolate_data, &isolate_instrs);
 
   if (elf == nullptr) {
-    FML_LOG(ERROR) << "Failed to load patch at " << path << " error: " << error;
+    FML_LOG(ERROR) << "Failed to load patch at " << path
+                   << " error: " << (error != nullptr ? error : "unknown");
+    return nullptr;
+  }
+
+  if (isolate_data == nullptr || isolate_instrs == nullptr) {
+    FML_LOG(ERROR) << "Loaded patch ELF at " << path
+                   << " is missing isolate snapshot symbols";
+    Dart_UnloadELF(elf);
     return nullptr;
   }
 
@@ -124,7 +132,12 @@ std::shared_ptr<const fml::Mapping> TryLoadFromPatch(
 
   // Check if the first path is a Shorebird patch (.vmcode file)
   const auto& patch_path = native_library_paths.front();
-  bool is_patch = patch_path.find(".vmcode") != std::string::npos;
+  constexpr char kVmcodeSuffix[] = ".vmcode";
+  constexpr size_t kVmcodeSuffixLen = sizeof(kVmcodeSuffix) - 1;
+  const bool is_patch =
+      patch_path.size() > kVmcodeSuffixLen &&
+      patch_path.compare(patch_path.size() - kVmcodeSuffixLen, kVmcodeSuffixLen,
+                         kVmcodeSuffix) == 0;
   if (!is_patch) {
     return nullptr;
   }
@@ -145,12 +158,22 @@ std::shared_ptr<const fml::Mapping> TryLoadFromPatch(
     return nullptr;
   }
 
+  std::shared_ptr<const fml::Mapping> mapping;
   if (symbol == PatchSymbol::kIsolateData) {
     FML_LOG(INFO) << "Loading isolate data from patch";
-    return PatchMapping::CreateIsolateData(cache_entry);
+    mapping = PatchMapping::CreateIsolateData(cache_entry);
+  } else {
+    FML_LOG(INFO) << "Loading isolate instructions from patch";
+    mapping = PatchMapping::CreateIsolateInstructions(cache_entry);
   }
-  FML_LOG(INFO) << "Loading isolate instructions from patch";
-  return PatchMapping::CreateIsolateInstructions(cache_entry);
+  if (!mapping) {
+    FML_LOG(ERROR) << "Shorebird: patch snapshot invalid, running base code "
+                      "from the app image instead of "
+                   << patch_path;
+    shorebird::Updater::Instance().ReportLaunchFailure();
+    return nullptr;
+  }
+  return mapping;
 }
 
 }  // namespace flutter

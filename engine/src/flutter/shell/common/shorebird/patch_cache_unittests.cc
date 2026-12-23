@@ -43,6 +43,15 @@ TEST(TryLoadFromPatch, ChecksOnlyFirstPath) {
   EXPECT_EQ(result, nullptr);
 }
 
+TEST(TryLoadFromPatch, ReturnsNullptrWhenVmcodeIsNotSuffix) {
+  for (const auto* path : {"/path/to/patch.vmcode.so",
+                           "/path/.vmcode/libapp.so", ".vmcode"}) {
+    std::vector<std::string> paths = {path};
+    EXPECT_EQ(TryLoadFromPatch(paths, PatchSymbol::kIsolateData), nullptr)
+        << path;
+  }
+}
+
 TEST(PatchCache, GetOrLoadReturnsNullptrForNonexistentFile) {
   auto result =
       PatchCache::Instance().GetOrLoad("/nonexistent/path/to/file.vmcode");
