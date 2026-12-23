@@ -83,7 +83,7 @@ namespace {
 /// If we round up, it drops down a half.  If we round down it bumps up a half.
 Scalar RoundToHalf(Scalar x) {
   Scalar whole;
-  std::modf(x, &whole);
+  static_cast<void>(std::modf(x, &whole));
   return whole + 0.5;
 }
 }  // namespace
