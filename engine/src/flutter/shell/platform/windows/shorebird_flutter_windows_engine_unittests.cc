@@ -279,7 +279,14 @@ TEST_F(ShorebirdFlutterWindowsEngineTest,
        FailedPreparationNeverLoadsBundledOrLegacyCode) {
   auto engine = BuildEngine();
   EXPECT_FALSE(engine->Run());
+#if SHOREBIRD_SECURITY_HARDENED
+  // Hardened LoadPreparedBootSource retries once for an explicit BASE fallback
+  // when preparation returns nullptr, and still refuses to load bundled or
+  // legacy code when the fallback also fails.
+  EXPECT_EQ(updater_->prepare_count, 2);
+#else
   EXPECT_EQ(updater_->prepare_count, 1);
+#endif
   EXPECT_TRUE(updater_->begun.empty());
   EXPECT_TRUE(updater_->aborted.empty());
   EXPECT_TRUE(path_loads_.empty());
