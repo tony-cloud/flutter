@@ -38,6 +38,16 @@ constexpr char kServiceInterface[] = "org.freedesktop.Secret.Service";
 constexpr char kCollectionInterface[] = "org.freedesktop.Secret.Collection";
 constexpr char kItemInterface[] = "org.freedesktop.Secret.Item";
 constexpr char kContentType[] = "application/octet-stream";
+
+bool IsAcceptedSecretContentType(std::string_view content_type) {
+  // Secret Service backends such as gnome-keyring-daemon do not persist
+  // per-item MIME content types and return "text/plain" (or
+  // "text/plain; charset=utf8") even for binary secrets stored with
+  // "application/octet-stream". Decrypted bytes are still bound to the
+  // session, context prefix, and strict PKCS#8 / 32-byte key parsers.
+  return content_type == kContentType || content_type == "text/plain" ||
+         content_type == "text/plain; charset=utf8";
+}
 constexpr char kInstallDomain[] = "open-shorebird.installation.v3:";
 constexpr char kMarkerFile[] = "identity";
 constexpr char kMarkerVersion[] = "SHOREBIRD-LINUX-SECRET-SERVICE-SOFTWARE-1";
@@ -362,7 +372,7 @@ class SecretSession {
         g_variant_get_fixed_array(iv, &iv_size, 1));
     const auto* ciphertext_data = static_cast<const uint8_t*>(
         g_variant_get_fixed_array(ciphertext, &ciphertext_size, 1));
-    if (session_ != session || std::string_view(content_type) != kContentType ||
+    if (session_ != session || !IsAcceptedSecretContentType(content_type) ||
         iv_size != kBlockSize || ciphertext_size == 0 ||
         ciphertext_size > output.bytes.size() ||
         ciphertext_size % kBlockSize != 0) {

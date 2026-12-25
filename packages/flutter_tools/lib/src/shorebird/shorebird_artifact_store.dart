@@ -51,12 +51,16 @@ class ShorebirdArtifactStore {
 
   Directory get _internal => _root.childDirectory('bin').childDirectory('internal');
   Directory get _cache => _root.childDirectory('bin').childDirectory('cache');
+  String get _privateScope => sha256
+      .convert(
+        utf8.encode('${resolver.pins.toolchainHex}\n${resolver.pins.catalogSha256}\n$host'),
+      )
+      .toString()
+      .substring(0, 32);
   Directory get _private => _cache
       .childDirectory('shorebird')
       .childDirectory('installed')
-      .childDirectory(resolver.pins.toolchainHex)
-      .childDirectory(resolver.pins.catalogSha256)
-      .childDirectory(host);
+      .childDirectory(_privateScope);
   bool get _windows => host.startsWith('windows-');
 
   Never _fail(String reason) => throw ShorebirdOriginException(reason);
@@ -693,11 +697,13 @@ class ShorebirdArtifactStore {
     if (!artifact.custom || artifact.sha256 == null) {
       _fail('The selected tool $name has no signed custom artifact.');
     }
-    final routeKey = sha256.convert(utf8.encode(route)).toString();
+    final toolKey = sha256
+        .convert(utf8.encode('$route\n${artifact.sha256!}'))
+        .toString()
+        .substring(0, 32);
     final Directory destination = _private
         .childDirectory('tools')
-        .childDirectory(routeKey)
-        .childDirectory(artifact.sha256!);
+        .childDirectory(toolKey);
     final expected = <String, ShorebirdMember>{};
     final String member;
     if (artifact.members == null) {
