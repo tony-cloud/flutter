@@ -5,10 +5,12 @@
 import 'package:meta/meta.dart';
 
 import '../../artifacts.dart';
+import '../../base/file_system.dart';
 import '../../base/io.dart';
 import '../../build_info.dart';
 import '../../darwin/darwin.dart';
 import '../../globals.dart' as globals show stdio;
+import '../../shorebird/shorebird_framework_copy.dart';
 import '../build_system.dart';
 
 abstract class UnpackDarwin extends Target {
@@ -41,6 +43,11 @@ abstract class UnpackDarwin extends Target {
       environmentType: environmentType,
     );
 
+    final Directory? freshCopy = await shorebirdPrepareFrameworkCopy(
+      environment,
+      basePath,
+      darwinPlatform.frameworkName,
+    );
     final ProcessResult result = await environment.processManager.run(<String>[
       'rsync',
       '-av',
@@ -56,6 +63,9 @@ abstract class UnpackDarwin extends Target {
         'Failed to copy framework (exit ${result.exitCode}:\n'
         '${result.stdout}\n---\n${result.stderr}',
       );
+    }
+    if (freshCopy != null) {
+      await shorebirdMakeFrameworkWritable(environment, freshCopy);
     }
   }
 
