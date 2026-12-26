@@ -222,15 +222,19 @@ class ShorebirdArtifactResolver {
     return _observedAppleClaim;
   }
 
-  bool get isManagedAppleInterpreter {
+  bool get isManagedApple {
     if (!_requiresAppleInstallation) {
       return false;
     }
-    if (!isManagedInstallation || !pins.appleInterpreter) {
+    if (!isManagedInstallation || (!pins.appleInterpreter && !pins.iosAotLink)) {
       throw ShorebirdOriginException('The protected Apple authority requires its installed scope.');
     }
     return true;
   }
+
+  bool get isManagedAppleInterpreter => isManagedApple && pins.appleInterpreter;
+
+  bool get isManagedIosAotLink => isManagedApple && pins.iosAotLink;
 
   bool _hasAppleClaim() {
     final File lock = _internal.childFile('shorebird_dart_sdk.pins');
@@ -240,7 +244,9 @@ class ShorebirdArtifactResolver {
     final bool appleLock =
         lock.existsSync() &&
         lock.lengthSync() <= 16 * 1024 &&
-        lock.readAsLinesSync().contains('local_scope $shorebirdAppleInterpreterScope');
+        lock.readAsLinesSync().any(
+          (String line) => shorebirdAppleScopes.any((String kind) => line == 'local_scope $kind'),
+        );
     final bool appleAuthority =
         authority.existsSync() &&
         authority.lengthSync() <= 1024 &&
@@ -248,8 +254,11 @@ class ShorebirdArtifactResolver {
     final bool appleScope =
         scope.existsSync() &&
         scope.lengthSync() <= 16 * 1024 &&
-        scope.readAsStringSync().contains(shorebirdAppleInterpreterScope);
-    return appleLock || appleAuthority || appleScope;
+        shorebirdAppleScopes.any(scope.readAsStringSync().contains);
+    return appleLock ||
+        appleAuthority ||
+        appleScope ||
+        shorebirdSignedAppleClaimed(metadata.parent);
   }
 
   bool get isHardened =>
@@ -278,7 +287,7 @@ class ShorebirdArtifactResolver {
   }
 
   bool get offlineByDefault =>
-      isManagedAppleInterpreter ||
+      isManagedApple ||
       const <String>{'1', 'true'}.contains(_environment['SHOREBIRD_ARTIFACT_OFFLINE']);
 
   late final ShorebirdArtifactPins pins = ShorebirdArtifactPins.load(
@@ -296,7 +305,7 @@ class ShorebirdArtifactResolver {
     if (origins.mode != ShorebirdOriginMode.split) {
       throw ShorebirdOriginException('Hardened Flutter requires split artifact origins.');
     }
-    if (isManagedAppleInterpreter) {
+    if (isManagedApple) {
       return protectedAppleCatalog;
     }
     final Future<ShorebirdArtifactCatalog> pending = _pinnedCatalog ??= _loadPinnedCatalog(
@@ -405,8 +414,15 @@ class ShorebirdArtifactResolver {
   }
 
   void verifyProtectedApplePaths(Iterable<String> paths) {
-    if (!isManagedAppleInterpreter ||
-        !shorebirdAppleMountsValid(_internal.parent.parent.parent.path, paths)) {
+    final Directory root = _internal.parent.parent.parent;
+    final ShorebirdSignedApple? signedApple = isManagedApple ? pins.signedApple : null;
+    if (signedApple != null) {
+      if (!shorebirdSignedAppleValid(root, paths, signedApple)) {
+        throw ShorebirdOriginException('The signed Apple installation failed verification.');
+      }
+      return;
+    }
+    if (!isManagedApple || !shorebirdAppleMountsValid(root.path, paths)) {
       throw ShorebirdOriginException(
         'Select a protected Apple installation on the boot Data volume.',
       );
@@ -532,7 +548,7 @@ class ShorebirdArtifactResolver {
         members: artifact.members,
       );
     }
-    if (isManagedAppleInterpreter) {
+    if (isManagedApple) {
       throw ShorebirdOriginException('No installed Apple artifact route $route.');
     }
     if (shorebirdKnownOfficialArtifact(route)) {

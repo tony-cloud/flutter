@@ -262,12 +262,17 @@ class Cache {
     warn: (String message) => _logger.printWarning(message),
   );
 
+  bool get shorebirdManagedApple =>
+      (_rootOverride != null || flutterRoot != null) && shorebirdArtifactResolver.isManagedApple;
+
   bool get shorebirdManagedAppleInterpreter =>
-      (_rootOverride != null || flutterRoot != null) &&
-      shorebirdArtifactResolver.isManagedAppleInterpreter;
+      shorebirdManagedApple && shorebirdArtifactResolver.isManagedAppleInterpreter;
+
+  bool get shorebirdManagedIosAotLink =>
+      shorebirdManagedApple && shorebirdArtifactResolver.isManagedIosAotLink;
 
   String? get shorebirdManagedCocoaPodsRoot {
-    if (!shorebirdManagedAppleInterpreter) {
+    if (!shorebirdManagedApple) {
       return null;
     }
     final Directory root = _rootOverride ?? _fileSystem.directory(flutterRoot);
@@ -433,7 +438,7 @@ class Cache {
   }
 
   Future<void> verifyShorebirdHostEngine() async {
-    if (shorebirdManagedAppleInterpreter) {
+    if (shorebirdManagedApple) {
       _verifyImmutableAppleArtifacts();
       return;
     }
@@ -590,16 +595,19 @@ class Cache {
   }
 
   Directory _shorebirdWritableDirectory(String name) {
-    final bool managedApple = shorebirdManagedAppleInterpreter;
+    final bool managedApple = shorebirdManagedApple;
     if (managedApple && name != 'state') {
       throwToolExit('The protected Apple installation allocates only build state for writes.');
     }
     final Directory shorebird = getRoot().childDirectory('shorebird');
     final Directory directory = shorebird.childDirectory(name);
+    final FileSystemEntityType expected =
+        managedApple && shorebirdArtifactResolver.pins.signedApple != null
+        ? FileSystemEntityType.link
+        : FileSystemEntityType.directory;
     if (_fileSystem.typeSync(shorebird.path, followLinks: false) !=
             FileSystemEntityType.directory ||
-        _fileSystem.typeSync(directory.path, followLinks: false) !=
-            FileSystemEntityType.directory) {
+        _fileSystem.typeSync(directory.path, followLinks: false) != expected) {
       throwToolExit('Managed Flutter cache $name is unavailable. Repair the installed SDK.');
     }
     if (managedApple) {
@@ -610,7 +618,7 @@ class Cache {
 
   /// Allocated writable parent for temporary build projects used by precache.
   Directory get workingDirectory {
-    if (shorebirdManagedAppleInterpreter) {
+    if (shorebirdManagedApple) {
       return _shorebirdWritableDirectory('state');
     }
     return shorebirdArtifactResolver.isManagedInstallation
@@ -924,9 +932,8 @@ class Cache {
   }
 
   /// Return the top-level directory for artifact downloads.
-  Directory getDownloadDir() => shorebirdManagedAppleInterpreter
-      ? _shorebirdWritableDirectory('state')
-      : getCacheDir('downloads');
+  Directory getDownloadDir() =>
+      shorebirdManagedApple ? _shorebirdWritableDirectory('state') : getCacheDir('downloads');
 
   /// Return the top-level mutable directory in the cache; this is `bin/cache/artifacts`.
   Directory getCacheArtifacts() => getCacheDir('artifacts');
@@ -1093,16 +1100,18 @@ class Cache {
 
   /// Update the cache to contain all `requiredArtifacts`.
   Future<void> updateAll(Set<DevelopmentArtifact> requiredArtifacts, {bool offline = false}) async {
-    if (shorebirdManagedAppleInterpreter) {
-      const supported = <DevelopmentArtifact>{
+    if (shorebirdManagedApple) {
+      final supported = <DevelopmentArtifact>{
         DevelopmentArtifact.universal,
         DevelopmentArtifact.informative,
-        DevelopmentArtifact.macOS,
+        if (shorebirdManagedIosAotLink) DevelopmentArtifact.iOS else DevelopmentArtifact.macOS,
       };
       if (!supported.containsAll(requiredArtifacts) ||
           includeAllPlatforms ||
           useUnsignedMacBinaries) {
-        throwToolExit('The protected Apple installation supplies the macOS release toolchain.');
+        throwToolExit(
+          'The protected Apple installation supplies only its selected release toolchain.',
+        );
       }
       _verifyImmutableAppleArtifacts();
       return;

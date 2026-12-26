@@ -559,6 +559,88 @@ class CheckedStartupAttemptTest : public ::testing::Test {
 
 }  // namespace
 
+TEST_F(CheckedStartupAttemptTest, V3AotLinkRequiresCommittedLeaseAndRootMain) {
+  auto config = V3Configuration();
+  config.ios_aot_link = true;
+  ASSERT_TRUE(updater_->Init(config));
+  const auto attempt = config.startup_attempt;
+  const auto lease = updater_->PrepareStartupSource(attempt);
+  ASSERT_TRUE(lease);
+  updater_->RecordAotLink(attempt, *lease, 17);
+  EXPECT_FALSE(updater_->CurrentAotLinkActivation());
+  ASSERT_TRUE(Load(config));
+  EXPECT_FALSE(updater_->CurrentAotLinkActivation());
+  updater_->RecordAotLink(attempt, *lease, 17);
+  auto activation = updater_->CurrentAotLinkActivation();
+  ASSERT_TRUE(activation);
+  EXPECT_EQ(activation->selection_id, 41u);
+  EXPECT_EQ(activation->patch_number, 7u);
+  EXPECT_EQ(activation->linked_entries, 17u);
+  EXPECT_FALSE(activation->main_succeeded);
+  ASSERT_TRUE(
+      BindSettings(config).shorebird_checked_main_result_callback(true));
+  activation = updater_->CurrentAotLinkActivation();
+  ASSERT_TRUE(activation);
+  EXPECT_TRUE(activation->main_succeeded);
+  EXPECT_FALSE(updater_->Init(Configuration(false)));
+  EXPECT_FALSE(updater_->CurrentAotLinkActivation());
+}
+
+TEST_F(CheckedStartupAttemptTest, V3AotLinkRefusesBaseAfterFailedLink) {
+  auto config = V3Configuration();
+  config.ios_aot_link = true;
+  ASSERT_TRUE(updater_->Init(config));
+  EXPECT_FALSE(Load(config, false));
+  EXPECT_EQ(loads_.load(), 1);
+  EXPECT_EQ(base_loads_.load(), 0);
+  EXPECT_EQ(updater_->launch_failure_count(), 1);
+  EXPECT_FALSE(updater_->CurrentAotLinkActivation());
+}
+
+TEST_F(CheckedStartupAttemptTest, FailedMixedRootCannotConfirmAnotherLaunch) {
+  auto config = V3Configuration();
+  config.ios_aot_link = true;
+  ASSERT_TRUE(updater_->Init(config));
+  ASSERT_TRUE(Load(config));
+  const auto source = updater_->PrepareStartupSource(config.startup_attempt);
+  ASSERT_TRUE(source);
+  updater_->RecordAotLink(config.startup_attempt, *source, 11);
+  ASSERT_TRUE(updater_->CurrentAotLinkActivation());
+  BindSettings(config).shorebird_launch_failure_callback();
+  EXPECT_EQ(updater_->launch_failure_count(), 1);
+  EXPECT_FALSE(updater_->CurrentAotLinkActivation());
+  auto next = V3Configuration();
+  next.ios_aot_link = true;
+  ASSERT_TRUE(updater_->Init(next));
+  EXPECT_FALSE(Load(next));
+  EXPECT_FALSE(updater_->ReuseStartupSource(config.startup_attempt,
+                                            next.startup_attempt));
+  EXPECT_EQ(updater_->launch_success_count(), 0);
+  EXPECT_EQ(base_loads_.load(), 0);
+}
+
+TEST_F(CheckedStartupAttemptTest, FailedMixedRootInvalidatesSharedActivation) {
+  auto first = V3Configuration();
+  first.ios_aot_link = true;
+  ASSERT_TRUE(updater_->Init(first));
+  ASSERT_TRUE(Load(first));
+  const auto source = updater_->PrepareStartupSource(first.startup_attempt);
+  ASSERT_TRUE(source);
+  updater_->RecordAotLink(first.startup_attempt, *source, 11);
+  auto second = V3Configuration();
+  second.ios_aot_link = true;
+  ASSERT_TRUE(updater_->Init(second));
+  ASSERT_TRUE(updater_->ReuseStartupSource(first.startup_attempt,
+                                           second.startup_attempt));
+  ASSERT_TRUE(updater_->CurrentAotLinkActivation());
+  BindSettings(first).shorebird_launch_failure_callback();
+  EXPECT_FALSE(
+      BindSettings(second).shorebird_checked_main_result_callback(true));
+  EXPECT_FALSE(updater_->CurrentAotLinkActivation());
+  EXPECT_EQ(updater_->launch_failure_count(), 1);
+  EXPECT_EQ(updater_->launch_success_count(), 0);
+}
+
 TEST_F(CheckedStartupAttemptTest, StaleSuccessCannotReopenAnOrdinaryRefusal) {
   const auto earlier = Configuration();
   auto settings = BindSettings(earlier);

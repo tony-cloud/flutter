@@ -55,7 +55,15 @@ def flutter_additional_ios_build_settings(target)
   # This podhelper script is at $FLUTTER_ROOT/packages/flutter_tools/bin.
   # Add search paths from $FLUTTER_ROOT/bin/cache/artifacts/engine.
   artifacts_dir = File.join('..', '..', '..', '..', 'bin', 'cache', 'artifacts', 'engine')
-  debug_framework_dir = File.expand_path(File.join(artifacts_dir, 'ios', 'Flutter.xcframework'), __FILE__)
+  flutter_root = File.expand_path(File.join('..', '..', '..', '..'), __FILE__)
+  release_only = shorebird_apple_release_only?(flutter_root, :ios)
+  debug_framework_dir = File.expand_path(File.join(artifacts_dir, release_only ? 'ios-release' : 'ios', 'Flutter.xcframework'), __FILE__)
+  if release_only
+    slices = Dir.children(debug_framework_dir).select { |entry| entry.start_with?('ios-') }
+    unless slices == ['ios-arm64'] && File.lstat(File.join(debug_framework_dir, 'ios-arm64')).directory?
+      raise 'The protected iOS installation requires its ARM64 release framework.'
+    end
+  end
 
   unless Dir.exist?(debug_framework_dir)
     # iOS artifacts have not been downloaded.
@@ -148,7 +156,7 @@ def flutter_additional_macos_build_settings(target)
     nil : flutter_get_local_engine_dir(File.join(application_path, 'Flutter', 'ephemeral', 'Flutter-Generated.xcconfig'))
 
   flutter_root = File.expand_path(File.join('..', '..', '..', '..'), __FILE__)
-  release_only = shorebird_macos_release_only?(flutter_root)
+  release_only = shorebird_apple_release_only?(flutter_root, :macos)
   if release_only && local_engine
     raise 'The protected macOS interpreter installation uses its pinned engine.'
   end

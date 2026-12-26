@@ -374,6 +374,9 @@ class CachedArtifacts implements Artifacts {
   ShorebirdArtifactStore? get shorebirdManagedAppleStore =>
       _cache.shorebirdManagedAppleInterpreter ? _cache.shorebirdArtifactStore : null;
 
+  ShorebirdArtifactStore? get shorebirdManagedIosStore =>
+      _cache.shorebirdManagedIosAotLink ? _cache.shorebirdArtifactStore : null;
+
   @override
   LocalEngineInfo? get localEngineInfo => null;
 

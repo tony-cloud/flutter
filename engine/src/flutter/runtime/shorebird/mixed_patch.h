@@ -17,26 +17,23 @@ namespace shorebird {
 struct MixedPatchSnapshot {
   std::shared_ptr<const fml::Mapping> data;
   std::shared_ptr<const fml::Mapping> instructions;
+  uint64_t linked_entries = 0;
 };
 
-// Loads a linked AOT patch (vmcode v1, docs/ios-linker/COMPILER_LINKER.md
-// section 6) for mixed-mode execution against the release isolate snapshot
-// (docs/ios-linker/RUNTIME.md):
-//   - validates the container, the SHA-256 of the embedded ELF and the
-//     SHA-256 of the release's mapped `_kDartSnapshotText` region;
-//   - maps the patch ELF with its text read-only (never executable);
-//   - registers the images and link records and links the patch against the
-//     release code, all before any isolate exists.
-// Returns the patch's isolate snapshot, or nothing after logging why; the
-// caller then boots the release unchanged (fail closed). The release's VM
-// snapshot and isolate text stay in use either way.
-//
-// Trust: the file must come from the updater's verified boot path (signed
-// hash checked over the whole file) or, in test engines only, from the
-// SHOREBIRD_MIXED_DEV_PATCH location.
+#if SHOREBIRD_SECURITY_HARDENED
+class PreparedBootSource;
+
+// The updater has already committed this selection. Only its verified memory
+// lease can feed the ELF loader. Failure must stop the launch.
+std::optional<MixedPatchSnapshot> LoadPreparedMixedPatch(
+    const PreparedBootSource& source,
+    const std::shared_ptr<const fml::Mapping>& release_instructions);
+#else
+// Legacy and development fixtures only.
 std::optional<MixedPatchSnapshot> LoadMixedPatch(
     const std::string& path,
     const std::shared_ptr<const fml::Mapping>& release_instructions);
+#endif
 
 }  // namespace shorebird
 }  // namespace flutter

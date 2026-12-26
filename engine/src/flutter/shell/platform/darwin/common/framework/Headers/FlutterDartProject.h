@@ -98,6 +98,16 @@ FLUTTER_DARWIN_EXPORT
  */
 + (NSString*)defaultBundleIdentifier;
 
+#if TARGET_OS_IOS
+/**
+ * Returns the current verified iOS AOT link's patch_number, selection_id,
+ * linked_entries and main_succeeded. Returns nil for bundled code or when
+ * this startup has no committed link. Main succeeds after the root entrypoint
+ * completes and the engine accepts its launch report.
+ */
++ (nullable NSDictionary<NSString*, NSNumber*>*)shorebirdAotLinkActivation;
+#endif
+
 /**
  * Registers the native app's interpreter-patch key provider process-wide.
  * Call exactly once, before constructing any FlutterDartProject/FlutterEngine.

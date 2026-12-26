@@ -294,6 +294,9 @@ abstract class UnpackIOS extends UnpackDarwin {
       sdkRoot,
       environment.fileSystem,
     );
+    final Directory framework = environment.outputDir.childDirectory(
+      FlutterDarwinPlatform.ios.frameworkName,
+    );
     await copyFramework(
       environment,
       environmentType: environmentType,
@@ -303,9 +306,7 @@ abstract class UnpackIOS extends UnpackDarwin {
     );
     await _copyFrameworkDysm(environment, sdkRoot: sdkRoot, environmentType: environmentType);
 
-    final File frameworkBinary = environment.outputDir
-        .childDirectory(FlutterDarwinPlatform.ios.frameworkName)
-        .childFile(FlutterDarwinPlatform.ios.binaryName);
+    final File frameworkBinary = framework.childFile(FlutterDarwinPlatform.ios.binaryName);
     final String frameworkBinaryPath = frameworkBinary.path;
     if (!frameworkBinary.existsSync()) {
       throw Exception('Binary $frameworkBinaryPath does not exist, cannot thin');

@@ -149,6 +149,74 @@ void main() {
     );
   });
 
+  testWithoutContext('replaces a read-only macOS framework before thinning and signing', () async {
+    final Directory source = fileSystem.directory(releaseCopyFrameworkCommand.command[6].toString())
+      ..createSync();
+    final File input = source.childFile('FlutterMacOS')..writeAsStringSync('original');
+    final Directory framework = environment.outputDir.childDirectory('FlutterMacOS.framework');
+    final File signature = framework.childDirectory('_CodeSignature').childFile('CodeResources')
+      ..createSync(recursive: true);
+    framework.childLink('old').createSync(source.absolute.path);
+    environment.defines[kBuildMode] = 'release';
+    environment.defines[kDarwinArchs] = 'arm64';
+    processManager.addCommands(<FakeCommand>[
+      FakeCommand(
+        command: <String>[
+          '/usr/bin/find',
+          '-P',
+          framework.absolute.path,
+          '-type',
+          'd',
+          '-exec',
+          '/bin/chmod',
+          'u+w',
+          '{}',
+          '+',
+        ],
+      ),
+      FakeCommand(
+        command: releaseCopyFrameworkCommand.command,
+        onRun: (_) {
+          expect(signature.existsSync(), isFalse);
+          expect(framework.existsSync(), isFalse);
+          binary.createSync(recursive: true);
+          framework.childLink('FlutterMacOS').createSync('Versions/A/FlutterMacOS');
+        },
+      ),
+      FakeCommand(command: <String>['/bin/chmod', '-R', '-P', 'u+w', framework.absolute.path]),
+      lipoInfoNonFatCommand,
+      FakeCommand(command: <String>['lipo', binary.path, '-verify_arch', 'arm64']),
+    ]);
+
+    await const ReleaseUnpackMacOS().build(environment);
+    expect(input.readAsStringSync(), 'original');
+    expect(processManager, hasNoRemainingExpectations);
+  });
+
+  testWithoutContext(
+    'rejects a linked macOS framework output before changing permissions',
+    () async {
+      final Directory source = fileSystem.directory(
+        releaseCopyFrameworkCommand.command[6].toString(),
+      )..createSync();
+      environment.outputDir.childLink('FlutterMacOS.framework').createSync(source.absolute.path);
+      environment.defines[kBuildMode] = 'release';
+
+      await expectLater(
+        const ReleaseUnpackMacOS().build(environment),
+        throwsA(
+          isException.having(
+            (Exception error) => error.toString(),
+            'message',
+            contains('Expected a directory'),
+          ),
+        ),
+      );
+      expect(source.existsSync(), isTrue);
+      expect(processManager, hasNoRemainingExpectations);
+    },
+  );
+
   testUsingContext(
     'Copies files to correct cache directory',
     () async {

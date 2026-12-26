@@ -451,7 +451,7 @@ class FlutterCommandRunner extends CommandRunner<void> {
             localEngineEnvironment.any(
               (String key) => globals.platform.environment[key]?.isNotEmpty ?? false,
             )) &&
-        globals.cache.shorebirdManagedAppleInterpreter) {
+        globals.cache.shorebirdManagedApple) {
       throwToolExit(
         'The protected Apple installation requires its pinned engine. Remove local engine overrides.',
       );
@@ -466,7 +466,7 @@ class FlutterCommandRunner extends CommandRunner<void> {
       packagePath: topLevelResults[FlutterGlobalOptions.kPackagesOption] as String?,
     );
     if (engineBuildPaths != null) {
-      if (globals.cache.shorebirdManagedAppleInterpreter) {
+      if (globals.cache.shorebirdManagedApple) {
         throwToolExit('The protected Apple installation requires its pinned engine.');
       }
       contextOverrides.addAll(<Type, Object?>{
@@ -512,7 +512,7 @@ class FlutterCommandRunner extends CommandRunner<void> {
             DevelopmentArtifact.informative,
           }, offline: offline);
           globals.flutterVersion.ensureVersionFile();
-          if (!globals.cache.shorebirdManagedAppleInterpreter &&
+          if (!globals.cache.shorebirdManagedApple &&
               await _shouldCheckForUpdates(topLevelResults)) {
             await globals.flutterVersion.checkFlutterVersionFreshness();
           }

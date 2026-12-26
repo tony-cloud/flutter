@@ -41,7 +41,7 @@ class FlutterCache extends Cache {
     registerArtifact(AndroidInternalBuildArtifacts(this));
     if (Cache.flutterRoot != null &&
         shorebirdArtifactResolver.isHardened &&
-        !shorebirdManagedAppleInterpreter) {
+        !shorebirdManagedApple) {
       registerArtifact(AndroidMavenArtifacts(this, java: () => globals.java, platform: platform));
     }
     registerArtifact(IOSEngineArtifacts(this, platform: platform));
@@ -56,7 +56,7 @@ class FlutterCache extends Cache {
     registerArtifact(MacOSFuchsiaSDKArtifacts(this, platform: platform));
     registerArtifact(FlutterRunnerSDKArtifacts(this, platform: platform));
     registerArtifact(FlutterRunnerDebugSymbols(this, platform: platform));
-    if (!shorebirdManagedAppleInterpreter) {
+    if (!shorebirdManagedApple) {
       for (final String artifactName in IosUsbArtifacts.artifactNames) {
         registerArtifact(IosUsbArtifacts(artifactName, this, platform: platform));
       }
@@ -649,12 +649,23 @@ class IOSEngineArtifacts extends EngineCachedArtifact {
 
   @override
   List<List<String>> getBinaryDirs() {
-    return <List<String>>[if (_platform.isMacOS || ignorePlatformFiltering) ..._iosBinaryDirs];
+    if (_platform.isMacOS || ignorePlatformFiltering) {
+      if (cache.shorebirdManagedIosAotLink) {
+        return const <List<String>>[
+          <String>['ios-release', shorebirdIosReleaseArchive],
+        ];
+      }
+      return _iosBinaryDirs;
+    }
+    return const <List<String>>[];
   }
 
   @override
   List<String> getLicenseDirs() {
     if (_platform.isMacOS || ignorePlatformFiltering) {
+      if (cache.shorebirdManagedIosAotLink) {
+        return const <String>['ios-release'];
+      }
       return const <String>['ios', 'ios-profile', 'ios-release'];
     }
     return const <String>[];

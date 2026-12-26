@@ -354,6 +354,7 @@ Map<String, Object> _verifyAppleLoaderLayout(ShorebirdDistributionInput input, S
     final Map<String, Object> app = plist('${resources}Info.plist');
     final Object? assets = app['FLTAssetsPath'];
     if (app['CFBundleIdentifier'] != 'io.flutter.flutter.app' ||
+        (input.manifests[path]!.linkedAot && app['CFBundleExecutable'] != 'App') ||
         (assets != null &&
             assets != 'flutter_assets' &&
             !(ios && assets == 'Frameworks/App.framework/flutter_assets'))) {

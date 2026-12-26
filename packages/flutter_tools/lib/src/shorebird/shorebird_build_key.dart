@@ -43,6 +43,7 @@ mixin ShorebirdPublicKeyBuildKey on Target {
     final String? publicKey = environment.platform.environment[kShorebirdPublicKeyEnvVar];
     return _withShorebirdDigest(super.buildKeyFor(environment), <String, String>{
       kShorebirdPublicKeyEnvVar: ?publicKey,
+      ..._aotLinkBuildKey(environment),
       kShorebirdSelectionProtocolEnvVar:
           ?environment.platform.environment[kShorebirdSelectionProtocolEnvVar],
       kShorebirdReleaseScopeEnvVar: ?environment.platform.environment[kShorebirdReleaseScopeEnvVar],
@@ -122,18 +123,41 @@ mixin ShorebirdLegacyNativeLinkerBuildKey on Target {
       _withShorebirdDigest(super.buildKeyFor(environment), <String, String>{
         if (shorebirdLegacyAotToolsEnabled(environment.platform.environment))
           kShorebirdLegacyAotToolsEnvVar: 'true',
-        // The linked AOT profile (ios-aot-link) compiles against the release
-        // sidecar and DD targets and writes extra files; a changed input or a
-        // release/patch switch must rerun the snapshot.
-        for (final String key in const <String>[
-          kShorebirdAotLinkBaseEnvVar,
-          kShorebirdAotLinkDdTargetsEnvVar,
-          kShorebirdAotLinkDdMaxBytesEnvVar,
-          kShorebirdAotLinkDdPackagesEnvVar,
-        ])
-          if (environment.platform.environment[key] case final String value when value.isNotEmpty)
-            key: value,
+        ..._aotLinkBuildKey(environment),
       });
+}
+
+// Reusing a sidecar path for a different release must invalidate both the
+// compilation passes and the original scope bundled with a patch build.
+Map<String, String> _aotLinkBuildKey(Environment environment) {
+  if (environment.defines[kTargetPlatform] != 'ios' ||
+      !shorebirdUsesAotLink(
+        environment.fileSystem,
+        'ios',
+        projectDirectory: environment.projectDir,
+      )) {
+    return const <String, String>{};
+  }
+  final Map<String, String> env = environment.platform.environment;
+  return <String, String>{
+    'linkedAot': kShorebirdAotLinkRuntimeMode,
+    for (final String key in const <String>[
+      kShorebirdAotLinkBaseEnvVar,
+      kShorebirdAotLinkDdTargetsEnvVar,
+    ])
+      if (env[key] case final String path when path.isNotEmpty)
+        key: sha256.convert(environment.fileSystem.file(path).readAsBytesSync()).toString(),
+    for (final String key in const <String>[
+      kShorebirdAotLinkDdMaxBytesEnvVar,
+      kShorebirdAotLinkDdPackagesEnvVar,
+      kShorebirdAotLinkToolEnvVar,
+      kShorebirdSelectionProtocolEnvVar,
+      kShorebirdSecurityProfileEnvVar,
+      kShorebirdSecurityDevelopmentExceptionsEnvVar,
+      kShorebirdToolchainIdEnvVar,
+    ])
+      key: ?env[key],
+  };
 }
 
 /// Invalidates kernel and AOT output when the target interpreter profile changes.

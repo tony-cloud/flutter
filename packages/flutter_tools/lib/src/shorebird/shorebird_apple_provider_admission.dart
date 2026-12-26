@@ -77,10 +77,15 @@ Map<String, Object?> verifyShorebirdAppleProviderHost(
         _reject('The signed Apple executable slices have different provisioning identities');
       }
       if (input.manifests.values.any(
-        (ShorebirdVerifiedManifest manifest) =>
-            !manifest.packageIdentity.apple.contains(slice.team),
+        (ShorebirdVerifiedManifest manifest) => ios
+            ? manifest.packageIdentity.hasSigners
+            : !manifest.packageIdentity.apple.contains(slice.team),
       )) {
-        _reject('The Apple signing team differs from the verified build manifest');
+        _reject(
+          ios
+              ? 'The verified iOS build manifest must omit runtime signer pins'
+              : 'The Apple signing team differs from the verified build manifest',
+        );
       }
       admitted = slice;
     }
@@ -159,9 +164,9 @@ _AppleSlice _readSlice({
     '-vv',
     '--architecture',
     architecture,
+    '--xml',
     '--entitlements',
     '-',
-    '--xml',
     '--extract-certificates=$prefix',
     root,
   ]);

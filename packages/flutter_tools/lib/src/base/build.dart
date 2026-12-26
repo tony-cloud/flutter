@@ -9,6 +9,7 @@ import '../build_info.dart';
 import '../darwin/darwin.dart';
 import '../macos/xcode.dart';
 import '../shorebird/shorebird_aot_link.dart';
+import '../shorebird/shorebird_aot_link_selection.dart';
 import '../shorebird/shorebird_dd.dart';
 import '../shorebird/shorebird_interpreter.dart';
 import '../shorebird/shorebird_replacement.dart';
@@ -278,7 +279,17 @@ class AOTSnapshotter {
           'obfuscation)',
         );
       }
-      aotLink = ShorebirdAotLink.read(_fileSystem, _platform.environment, outputDir.parent.path);
+      final Map<String, String> environment = _platform.environment;
+      final ShorebirdAotLinkTool? tool = await shorebirdAotLinkSnapshotTool(
+        _projectDirectory,
+        environment,
+        _artifacts,
+        extraGenSnapshotOptions,
+      );
+      aotLink = ShorebirdAotLink.read(_fileSystem, <String, String>{
+        ...environment,
+        if (tool != null) kShorebirdAotLinkToolEnvVar: tool.verifiedPath,
+      }, outputDir.parent.path);
     }
     final bool usesLinker =
         !usesInterpreter &&
@@ -536,26 +547,30 @@ class AOTSnapshotter {
         _logger.printError('$what needs the ios_linker tool: set $kShorebirdAotLinkToolEnvVar.');
         return 1;
       }
-      final bool dart = tool.endsWith('.dart') || tool.endsWith('.dill') || tool.endsWith('.snapshot');
+      final bool dart =
+          tool.endsWith('.dart') || tool.endsWith('.dill') || tool.endsWith('.snapshot');
       final RunResult result = await _processUtils.run(<String>[
         if (dart) _artifacts.getArtifactPath(Artifact.engineDartBinary),
         tool,
         ...arguments,
       ]);
       if (result.exitCode != 0) {
-        _logger.printError('$what failed with exit code ${result.exitCode}:\n${result.stderr}${result.stdout}');
+        _logger.printError(
+          '$what failed with exit code ${result.exitCode}:\n${result.stderr}${result.stdout}',
+        );
       }
       return result.exitCode;
     }
 
     // A release and a patch build share this directory; never mix their files.
-    for (final name in aotLink.isPatch
-        ? const <String>[kShorebirdAotLinkReleaseSidecar, kShorebirdAotLinkDdTargets]
-        : const <String>[
-            kShorebirdAotLinkConstraints,
-            kShorebirdAotLinkPatchElf,
-            kShorebirdAotLinkPatchSidecar,
-          ]) {
+    for (final name
+        in aotLink.isPatch
+            ? const <String>[kShorebirdAotLinkReleaseSidecar, kShorebirdAotLinkDdTargets]
+            : const <String>[
+                kShorebirdAotLinkConstraints,
+                kShorebirdAotLinkPatchElf,
+                kShorebirdAotLinkPatchSidecar,
+              ]) {
       final File stale = _fileSystem.file(side(name));
       if (stale.existsSync()) {
         stale.deleteSync();
@@ -587,7 +602,10 @@ class AOTSnapshotter {
           sidecar,
           '--max-bytes',
           '${aotLink.ddMaxBytes}',
-          if (aotLink.ddPackages.isNotEmpty) ...<String>['--only-packages', aotLink.ddPackages.join(',')],
+          if (aotLink.ddPackages.isNotEmpty) ...<String>[
+            '--only-packages',
+            aotLink.ddPackages.join(','),
+          ],
           '--out',
           ddTargets,
         ], 'DD selection');

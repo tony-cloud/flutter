@@ -261,7 +261,32 @@ fml::RefPtr<const DartSnapshot> DartSnapshot::IsolateSnapshotFromSettings(
       !settings.shorebird_commit_bundled_source()) {
     return nullptr;
   }
-#if SHOREBIRD_MIXED_MODE && !DART_SNAPSHOT_STATIC_LINK
+#if SHOREBIRD_MIXED_MODE && SHOREBIRD_SECURITY_HARDENED
+  if (settings.shorebird_use_prepared_native_source) {
+    auto data = ResolveIsolateData(settings);
+    auto instructions = ResolveIsolateInstructions(settings);
+    const auto& attempt = settings.shorebird_startup_attempt;
+    auto& updater = shorebird::Updater::Instance();
+    if (!data || !instructions || !settings.shorebird_commit_bundled_source ||
+        !updater.LoadPreparedBootSource(
+            attempt,
+            [&](shorebird::PreparedBootSource& source) {
+              auto patch =
+                  shorebird::LoadPreparedMixedPatch(source, instructions);
+              if (!patch) {
+                return false;
+              }
+              data = patch->data;
+              instructions = patch->instructions;
+              updater.RecordAotLink(attempt, source, patch->linked_entries);
+              return true;
+            },
+            settings.shorebird_commit_bundled_source)) {
+      return nullptr;
+    }
+    return IsolateSnapshotFromMappings(data, instructions);
+  }
+#elif SHOREBIRD_MIXED_MODE && !DART_SNAPSHOT_STATIC_LINK
   if (!settings.shorebird_mixed_patch_path.empty()) {
     // The release stays mapped: linked patch code runs from its text. Any
     // failure to load or link the patch boots the release (fail closed).

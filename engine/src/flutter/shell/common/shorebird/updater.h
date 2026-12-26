@@ -76,6 +76,13 @@ class PreparedBootSource {
   const std::string verified_selection_json_;
 };
 
+struct AotLinkActivation {
+  uint64_t selection_id;
+  uint64_t patch_number;
+  uint64_t linked_entries;
+  bool main_succeeded = false;
+};
+
 struct MacOSPolicyResource {
   std::string owner_bundle;
   std::string executable;
@@ -119,6 +126,7 @@ struct AppConfig {
   /// Release-owned decoded-image budget. Zero preserves the legacy route.
   /// Linux/Android advertise sealed FDs; Windows advertises verified memory.
   uint64_t max_native_image_bytes = 0;
+  bool ios_aot_link = false;
 };
 
 /// Abstract interface for the Shorebird updater.
@@ -252,6 +260,12 @@ class Updater {
   bool ReuseStartupSource(const CheckedStartupAttempt& previous,
                           const CheckedStartupAttempt& attempt);
   static void BindLaunchCallbacks(Settings& settings);
+  // Diagnostic only. The selection and committed identity must agree before
+  // the engine can record a successful VM link for this attempt.
+  void RecordAotLink(const CheckedStartupAttempt& attempt,
+                     const PreparedBootSource& source,
+                     uint64_t linked_entries);
+  std::optional<AotLinkActivation> CurrentAotLinkActivation() const;
   virtual bool ValidatePatchSource(const std::string& identity) const {
     return true;
   }

@@ -932,5 +932,11 @@ class FakeArtifacts extends Fake implements Artifacts {}
 
 class FakeCache extends Fake implements Cache {
   @override
+  bool get shorebirdManagedApple => false;
+
+  @override
+  bool get shorebirdManagedIosAotLink => false;
+
+  @override
   bool get shorebirdManagedAppleInterpreter => false;
 }
