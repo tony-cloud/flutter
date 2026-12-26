@@ -51,44 +51,44 @@ PERL
 end
 
 # Check the image before codesign so a writable copy cannot replace the CLI.
-def shorebird_signed_ios_mount?(mount, paths)
+def shorebird_signed_apple_mount?(mount, paths)
   probe = <<'PERL'
 my $mount = shift @ARGV;
 $^O eq "darwin" && length(pack("J", 0)) == 8 && $> && $> == $< or die "Invalid Apple host\n";
 my $device;
 for my $argument (@ARGV) {
-    my ($path) = $argument =~ m{\A(/[^\x00]*)\z} or die "Invalid signed iOS path\n";
+    my ($path) = $argument =~ m{\A(/[^\x00]*)\z} or die "Invalid signed Apple path\n";
     my @info = lstat $path;
-    @info && (-d _ || -f _) or die "Invalid signed iOS path\n";
+    @info && (-d _ || -f _) or die "Invalid signed Apple path\n";
     $device //= $info[0];
     my $buffer = "\0" x 2168;
-    CORE::syscall(345, $path, $buffer) == 0 or die "Cannot inspect signed iOS mount\n";
+    CORE::syscall(345, $path, $buffer) == 0 or die "Cannot inspect signed Apple mount\n";
     my $flags = unpack("L", substr($buffer, 64, 4));
     $device == $info[0] && substr($buffer, 72, 5) eq "apfs\0" && ($flags & 0x201001) == 0x1001 &&
-        unpack("Z*", substr($buffer, 88, 1024)) eq $mount or die "Invalid signed iOS mount\n";
+        unpack("Z*", substr($buffer, 88, 1024)) eq $mount or die "Invalid signed Apple mount\n";
 }
 PERL
   system('/usr/bin/env', '-i', 'LC_ALL=C', '/usr/bin/perl', '-T', '-e', probe, '--',
          mount, *paths, unsetenv_others: true)
 end
 
-def shorebird_signed_ios_valid?(identity, root, framework)
+def shorebird_signed_apple_valid?(identity, root, platform, framework)
   return false unless identity =~ /\A[0-9A-F]{40}\z/ && root =~ %r{\A/.+/[a-f0-9]{64}/darwin-arm64\z}
   mount = File.dirname(File.dirname(root))
   cli = File.join(mount, 'shorebird')
   return false unless File.lstat(cli).file? && File.lstat(cli).nlink == 1 && File.executable?(cli)
   paths = [cli, mount, File.dirname(root), root, framework]
-  return false unless paths.all? { |path| File.realpath(path) == path } && shorebird_signed_ios_mount?(mount, paths)
+  return false unless paths.all? { |path| File.realpath(path) == path } && shorebird_signed_apple_mount?(mount, paths)
 
   # Each pod target calls this hook. Keep the verified image open and recheck
   # its mount and file identity before reusing the result for the same paths.
-  previous = @shorebird_signed_ios_cli
-  if previous && @shorebird_signed_ios_root == root && File.identical?(previous, cli) && previous.pread(1, 0).bytesize == 1
+  previous = @shorebird_signed_apple_cli
+  if previous && @shorebird_signed_apple_paths == paths && File.identical?(previous, cli) && previous.pread(1, 0).bytesize == 1
     return true
   end
   previous.close if previous
-  @shorebird_signed_ios_cli = nil
-  requirement = 'anchor apple generic and identifier "org.open-shorebird.signed-ios-cli" and ' \
+  @shorebird_signed_apple_cli = nil
+  requirement = 'anchor apple generic and identifier "org.open-shorebird.signed-' + platform.to_s + '-cli" and ' \
                 'certificate leaf[subject.OU] = "43FN6K7B4C" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and ' \
                 'certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf = H"' + identity + '"'
   opened = File.open(cli, 'rb')
@@ -98,11 +98,11 @@ def shorebird_signed_ios_valid?(identity, root, framework)
                       system('/usr/bin/env', '-i', 'LC_ALL=C', cli, '--verify-install', root, framework,
                              unsetenv_others: true)
   return false unless File.identical?(opened, cli)
-  @shorebird_signed_ios_root = root
-  @shorebird_signed_ios_cli = opened
+  @shorebird_signed_apple_paths = paths
+  @shorebird_signed_apple_cli = opened
   true
 ensure
-  opened.close if opened && opened != @shorebird_signed_ios_cli
+  opened.close if opened && opened != @shorebird_signed_apple_cli
 end
 
 # CocoaPods generates every build configuration during an ARM64 Release install.
@@ -126,25 +126,36 @@ def shorebird_apple_release_only?(flutter_root, platform)
   lock_claim = lock.lines.any? { |line| scopes.values.any? { |value| line.strip == "local_scope #{value}" } }
   scope_claim = scopes.values.any? { |value| shorebird_apple_metadata_claim?(scope_path, 'scope', value, 16 * 1024) }
   immutable_claim = shorebird_apple_metadata_claim?(authority_path, 'layout', 'shorebird-apple-immutable-v1', 1024)
-  layout = 'shorebird-apple-signed-ios-v1'
-  record = File.join(metadata, 'signed-ios.json')
+  layout = "shorebird-apple-signed-#{platform}-v1"
+  record = File.join(metadata, "signed-#{platform}.json")
   layout_path = File.join(flutter_root, 'bin', 'cache', 'shorebird', 'layout')
-  signed_claim ||= File.exist?(record) || File.symlink?(record) ||
-                 shorebird_apple_metadata_claim?(authority_path, 'layout', layout, 1024) ||
-                 (File.file?(layout_path) && File.binread(layout_path, 1025).include?(layout))
+  signed_claim ||= scopes.keys.any? do |target|
+    marker = File.join(metadata, "signed-#{target}.json")
+    label = "shorebird-apple-signed-#{target}-v1"
+    File.exist?(marker) || File.symlink?(marker) ||
+      shorebird_apple_metadata_claim?(authority_path, 'layout', label, 1024) ||
+      (File.file?(layout_path) && File.binread(layout_path, 1025).include?(label))
+  end
   return false unless signed_claim || lock_claim || scope_claim || immutable_claim || managed_root
 
   protected_install = true
-  raise invalid unless lock.lines.any? { |line| line.strip == "local_scope #{kind}" }
+  raise invalid unless lock.lines.map(&:strip).grep(/\Alocal_scope\s/) == ["local_scope #{kind}"]
   engine = File.join(flutter_root, 'bin', 'cache', 'artifacts', 'engine')
+  framework = if platform == :ios
+                File.join(engine, 'ios-release', 'Flutter.xcframework', 'ios-arm64', 'Flutter.framework', 'Flutter')
+              else
+                File.join(engine, 'darwin-x64-release', 'FlutterMacOS.xcframework', 'macos-arm64',
+                          'FlutterMacOS.framework', 'Versions', 'A', 'FlutterMacOS')
+              end
   if signed_claim
-    invalid = 'Select the verified read-only Shorebird iOS installation.'
-    framework = File.join(engine, 'ios-release', 'Flutter.xcframework', 'ios-arm64', 'Flutter.framework', 'Flutter')
+    invalid = 'Select the verified read-only Shorebird Apple installation.'
+    conflict = File.join(metadata, platform == :ios ? 'signed-macos.json' : 'signed-ios.json')
+    raise invalid if File.exist?(conflict) || File.symlink?(conflict)
     authority = %({"build_uid":#{Process.uid},"layout":"#{layout}","schema_version":1})
-    raise invalid unless platform == :ios && File.lstat(record).file? &&
+    raise invalid unless File.lstat(record).file? &&
                          File.binread(layout_path, 1025) == layout + "\n" &&
                          File.binread(authority_path, 1025) == authority &&
-                         shorebird_signed_ios_valid?(identity, root, framework)
+                         shorebird_signed_apple_valid?(identity, root, platform, framework)
     return true
   end
   verifier = File.join(internal, 'shorebird_sdk_members.pl')
@@ -168,12 +179,6 @@ def shorebird_apple_release_only?(flutter_root, platform)
 
   # The selected verifier is protected only after the caller checks its mount.
   inputs = [lock_path, scope_path, authority_path, metadata, verifier]
-  framework = if platform == :ios
-                File.join(engine, 'ios-release', 'Flutter.xcframework', 'ios-arm64', 'Flutter.framework', 'Flutter')
-              else
-                File.join(engine, 'darwin-x64-release', 'FlutterMacOS.xcframework', 'macos-arm64',
-                          'FlutterMacOS.framework', 'Versions', 'A', 'FlutterMacOS')
-              end
   inputs << framework
   inputs.each do |path|
     directory = File.dirname(path)

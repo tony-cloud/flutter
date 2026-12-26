@@ -130,28 +130,31 @@ void main() {
     expect(fetched, isEmpty);
   });
 
-  test('each signed iOS marker independently prevents an ordinary Flutter fallback', () {
-    for (final MapEntry<String, String> entry in <String, String>{
-      '.shorebird-install/signed-ios.json': '{}',
-      '.shorebird-install/cache-authority.json': '{"layout":"$shorebirdSignedIosLayout"}',
-      'flutter/bin/cache/shorebird/layout': '$shorebirdSignedIosLayout\n',
-    }.entries) {
-      final fs = MemoryFileSystem.test();
-      final File marker = fs.file('/install/${entry.key}')
-        ..createSync(recursive: true)
-        ..writeAsStringSync(entry.value);
-      final resolver = ShorebirdArtifactResolver(
-        environment: <String, String>{'SHOREBIRD_SECURITY_PROFILE': 'legacy'},
-        fileSystem: fs,
-        flutterRoot: '/install/flutter',
-        engineRevision: () => 'unused',
-        warn: (String message) {},
-      );
-      expect(resolver.isHardened, isTrue);
-      marker.deleteSync();
-      expect(() => resolver.isManagedIosAotLink, throwsA(isA<ShorebirdOriginException>()));
-    }
-  });
+  for (final ShorebirdSignedApple target in ShorebirdSignedApple.values) {
+    test('each signed ${target.name} marker prevents an ordinary Flutter fallback', () {
+      for (final MapEntry<String, String> entry in <String, String>{
+        target.record: '{}',
+        '.shorebird-install/cache-authority.json': '{"layout":"${target.layout}"}',
+        'flutter/bin/cache/shorebird/layout': '${target.layout}\n',
+      }.entries) {
+        final fs = MemoryFileSystem.test();
+        final File marker = fs.file('/install/${entry.key}')
+          ..createSync(recursive: true)
+          ..writeAsStringSync(entry.value);
+        final resolver = ShorebirdArtifactResolver(
+          environment: <String, String>{'SHOREBIRD_SECURITY_PROFILE': 'legacy'},
+          fileSystem: fs,
+          flutterRoot: '/install/flutter',
+          engineRevision: () => 'unused',
+          warn: (String message) {},
+        );
+        expect(resolver.isHardened, isTrue);
+        marker.deleteSync();
+        expect(() => resolver.isManagedIosAotLink, throwsA(isA<ShorebirdOriginException>()));
+        expect(() => resolver.isManagedAppleInterpreter, throwsA(isA<ShorebirdOriginException>()));
+      }
+    });
+  }
 
   test('an iOS scope claim requires the protected Apple installation', () {
     final fs = MemoryFileSystem.test();
@@ -677,22 +680,23 @@ configs.each { |config| puts config.build_settings[key] }
     skip: !const LocalPlatform().isMacOS,
   );
 
-  testWithoutContext(
-    'CocoaPods checks the pinned CLI before verifying the installed iOS framework',
-    () {
-      final fs = LocalFileSystem.test(signals: FakeSignals());
-      addTearDown(fs.dispose);
-      final Directory temporary = fs.systemTempDirectory.createTempSync('shorebird-signed-pods');
-      addTearDown(() => temporary.deleteSync(recursive: true));
-      final Directory mount = fs.directory(temporary.resolveSymbolicLinksSync());
-      final File helper = mount.childFile('shorebird_podhelper.rb');
-      final File source = fs.file(
-        fs.path.join(
-          const LocalPlatform().environment['FLUTTER_ROOT']!,
-          'packages/flutter_tools/bin/shorebird_podhelper.rb',
-        ),
-      );
-      const ruby = r'''
+  for (final ShorebirdSignedApple target in ShorebirdSignedApple.values) {
+    testWithoutContext(
+      'CocoaPods checks the pinned CLI before verifying the installed ${target.name} framework',
+      () {
+        final fs = LocalFileSystem.test(signals: FakeSignals());
+        addTearDown(fs.dispose);
+        final Directory temporary = fs.systemTempDirectory.createTempSync('shorebird-signed-pods');
+        addTearDown(() => temporary.deleteSync(recursive: true));
+        final Directory mount = fs.directory(temporary.resolveSymbolicLinksSync());
+        final File helper = mount.childFile('shorebird_podhelper.rb');
+        final File source = fs.file(
+          fs.path.join(
+            const LocalPlatform().environment['FLUTTER_ROOT']!,
+            'packages/flutter_tools/bin/shorebird_podhelper.rb',
+          ),
+        );
+        const ruby = r'''
 require ARGV[0]
 require 'fileutils'
 mount = File.dirname(ARGV[0])
@@ -701,11 +705,23 @@ flutter = File.join(root, 'flutter')
 internal = File.join(flutter, 'bin', 'internal')
 metadata = File.join(root, '.shorebird-install')
 cache = File.join(flutter, 'bin', 'cache')
-layout = 'shorebird-apple-signed-ios-v1'
-framework = File.join(cache, 'artifacts/engine/ios-release/Flutter.xcframework/ios-arm64/Flutter.framework/Flutter')
+platform = ARGV[2].to_sym
+other = platform == :ios ? :macos : :ios
+layout = "shorebird-apple-signed-#{platform}-v1"
+scopes = {ios: 'darwin-arm64-ios-arm64-aot-link', macos: 'darwin-arm64-macos-arm64-interpreter-full'}
+framework = if platform == :ios
+              File.join(cache, 'artifacts/engine/ios-release/Flutter.xcframework/ios-arm64/Flutter.framework/Flutter')
+            else
+              File.join(cache, 'artifacts/engine/darwin-x64-release/FlutterMacOS.xcframework/macos-arm64/FlutterMacOS.framework/Versions/A/FlutterMacOS')
+            end
 FileUtils.mkdir_p([internal, metadata, File.join(cache, 'shorebird'), File.dirname(framework)])
-File.write(File.join(internal, 'shorebird_dart_sdk.pins'), "local_scope darwin-arm64-ios-arm64-aot-link\n")
-File.write(File.join(metadata, 'signed-ios.json'), '{}')
+scope = scopes.fetch(ARGV[1] == 'wrong-scope' ? other : platform)
+File.write(File.join(internal, 'shorebird_dart_sdk.pins'), "local_scope #{scope}\n")
+File.write(File.join(metadata, "signed-#{platform}.json"), '{}')
+conflict = File.join(metadata, "signed-#{other}.json")
+FileUtils.rm_f(conflict)
+File.write(conflict, '{}') if ARGV[1] == 'conflict'
+layout = "shorebird-apple-signed-#{other}-v1" if ARGV[1] == 'wrong-layout'
 File.write(File.join(metadata, 'cache-authority.json'), %({"build_uid":#{Process.uid},"layout":"#{layout}","schema_version":1}))
 File.write(File.join(cache, 'shorebird', 'layout'), layout + "\n")
 File.write(framework, 'engine')
@@ -713,7 +729,7 @@ cli = File.join(mount, 'shorebird')
 File.write(cli, 'fixture')
 File.chmod(0755, cli)
 unless ARGV[1] == 'writable'
-  define_singleton_method(:shorebird_signed_ios_mount?) { |m, paths| m == mount && paths.include?(framework) }
+  define_singleton_method(:shorebird_signed_apple_mount?) { |m, paths| m == mount && paths.include?(framework) }
 end
 define_singleton_method(:system) do |*command|
   raise 'unclean environment' unless command.shift(3) == ['/usr/bin/env', '-i', 'LC_ALL=C'] &&
@@ -724,7 +740,7 @@ define_singleton_method(:system) do |*command|
     Kernel.system('/usr/bin/env', '-i', 'LC_ALL=C', *command, unsetenv_others: true)
   when '/usr/bin/codesign'
     raise 'bad signature check' unless command[1, 3] == ['--verify', '--strict', '-R'] &&
-      command[4].start_with?('=anchor apple generic and identifier "org.open-shorebird.signed-ios-cli"') &&
+      command[4].start_with?("=anchor apple generic and identifier \"org.open-shorebird.signed-#{platform}-cli\"") &&
       command[4].end_with?('certificate leaf = H"' + 'B'*40 + '"') && command[5] == cli
     puts 'signature'
     ARGV[1] != 'signature'
@@ -736,36 +752,40 @@ define_singleton_method(:system) do |*command|
     raise 'unexpected candidate execution'
   end
 end
-2.times { raise 'ordinary fallback' unless shorebird_apple_release_only?(flutter, :ios) }
+2.times { raise 'ordinary fallback' unless shorebird_apple_release_only?(flutter, platform) }
 ''';
-      ProcessResult run(String mode) => Process.runSync('/usr/bin/ruby', <String>[
-        '-e',
-        ruby,
-        helper.path,
-        mode,
-      ], includeParentEnvironment: false);
-      helper.writeAsStringSync(source.readAsStringSync());
-      final ProcessResult unpinned = run('unpinned');
-      expect(unpinned.exitCode, isNot(0));
-      expect(unpinned.stdout, isEmpty);
-      helper.writeAsStringSync(
-        source.readAsStringSync().replaceFirst('__SHOREBIRD_SIGNED_IOS_IDENTITY__', 'B' * 40),
-      );
-      final ProcessResult writable = run('writable');
-      expect(writable.exitCode, isNot(0));
-      expect(writable.stdout, isEmpty);
-      final ProcessResult signature = run('signature');
-      expect(signature.exitCode, isNot(0));
-      expect(signature.stdout, 'signature\n');
-      final ProcessResult inventory = run('inventory');
-      expect(inventory.exitCode, isNot(0));
-      expect(inventory.stdout, 'signature\ninventory\n');
-      final ProcessResult accepted = run('verified');
-      expect(accepted.exitCode, 0, reason: '${accepted.stderr}');
-      expect(accepted.stdout, 'signature\ninventory\n');
-    },
-    skip: !const LocalPlatform().isMacOS,
-  );
+        ProcessResult run(String mode) => Process.runSync('/usr/bin/ruby', <String>[
+          '-e',
+          ruby,
+          helper.path,
+          mode,
+          target.name,
+        ], includeParentEnvironment: false);
+        helper.writeAsStringSync(source.readAsStringSync());
+        final ProcessResult unpinned = run('unpinned');
+        expect(unpinned.exitCode, isNot(0));
+        expect(unpinned.stdout, isEmpty);
+        helper.writeAsStringSync(
+          source.readAsStringSync().replaceFirst('__SHOREBIRD_SIGNED_IOS_IDENTITY__', 'B' * 40),
+        );
+        for (final mode in <String>['writable', 'wrong-scope', 'wrong-layout', 'conflict']) {
+          final ProcessResult rejected = run(mode);
+          expect(rejected.exitCode, isNot(0), reason: mode);
+          expect(rejected.stdout, isEmpty, reason: mode);
+        }
+        final ProcessResult signature = run('signature');
+        expect(signature.exitCode, isNot(0));
+        expect(signature.stdout, 'signature\n');
+        final ProcessResult inventory = run('inventory');
+        expect(inventory.exitCode, isNot(0));
+        expect(inventory.stdout, 'signature\ninventory\n');
+        final ProcessResult accepted = run('verified');
+        expect(accepted.exitCode, 0, reason: '${accepted.stderr}');
+        expect(accepted.stdout, 'signature\ninventory\n');
+      },
+      skip: !const LocalPlatform().isMacOS,
+    );
+  }
 
   test('control startup applies only to actual top-level Shorebird commands', () {
     expect(

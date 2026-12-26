@@ -255,7 +255,10 @@ class ShorebirdArtifactResolver {
         scope.existsSync() &&
         scope.lengthSync() <= 16 * 1024 &&
         shorebirdAppleScopes.any(scope.readAsStringSync().contains);
-    return appleLock || appleAuthority || appleScope || shorebirdSignedIosClaimed(metadata.parent);
+    return appleLock ||
+        appleAuthority ||
+        appleScope ||
+        shorebirdSignedAppleClaimed(metadata.parent);
   }
 
   bool get isHardened =>
@@ -412,9 +415,10 @@ class ShorebirdArtifactResolver {
 
   void verifyProtectedApplePaths(Iterable<String> paths) {
     final Directory root = _internal.parent.parent.parent;
-    if (isManagedApple && pins.signedIos) {
-      if (!shorebirdSignedIosValid(root, paths)) {
-        throw ShorebirdOriginException('The signed iOS installation failed verification.');
+    final ShorebirdSignedApple? signedApple = isManagedApple ? pins.signedApple : null;
+    if (signedApple != null) {
+      if (!shorebirdSignedAppleValid(root, paths, signedApple)) {
+        throw ShorebirdOriginException('The signed Apple installation failed verification.');
       }
       return;
     }

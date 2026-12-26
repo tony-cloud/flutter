@@ -50,70 +50,79 @@ my %apple_targets = (
 );
 # The native launcher authenticates the verifier and supplies the inventory
 # pin. This private entry point never starts the launcher or reads an env pin.
-my $signed_ios = @scope_pins && $scope_pins[0] eq '--signed-ios';
-my $signed_layout = 'shorebird-apple-signed-ios-v1';
-my $signed_record = '.shorebird-install/signed-ios.json';
+my %signed_scopes = (
+    ios => 'darwin-arm64-ios-arm64-aot-link',
+    macos => 'darwin-arm64-macos-arm64-interpreter-full',
+);
+my ($platform) = ($scope_pins[0] // '') =~ /\A--signed-(ios|macos)\z/;
+my $signed_apple = defined $platform;
+my $target_name = $signed_apple && $platform eq 'macos' ? 'macOS' : 'iOS';
+my $signed_layout = $signed_apple ? "shorebird-apple-signed-$platform-v1" : undef;
+my $signed_record = $signed_apple ? ".shorebird-install/signed-$platform.json" : undef;
+for my $kind (keys %signed_scopes) {
+    next if $signed_apple && $kind eq $platform;
+    my $other = "$root/.shorebird-install/signed-$kind.json";
+    fail('Unexpected signed Apple deployment. Use the matching signed launcher.') if -e $other || -l $other;
+}
 my ($signed_device, $signed_mount, $members_pin);
-if ($signed_ios) {
-    @scope_pins == 2 && $scope_pins[1] =~ /\A[0-9a-f]{64}\z/ or fail('Missing signed iOS member pin.');
+if ($signed_apple) {
+    @scope_pins == 2 && $scope_pins[1] =~ /\A[0-9a-f]{64}\z/ or fail("Missing signed $target_name member pin.");
     $members_pin = $scope_pins[1];
-} elsif (-e "$root/$signed_record" || -l "$root/$signed_record") {
-    fail('Use the signed iOS launcher to verify this installation.');
 }
 
 sub signed_apfs_mount {
     my ($path, $readonly) = @_;
     my $buffer = "\0" x 2168;
-    CORE::syscall(345, $path, $buffer) == 0 or fail('Cannot inspect signed iOS mount.');
+    CORE::syscall(345, $path, $buffer) == 0 or fail("Cannot inspect signed $target_name mount.");
     my $flags = unpack("L", substr($buffer, 64, 4));
     substr($buffer, 72, 5) eq "apfs\0" && ($flags & 0x201001) == (0x1000 | $readonly)
-        or fail('Invalid signed iOS mount.');
+        or fail("Invalid signed $target_name mount.");
     return unpack("Z*", substr($buffer, 88, 1024));
 }
 
 sub signed_directory {
     my ($path) = @_;
     $path =~ m{\A/} && $path !~ m{//|/\.\.?(?:/|\z)|/\z|[\x00-\x1f]}
-        or fail('Noncanonical signed iOS directory.');
+        or fail("Noncanonical signed $target_name directory.");
     my $part = '';
     for my $component (split m{/}, substr($path, 1)) {
         $part .= "/$component";
-        -d $part && !-l $part or fail("Invalid signed iOS directory $part.");
+        -d $part && !-l $part or fail("Invalid signed $target_name directory $part.");
     }
 }
 
 sub signed_image {
     $^O eq 'darwin' && length(pack("J", 0)) == 8 && $> && $> == $<
         or fail('Use a non-root native Apple build account.');
-    $root =~ m{\A(/.+)/[a-f0-9]{64}/darwin-arm64\z} or fail('Invalid signed iOS root.');
+    $root =~ m{\A(/.+)/[a-f0-9]{64}/darwin-arm64\z} or fail("Invalid signed $target_name root.");
     $signed_mount = $1;
     signed_directory($root);
-    signed_apfs_mount($root, 1) eq $signed_mount or fail('Unexpected signed iOS mount point.');
+    signed_apfs_mount($root, 1) eq $signed_mount or fail("Unexpected signed $target_name mount point.");
     $signed_device = (lstat $root)[0];
     for my $path ($signed_mount, "$signed_mount/shorebird", $root, "$root/.shorebird-install", "$root/$manifest") {
         my @info = lstat $path;
         my $file = $path eq "$root/$manifest" || $path eq "$signed_mount/shorebird";
         @info && $info[0] == $signed_device && ($file ? -f _ && $info[3] == 1 : -d _)
-            or fail("Invalid signed iOS endpoint $path.");
+            or fail("Invalid signed $target_name endpoint $path.");
         if ($path eq $root || $path eq "$root/$manifest") {
             $info[4] == $> && ($info[2] & 07777) == ($file ? 0444 : 0555)
-                or fail("Invalid protected signed iOS endpoint $path.");
+                or fail("Invalid protected signed $target_name endpoint $path.");
         }
     }
 }
 
-my $direct_apple = $signed_ios || (@scope_pins == 1 && $scope_pins[0] eq '--apple');
+my $direct_apple = $signed_apple || (@scope_pins == 1 && $scope_pins[0] eq '--apple');
 my $apple = $direct_apple || (@scope_pins == 13 && exists $apple_targets{$scope_pins[-1]});
 my @boot_mounts;
 my @ancestor_acl_paths;
 sub require_apple_endpoint {
     my ($path) = @_;
-    if ($signed_ios) {
+    if ($signed_apple) {
         my $parent = $path;
         $parent =~ s{/[^/]+\z}{};
         signed_directory($parent);
         my @info = lstat $path;
-        @info && -f _ && $info[0] == $signed_device && $info[3] == 1 or fail("Invalid signed iOS pin $path.");
+        @info && -f _ && $info[0] == $signed_device && $info[3] == 1 or fail("Invalid signed $target_name pin $path.");
         return;
     }
     while ($path ne $root) {
@@ -126,9 +135,9 @@ if ($apple) {
     open my $uname, '-|', '/usr/bin/uname', '-m' or fail('Cannot check Apple process architecture.');
     my $arch = <$uname>;
     close $uname && defined($arch) && $arch eq "arm64\n" or fail('Use a native Darwin arm64 process.');
-    signed_image() if $signed_ios;
+    signed_image() if $signed_apple;
 }
-if ($apple && !$signed_ios) {
+if ($apple && !$signed_apple) {
     @boot_mounts = boot_mounts();
     require_boot_mount('D', $root, @boot_mounts);
     my $parent = $root;
@@ -170,11 +179,11 @@ if ($direct_apple) {
     $fields{schema} eq 'open-shorebird.dart-sdk-lock' && $fields{contract_version} eq '3' &&
         exists $apple_targets{$fields{local_scope}} && $fields{security_profile} eq 'hardened' &&
         $fields{diversification_profile_id} eq 'none' or fail('Invalid Apple SDK lock scope.');
-    if ($signed_ios) {
-        $fields{local_scope} eq 'darwin-arm64-ios-arm64-aot-link' &&
+    if ($signed_apple) {
+        $fields{local_scope} eq $signed_scopes{$platform} &&
             $fields{toolchain_id} =~ /\Asha256:([a-f0-9]{64})\z/ && $root eq "$signed_mount/$1/darwin-arm64" &&
             !grep { $fields{$_} !~ /\A[a-f0-9]{40}\z/ } qw(engine_revision upstream_engine_revision dart_sdk_revision)
-            or fail('Invalid signed iOS SDK scope or identity.');
+            or fail("Invalid signed $target_name SDK scope or identity.");
     }
     open my $config, '<:raw', "$internal/toolchain_security.json" or fail('Missing Apple toolchain descriptor.');
     my $text = do { local $/; <$config> };
@@ -193,30 +202,30 @@ if (!$apple && -e "$root/.shorebird-install/cache-authority.json") {
     open my $authority, '<:raw', "$root/.shorebird-install/cache-authority.json" or fail('Cannot read cache authority.');
     read $authority, my $hint, 1024;
     close $authority;
-    $hint !~ /shorebird-apple-(?:immutable|signed-ios)-v1/ or fail('Apple cache authority requires the protected Apple SDK lock.');
+    $hint !~ /shorebird-apple-(?:immutable|signed-ios|signed-macos)-v1/ or fail('Apple cache authority requires the protected Apple SDK lock.');
 }
 my %mutable = map { $_ => 1 } (
     'bin/cache', 'flutter/bin/cache/artifacts',
     'flutter/bin/cache/downloads', 'flutter/bin/cache/shorebird',
 );
 %mutable = ($state => 1) if $apple;
-%mutable = () if $signed_ios;
+%mutable = () if $signed_apple;
 my $marker = "$root/.shorebird-install";
 -d $marker && !-l $marker && -f "$root/$manifest" && !-l "$root/$manifest"
     or fail('Missing protected member manifest.');
 open my $index, '<:raw', "$root/$manifest" or fail("Cannot open protected member manifest: $!");
 my (%expected, %visited, %directories);
 my $previous = '';
-my $manifest_hash = $signed_ios ? Digest::SHA->new(256) : undef;
+my $manifest_hash = $signed_apple ? Digest::SHA->new(256) : undef;
 while (my $line = <$index>) {
-    $manifest_hash->add($line) if $signed_ios;
+    $manifest_hash->add($line) if $signed_apple;
     $line =~ /\A([FLX])\t(0|[1-9][0-9]*)\t([a-f0-9]{64})\t([ -~]+)\n\z/
         or fail('Invalid protected member record.');
     my ($kind, $size, $digest, $name) = ($1, $2, $3, $4);
     $name gt $previous && $name !~ m{\\|\A/|//|(?:\A|/)\.\.?(/|\z)}
         or fail("Invalid protected member path $name.");
-    if ($signed_ios) {
-        $name !~ m{(?:[. ](?:/|\z)|[:*?"<>|])} or fail("Noncanonical signed iOS member $name.");
+    if ($signed_apple) {
+        $name !~ m{(?:[. ](?:/|\z)|[:*?"<>|])} or fail("Noncanonical signed $target_name member $name.");
     }
     $previous = $name;
     $expected{$name} = [$kind, $size, $digest];
@@ -224,12 +233,12 @@ while (my $line = <$index>) {
     while ($parent =~ s{/[^/]+\z}{}) { $directories{$parent} = 1; }
 }
 close $index or fail('Cannot read protected member manifest.');
-if ($signed_ios) {
-    $manifest_hash->hexdigest eq $members_pin or fail('Incorrect signed iOS inventory digest.');
+if ($signed_apple) {
+    $manifest_hash->hexdigest eq $members_pin or fail("Incorrect signed $target_name inventory digest.");
 }
 
 my ($apple_owner, $apple_device, $build_uid, @acl_paths);
-if ($apple && !$signed_ios) {
+if ($apple && !$signed_apple) {
     my $authority = '.shorebird-install/cache-authority.json';
     my $row = $expected{$authority};
     my @root_info = lstat $root;
@@ -270,11 +279,11 @@ for my $path (keys %mutable) {
     $directories{$path} = 1;
 }
 my %links;
-if ($signed_ios) {
+if ($signed_apple) {
     my %spellings;
     for my $path (keys %directories, keys %expected) {
         my $previous = $spellings{lc $path} //= $path;
-        $previous eq $path or fail("Aliased signed iOS member $path.");
+        $previous eq $path or fail("Aliased signed $target_name member $path.");
     }
 }
 find({
@@ -290,11 +299,11 @@ find({
         return if $name eq $manifest;
         my @info = lstat $path;
         @info or fail("Cannot inspect $name.");
-        if ($signed_ios) {
+        if ($signed_apple) {
             (-d _ || $expected{$name}) or fail("Unexpected installed member $name.");
             my $mode = (-d _ || ($expected{$name} && $expected{$name}->[0] eq 'X')) ? 0555 : 0444;
             $info[0] == $signed_device && $info[4] == $> && (-d _ || $info[3] == 1) &&
-                (-l _ || ($info[2] & 07777) == $mode) or fail("Invalid signed iOS member $name.");
+                (-l _ || ($info[2] & 07777) == $mode) or fail("Invalid signed $target_name member $name.");
         } elsif ($apple) {
             my $mode = -d _ ? 0755 : $expected{$name} && $expected{$name}->[0] eq 'X' ? 0755 : 0644;
             $info[0] == $apple_device && $info[4] == $apple_owner && (-l _ || ($info[2] & 07777) == $mode)
@@ -315,7 +324,7 @@ find({
             my $target = readlink $path;
             defined $target && length($target) == $size && Digest::SHA::sha256_hex($target) eq $digest
                 or fail("Incorrect installed link at $name.");
-            $links{$name} = $target if $signed_ios;
+            $links{$name} = $target if $signed_apple;
         } else {
             -f _ && !-l _ && $info[7] == $size && -r $path
                 or fail("Incorrect installed size or kind at $name.");
@@ -332,7 +341,7 @@ find({
 for my $name (keys %expected) {
     $visited{$name} or fail("Missing installed member $name.");
 }
-if ($signed_ios) {
+if ($signed_apple) {
     # Resolve relative SDK links against inventory names, never through the
     # external state link or an unverified filesystem target.
     for my $name (keys %links) {
@@ -345,27 +354,27 @@ if ($signed_ios) {
             !@parts || $directories{join '/', @parts} or fail("Invalid link traversal at $name.");
             next if $part eq '.';
             if ($part eq '..') {
-                @parts or fail("Escaping signed iOS link at $name.");
+                @parts or fail("Escaping signed $target_name link at $name.");
                 pop @parts;
                 next;
             }
             my $path = join '/', @parts, $part;
             if (exists $links{$path}) {
                 $path ne $state && ++$depth <= 40 && $links{$path} !~ m{\A/|//|/\z|\\}
-                    or fail("Escaping or cyclic signed iOS link at $name.");
+                    or fail("Escaping or cyclic signed $target_name link at $name.");
                 unshift @pending, split m{/}, $links{$path};
             } else {
-                ($directories{$path} || $expected{$path}) or fail("Dangling signed iOS link at $name.");
+                ($directories{$path} || $expected{$path}) or fail("Dangling signed $target_name link at $name.");
                 push @parts, $part;
             }
         }
     }
-    my $target = $links{$state} // fail('Missing signed iOS state link.');
+    my $target = $links{$state} // fail("Missing signed $target_name state link.");
     signed_directory($target);
     my @info = lstat $target;
     @info && -d _ && $info[4] == $> && ($info[2] & 07777) == 0700 && $info[0] != $signed_device &&
         index("$target/", "$signed_mount/") != 0 && index("$signed_mount/", "$target/") != 0
-        or fail('Invalid private signed iOS state directory.');
+        or fail("Invalid private signed $target_name state directory.");
     signed_apfs_mount($target, 0);
     push @acl_paths, $target;
 }
@@ -457,19 +466,19 @@ if (@scope_pins) {
         defined($scope->{$key}) && $scope->{$key} =~ /\A[a-f0-9]{64}\z/
             or fail("Invalid local P4 digest for $key.");
     }
-    if ($signed_ios) {
+    if ($signed_apple) {
         my $metadata_file = sub {
             my ($name, $limit) = @_;
-            my $row = $expected{$name} or fail("Missing signed iOS metadata $name.");
+            my $row = $expected{$name} or fail("Missing signed $target_name metadata $name.");
             return $pinned_local_file->($name, $row->[2], undef, $limit);
         };
         my $record_bytes = $metadata_file->($signed_record, 262144);
         my $record = $json->decode($record_bytes);
         ref($record) eq 'HASH' && ref($record->{overlay}) eq 'HASH' &&
             $record->{overlay_sha256} =~ /\A[0-9a-f]{64}\z/ &&
-            $record->{signing_identity} =~ /\A[0-9A-F]{40}\z/ or fail('Invalid signed iOS overlay or signer.');
+            $record->{signing_identity} =~ /\A[0-9A-F]{40}\z/ or fail("Invalid signed $target_name overlay or signer.");
         my $target = $links{$state};
-        utf8::decode($target) or fail('Invalid signed iOS state encoding.');
+        utf8::decode($target) or fail("Invalid signed $target_name state encoding.");
         my %authority = (layout => $signed_layout, build_uid => 0 + $>, schema_version => 1);
         my %deployment = (%authority, toolchain_id => $id, scope => $scope_kind, scope_sha256 => $scope_sha,
             catalog_sha256 => $catalog_sha, selection_sha256 => $scope->{selection_sha256},
@@ -478,19 +487,19 @@ if (@scope_pins) {
         $json->encode(\%deployment) eq $record_bytes &&
             $metadata_file->("$metadata/cache-authority.json", 1024) eq $json->encode(\%authority) &&
             $metadata_file->('flutter/bin/cache/shorebird/layout', 128) eq "$signed_layout\n"
-            or fail('Signed iOS deployment, build account or state differs from the installed pins.');
+            or fail("Signed $target_name deployment, build account or state differs from the installed pins.");
         for my $name (qw(shorebird_dart_sdk.pins toolchain_security.json shorebird_install.tsv
                          shorebird_bootstrap.sh shorebird_sdk_members.pl artifact-catalog.v4.json.sig)) {
             my ($cli, $flutter) = @expected{"bin/internal/$name", "flutter/bin/internal/$name"};
             $cli && $flutter && $cli->[0] ne 'L' && $flutter->[0] ne 'L' &&
                 $cli->[1] && $cli->[2] eq $flutter->[2]
-                or fail("Inconsistent signed iOS bootstrap input $name.");
+                or fail("Inconsistent signed $target_name bootstrap input $name.");
         }
         $metadata_file->('bin/internal/shorebird_install.tsv', 128) eq "$id\tdarwin-arm64\n"
-            or fail('Invalid signed iOS installation marker.');
+            or fail("Invalid signed $target_name installation marker.");
         for my $name ('.dart_tool/package_config.json', 'flutter/packages/flutter_tools/.dart_tool/package_config.json') {
             my $row = $expected{$name};
-            $row && $row->[0] eq 'F' && $row->[1] or fail("Missing signed iOS package configuration $name.");
+            $row && $row->[0] eq 'F' && $row->[1] or fail("Missing signed $target_name package configuration $name.");
         }
         # The SDK archive index records executable files as regular members.
         my $sdk_index = Digest::SHA->new(256);

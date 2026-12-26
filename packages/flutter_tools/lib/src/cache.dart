@@ -601,7 +601,8 @@ class Cache {
     }
     final Directory shorebird = getRoot().childDirectory('shorebird');
     final Directory directory = shorebird.childDirectory(name);
-    final FileSystemEntityType expected = managedApple && shorebirdArtifactResolver.pins.signedIos
+    final FileSystemEntityType expected =
+        managedApple && shorebirdArtifactResolver.pins.signedApple != null
         ? FileSystemEntityType.link
         : FileSystemEntityType.directory;
     if (_fileSystem.typeSync(shorebird.path, followLinks: false) !=

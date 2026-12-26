@@ -92,34 +92,52 @@ bool shorebirdAppleMountsValid(String root, Iterable<String> protectedPaths) {
   }
 }
 
-/// A claim to the signed, read-only iOS deployment. It conveys no trust.
-const shorebirdSignedIosLayout = 'shorebird-apple-signed-ios-v1';
+/// The locked producer scope determines the deployment and launcher identity.
+enum ShorebirdSignedApple {
+  /// The device-only iOS AOT linker.
+  ios,
 
-const _signedIosIdentity = '__SHOREBIRD_SIGNED_IOS_IDENTITY__';
-const _signedIosRequirement =
-    'anchor apple generic and identifier "org.open-shorebird.signed-ios-cli" '
-    'and certificate leaf[subject.OU] = "43FN6K7B4C" '
-    'and certificate 1[field.1.2.840.113635.100.6.2.6] exists '
-    'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists '
-    'and certificate leaf = H"$_signedIosIdentity"';
+  /// The ARM64 macOS interpreter.
+  macos;
+
+  /// Cache authority label for the selected image.
+  String get layout => 'shorebird-apple-signed-$name-v1';
+
+  /// Installation record authenticated by the launcher.
+  String get record => '.shorebird-install/signed-$name.json';
+
+  String get _requirement =>
+      'anchor apple generic and identifier "org.open-shorebird.signed-$name-cli" '
+      'and certificate leaf[subject.OU] = "43FN6K7B4C" '
+      'and certificate 1[field.1.2.840.113635.100.6.2.6] exists '
+      'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists '
+      'and certificate leaf = H"$_signedAppleIdentity"';
+}
+
+const _signedAppleIdentity = '__SHOREBIRD_SIGNED_IOS_IDENTITY__';
 
 /// Recognize partial claims so a missing marker cannot select legacy policy.
-bool shorebirdSignedIosClaimed(Directory root) {
+bool shorebirdSignedAppleClaimed(Directory root) {
   final FileSystem fs = root.fileSystem;
   final Directory metadata = root.childDirectory('.shorebird-install');
-  if (RegExp(r'^[0-9A-F]{40}$').hasMatch(_signedIosIdentity) ||
-      fs.typeSync(metadata.childFile('signed-ios.json').path, followLinks: false) !=
-          FileSystemEntityType.notFound) {
+  if (RegExp(r'^[0-9A-F]{40}$').hasMatch(_signedAppleIdentity)) {
     return true;
+  }
+  for (final ShorebirdSignedApple target in ShorebirdSignedApple.values) {
+    if (fs.typeSync(fs.path.join(root.path, target.record), followLinks: false) !=
+        FileSystemEntityType.notFound) {
+      return true;
+    }
   }
   for (final file in <File>[
     metadata.childFile('cache-authority.json'),
     fs.file(fs.path.join(root.path, 'flutter', 'bin', 'cache', 'shorebird', 'layout')),
   ]) {
-    if (file.existsSync() &&
-        file.lengthSync() <= 1024 &&
-        file.readAsStringSync().contains(shorebirdSignedIosLayout)) {
-      return true;
+    if (file.existsSync() && file.lengthSync() <= 1024) {
+      final String contents = file.readAsStringSync();
+      if (ShorebirdSignedApple.values.any((target) => contents.contains(target.layout))) {
+        return true;
+      }
     }
   }
   return false;
@@ -127,7 +145,7 @@ bool shorebirdSignedIosClaimed(Directory root) {
 
 // Darwin statfs64. Check the current mount even on cache hits. The only
 // permitted external link is the writable state directory, never a tool.
-const _signedIosMountProbe = r'''
+const _signedAppleMountProbe = r'''
 use strict;
 use Cwd qw(abs_path);
 my ($root, $cli, @paths) = @ARGV;
@@ -159,21 +177,35 @@ my @owner = lstat($target);
 print join(":", @identity, $owner[0], $owner[1]);
 ''';
 
-typedef _SignedIosVerification = (String, String, Set<String>, RandomAccessFile);
+typedef _SignedAppleVerification = (String, String, Set<String>, RandomAccessFile);
 
-_SignedIosVerification? _verifiedSignedIos;
+_SignedAppleVerification? _verifiedSignedApple;
 
 /// Verify the launcher independently before asking it to verify the installation.
-bool shorebirdSignedIosValid(Directory installation, Iterable<String> protectedPaths) {
+bool shorebirdSignedAppleValid(
+  Directory installation,
+  Iterable<String> protectedPaths,
+  ShorebirdSignedApple target,
+) {
   final String root = installation.path;
   if (Abi.current() != Abi.macosArm64 ||
-      !RegExp(r'^[0-9A-F]{40}$').hasMatch(_signedIosIdentity) ||
+      !RegExp(r'^[0-9A-F]{40}$').hasMatch(_signedAppleIdentity) ||
       !p.isAbsolute(root) ||
       root != p.normalize(root) ||
       p.basename(root) != 'darwin-arm64' ||
       !RegExp(r'^[0-9a-f]{64}$').hasMatch(p.basename(p.dirname(root)))) {
     return false;
   }
+  for (final ShorebirdSignedApple variant in ShorebirdSignedApple.values) {
+    final FileSystemEntityType type = installation.fileSystem.typeSync(
+      p.join(root, variant.record),
+      followLinks: false,
+    );
+    if (type != (variant == target ? FileSystemEntityType.file : FileSystemEntityType.notFound)) {
+      return false;
+    }
+  }
+  final String requirement = target._requirement;
   final String cli = p.join(p.dirname(p.dirname(root)), 'shorebird');
   final Set<String> paths = protectedPaths.toSet()..remove(root);
   if (paths.any((String path) => path != p.normalize(path) || !p.isWithin(root, path))) {
@@ -189,13 +221,16 @@ bool shorebirdSignedIosValid(Directory installation, Iterable<String> protectedP
     final ProcessResult result = run('/usr/bin/perl', <String>[
       '-T',
       '-e',
-      _signedIosMountProbe,
+      _signedAppleMountProbe,
       '--',
       root,
       cli,
       ...paths,
     ]);
-    return result.exitCode == 0 ? result.stdout as String : null;
+    if (result.exitCode != 0 || result.stdout == '') {
+      return null;
+    }
+    return '${target.name}:${result.stdout}';
   }
 
   try {
@@ -205,10 +240,10 @@ bool shorebirdSignedIosValid(Directory installation, Iterable<String> protectedP
     }
     // Keeping C open pins the verified filesystem. A forced unmount revokes
     // the descriptor even if a later mount reuses its device number.
-    final _SignedIosVerification? cached = _verifiedSignedIos;
+    final _SignedAppleVerification? cached = _verifiedSignedApple;
     if (cached != null) {
       final (String previous, String stamp, Set<String> admitted, RandomAccessFile handle) = cached;
-      _verifiedSignedIos = null;
+      _verifiedSignedApple = null;
       try {
         if (previous == root && stamp == identity) {
           handle.setPositionSync(0);
@@ -216,13 +251,13 @@ bool shorebirdSignedIosValid(Directory installation, Iterable<String> protectedP
             return false;
           }
           if (admitted.containsAll(paths)) {
-            _verifiedSignedIos = (previous, stamp, admitted, handle);
+            _verifiedSignedApple = (previous, stamp, admitted, handle);
             return true;
           }
           paths.addAll(admitted);
         }
       } finally {
-        if (_verifiedSignedIos == null) {
+        if (_verifiedSignedApple == null) {
           handle.closeSync();
         }
       }
@@ -233,7 +268,7 @@ bool shorebirdSignedIosValid(Directory installation, Iterable<String> protectedP
         '--verify',
         '--strict',
         '-R',
-        '=$_signedIosRequirement',
+        '=$requirement',
         cli,
       ]);
       if (signature.exitCode != 0) {
@@ -243,10 +278,10 @@ bool shorebirdSignedIosValid(Directory installation, Iterable<String> protectedP
       if (verified.exitCode != 0 || verified.stdout != '' || mountIdentity() != identity) {
         return false;
       }
-      _verifiedSignedIos = (root, identity, paths, handle);
+      _verifiedSignedApple = (root, identity, paths, handle);
       return true;
     } finally {
-      if (_verifiedSignedIos == null) {
+      if (_verifiedSignedApple == null) {
         handle.closeSync();
       }
     }
