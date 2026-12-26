@@ -52,6 +52,7 @@
 - (std::string)readShorebirdYamlAtPath:(const std::string&)path;
 - (flutter::shorebird::StartupResult)
     configureShorebird:(std::string*)patchPath
+                  args:(const flutter::ShorebirdConfigArgs&)args
                 policy:(const flutter::InstalledShorebirdPolicy&)policy
                  paths:(const FlutterShorebirdPackagedPaths&)paths
     signedHostIdentity:(std::string*)signedHostIdentity;
@@ -85,6 +86,7 @@
 @interface ShorebirdRoutingEngine : FlutterEngine
 @property(nonatomic, copy) NSString* profile;
 @property(nonatomic, copy) NSString* sourceOverride;
+@property(nonatomic) BOOL readPolicy;
 @property(nonatomic) BOOL usedPrivateInitializer;
 @property(nonatomic) BOOL usedNativeConfiguration;
 @property(nonatomic) BOOL usesRealNativeConfiguration;
@@ -97,16 +99,20 @@
                              : [super switches];
 }
 - (std::string)readShorebirdYamlAtPath:(const std::string&)path {
+  self.readPolicy = YES;
   return self.profile ? self.profile.UTF8String : [super readShorebirdYamlAtPath:path];
 }
 - (flutter::shorebird::StartupResult)
     configureShorebird:(std::string*)patchPath
+                  args:(const flutter::ShorebirdConfigArgs&)args
                 policy:(const flutter::InstalledShorebirdPolicy&)policy
                  paths:(const FlutterShorebirdPackagedPaths&)paths
     signedHostIdentity:(std::string*)signedHostIdentity {
   self.usedNativeConfiguration = YES;
+  EXPECT_EQ(args.code_cache_path, args.app_storage_path);
   if (self.usesRealNativeConfiguration) {
     return [super configureShorebird:patchPath
+                                args:args
                               policy:policy
                                paths:paths
                   signedHostIdentity:signedHostIdentity];
@@ -230,6 +236,20 @@ TEST_F(FlutterEngineTest, CanLaunch) {
   FlutterEngine* engine = GetFlutterEngine();
   EXPECT_TRUE([engine runWithEntrypoint:@"main"]);
   ASSERT_TRUE(engine.running);
+}
+
+TEST_F(FlutterEngineTest, InvalidStorageModeStopsBeforeShorebirdPolicy) {
+  ShorebirdRoutingEngine* engine =
+      [[ShorebirdRoutingEngine alloc] initWithName:@"invalid-storage-mode"
+                                           project:GetFlutterEngine().project
+                            allowHeadlessExecution:YES];
+  id bundle = OCMPartialMock(NSBundle.mainBundle);
+  OCMStub([bundle infoDictionary]).andReturn(@{@"ShorebirdMacOSStorageMode" : @"unsupported"});
+  EXPECT_FALSE([engine runWithEntrypoint:@"main"]);
+  [bundle stopMocking];
+  EXPECT_FALSE(engine.readPolicy);
+  EXPECT_FALSE(engine.usedNativeConfiguration);
+  EXPECT_FALSE(engine.usedPrivateInitializer);
 }
 
 #if !SHOREBIRD_SECURITY_HARDENED

@@ -384,6 +384,21 @@ flutter::Settings FLTDefaultSettingsForBundle(NSBundle* bundle, NSProcessInfo* p
 
 #pragma mark - Override base class designated initializers
 
++ (nullable NSDictionary<NSString*, NSNumber*>*)shorebirdAotLinkActivation {
+#if SHOREBIRD_MIXED_MODE && SHOREBIRD_SECURITY_HARDENED
+  const auto activation = flutter::shorebird::Updater::Instance().CurrentAotLinkActivation();
+  if (activation) {
+    return @{
+      @"patch_number" : @(activation->patch_number),
+      @"selection_id" : @(activation->selection_id),
+      @"linked_entries" : @(activation->linked_entries),
+      @"main_succeeded" : @(activation->main_succeeded),
+    };
+  }
+#endif
+  return nil;
+}
+
 + (BOOL)setShorebirdAotPatchKeyProviderV2:(FlutterShorebirdAotPatchKeyProviderV2)provider {
   if (!provider) {
     return NO;

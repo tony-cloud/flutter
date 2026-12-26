@@ -268,6 +268,58 @@ std::string NativeScope(const std::string& platform, const std::string& arch) {
          R"(","host_abi_hash":null,"runtime_profile":"native-aot"})";
 }
 
+TEST(Shorebird, IosAotLinkRequiresV3HardenedDeviceScope) {
+  ScopedMockUpdater fixture;
+  auto scope = NativeScope("ios", "aarch64");
+  scope.replace(scope.find("native-aot"), 10, "ios-aot-link");
+  const std::string policy =
+      "app_id: app\nselection_protocol: 3\nsecurity_profile: hardened\n"
+      "aot_patch_runtime_mode: ios-aot-link\n";
+  const auto accepts = [](const std::string& yaml, const std::string& json) {
+    shorebird::AppConfig config;
+    config.release_version = "1.0+1";
+    config.yaml_config = yaml;
+    return ConfigurePreparedSelection(config, "", "ios", "aarch64", &json) &&
+           config.ios_aot_link && config.installation_key_app_id == "app" &&
+           !config.release_baseline;
+  };
+  ASSERT_TRUE(accepts(policy, scope));
+  for (const auto* extra : {"aot_patch_host_abi: invalid\n",
+                            "diversification_profile_id: invalid\n",
+                            "security_development_exceptions: true\n",
+                            "aot_patch_structural_updates: true\n",
+                            "aot_patch_full_replacement: true\n",
+                            "aot_patch_base_snapshot_hash: invalid\n"}) {
+    EXPECT_FALSE(accepts(policy + extra, scope));
+  }
+  for (const auto* version : {"1", "2"}) {
+    auto yaml = policy;
+    yaml.replace(yaml.find('3'), 1, version);
+    EXPECT_FALSE(accepts(yaml, scope));
+  }
+  auto diversified = policy;
+  diversified.insert(diversified.find("hardened") + 8, "-diversified");
+  EXPECT_FALSE(accepts(diversified, scope));
+  auto invalid_hash = scope;
+  invalid_hash[invalid_hash.find(std::string(64, 'a'))] = 'A';
+  EXPECT_FALSE(accepts(policy, invalid_hash));
+  EXPECT_FALSE(accepts(policy, NativeScope("ios", "aarch64")));
+  auto wrong_arch = scope;
+  wrong_arch.replace(wrong_arch.find("aarch64"), 7, "x86_64");
+  EXPECT_FALSE(accepts(policy, wrong_arch));
+}
+
+TEST(Shorebird, LegacyAotLinkFixtureRequiresAbsentSelectionMarker) {
+  ScopedMockUpdater fixture;
+  shorebird::AppConfig config;
+  config.yaml_config = "aot_patch_runtime_mode: ios-aot-link\n";
+  EXPECT_EQ(ConfigurePreparedSelection(config, "", "ios", "aarch64"),
+            std::string_view(shorebird::EngineSecurityProfile()) == "legacy");
+  EXPECT_FALSE(config.ios_aot_link);
+  config.yaml_config += "selection_protocol: 1\n";
+  EXPECT_FALSE(ConfigurePreparedSelection(config, "", "ios", "aarch64"));
+}
+
 TEST(Shorebird, V3InstallationNamespaceFollowsTheAdmittedAppId) {
   ScopedMockUpdater fixture;
   shorebird::AppConfig config;

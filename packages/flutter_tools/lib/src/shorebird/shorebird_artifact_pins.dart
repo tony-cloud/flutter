@@ -21,6 +21,8 @@ final _size = RegExp(r'^[1-9][0-9]*$');
 const _localHost = 'darwin-arm64';
 const _localScope = 'darwin-arm64-android-arm64-native-runtime';
 const shorebirdAppleInterpreterScope = 'darwin-arm64-macos-arm64-interpreter-full';
+const shorebirdIosAotLinkScope = 'darwin-arm64-ios-arm64-aot-link';
+const shorebirdAppleScopes = <String>{shorebirdAppleInterpreterScope, shorebirdIosAotLinkScope};
 
 typedef _SdkPin = ({String sha256, int size, ShorebirdMemberPin members});
 
@@ -41,6 +43,7 @@ class ShorebirdArtifactPins {
     this._floor,
     this._localReleaseTrustSha,
     this._localScopeKind,
+    this.signedIos,
   );
 
   factory ShorebirdArtifactPins.load(
@@ -163,6 +166,10 @@ class ShorebirdArtifactPins {
     }
     String? localReleaseTrustSha;
     final String? localScopeKind = values['local_scope'];
+    final bool signedIos = shorebirdSignedIosClaimed(internal.parent.parent.parent);
+    if (signedIos && localScopeKind != shorebirdIosAotLinkScope) {
+      _fail('A signed iOS installation requires the native iOS AOT link scope.');
+    }
     if (local) {
       final _SdkPin? localSdk = sdk['dart-sdk-$_localHost.zip'];
       if (Abi.current() != Abi.macosArm64 ||
@@ -170,11 +177,19 @@ class ShorebirdArtifactPins {
           baseUrl != null ||
           sdk.length != 1 ||
           localSdk == null ||
-          !const <String>{_localScope, shorebirdAppleInterpreterScope}.contains(localScopeKind) ||
+          !const <String>{_localScope, ...shorebirdAppleScopes}.contains(localScopeKind) ||
           !shorebirdDigestPattern.hasMatch(values['local_scope_sha256'] ?? '')) {
         _fail('SDK lock v3 requires the protected native Darwin arm64 P4 scope.');
       }
-      localReleaseTrustSha = _checkLocalScope(internal, values, id, root, floor, localSdk);
+      localReleaseTrustSha = _checkLocalScope(
+        internal,
+        values,
+        id,
+        root,
+        floor,
+        localSdk,
+        signedIos: signedIos,
+      );
     }
     final String? pinnedLineage = lineage is String ? lineage : null;
     for (final MapEntry<String, String?> assertion in <String, String?>{
@@ -202,6 +217,7 @@ class ShorebirdArtifactPins {
       floor,
       localReleaseTrustSha,
       localScopeKind,
+      signedIos,
     );
   }
 
@@ -218,7 +234,9 @@ class ShorebirdArtifactPins {
   final int _floor;
   final String? _localReleaseTrustSha;
   final String? _localScopeKind;
+  final bool signedIos;
   bool get appleInterpreter => _localScopeKind == shorebirdAppleInterpreterScope;
+  bool get iosAotLink => _localScopeKind == shorebirdIosAotLinkScope;
   String get toolchainHex => toolchainId.substring('sha256:'.length);
 
   static Never _fail(String message) => throw ShorebirdCatalogException(message);
@@ -229,8 +247,9 @@ class ShorebirdArtifactPins {
     String id,
     String releaseRoot,
     int floor,
-    _SdkPin sdk,
-  ) {
+    _SdkPin sdk, {
+    required bool signedIos,
+  }) {
     final Directory flutter = internal.parent.parent;
     final Directory root = flutter.parent;
     final Directory protected = root.childDirectory('.shorebird-install');
@@ -251,7 +270,7 @@ class ShorebirdArtifactPins {
         marker.readAsStringSync() != '$id\t$_localHost\n') {
       _fail('Select the protected native Darwin arm64 P4 installation.');
     }
-    final apple = pins['local_scope'] == shorebirdAppleInterpreterScope;
+    final bool apple = shorebirdAppleScopes.contains(pins['local_scope']);
     final protectedPaths = <String>{root.path, protected.path, manifest.path, marker.path};
     final List<String> inventory = manifest.readAsLinesSync();
     List<int> pinnedFile(String path, int limit, {String? digest, int? size}) {
@@ -295,7 +314,11 @@ class ShorebirdArtifactPins {
       'scope': pins['local_scope'],
       'provenance': 'locally-controlled-build',
       'host': _localHost,
-      'target': apple ? 'macos-arm64' : 'android-arm64',
+      'target': switch (pins['local_scope']) {
+        shorebirdAppleInterpreterScope => 'macos-arm64',
+        shorebirdIosAotLinkScope => 'ios-arm64',
+        _ => 'android-arm64',
+      },
       'execution': 'native',
       'security_profile': 'hardened',
       'diversification_profile_id': null,
@@ -380,6 +403,23 @@ class ShorebirdArtifactPins {
     if (apple) {
       final List<int> authority = pinnedFile('.shorebird-install/cache-authority.json', 1024);
       pinnedFile('flutter/bin/internal/shorebird_sdk_members.pl', 64 * 1024);
+      if (signedIos) {
+        pinnedFile('.shorebird-install/signed-ios.json', 256 * 1024);
+        final List<int> layout = pinnedFile('flutter/bin/cache/shorebird/layout', 1024);
+        final ProcessResult current = Process.runSync('/usr/bin/id', <String>[
+          '-u',
+        ], includeParentEnvironment: false);
+        final String user = (current.stdout as String).trim();
+        if (current.exitCode != 0 ||
+            !RegExp(r'^[1-9][0-9]*$').hasMatch(user) ||
+            utf8.decode(authority) !=
+                '{"build_uid":$user,"layout":"$shorebirdSignedIosLayout","schema_version":1}' ||
+            utf8.decode(layout) != '$shorebirdSignedIosLayout\n' ||
+            !shorebirdSignedIosValid(root, protectedPaths)) {
+          _fail('The signed iOS CLI or installed toolchain failed verification.');
+        }
+        return releaseTrustSha;
+      }
       if (!shorebirdAppleMountsValid(root.path, protectedPaths)) {
         _fail('Select a protected Apple installation on the boot Data volume.');
       }
@@ -488,8 +528,11 @@ class ShorebirdArtifactPins {
       for (final String route in shorebirdBootstrapRoutes) route: ('any', 'any', true),
       for (final String suffix in <String>['', '_product'])
         '${shorebirdEngineRoute}flutter_patched_sdk$suffix.zip': ('any', 'any', true),
-      if (appleInterpreter) ...<String, (String, String, bool)>{
-        shorebirdAppleInterpreterRoute: (_localHost, _localHost, true),
+      if (appleInterpreter || iosAotLink) ...<String, (String, String, bool)>{
+        if (iosAotLink)
+          shorebirdIosReleaseRoute: ('any', 'ios-arm64', true)
+        else
+          shorebirdAppleInterpreterRoute: (_localHost, _localHost, true),
         '${shorebirdEngineRoute}sky_engine.zip': ('any', 'any', false),
         '${shorebirdEngineRoute}flutter_gpu.zip': ('any', 'any', false),
       } else ...<String, (String, String, bool)>{

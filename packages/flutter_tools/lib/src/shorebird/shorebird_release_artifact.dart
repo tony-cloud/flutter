@@ -13,6 +13,8 @@ import 'package:crypto/crypto.dart' show sha256;
 import 'package:yaml/yaml.dart';
 
 import '../base/file_system.dart';
+import 'shorebird_aot_link.dart';
+import 'shorebird_aot_link_selection.dart';
 import 'shorebird_build_manifest.dart';
 import 'shorebird_deployment_trust.dart';
 import 'shorebird_ed25519.dart';
@@ -114,6 +116,7 @@ class ShorebirdVerifiedManifest {
     this.appId,
     this.selectionProtocol,
     this.releaseBuildId,
+    this.linkedAot,
   );
 
   /// Lowercase hex SHA-256 of the manifest bytes (the release record key).
@@ -127,6 +130,7 @@ class ShorebirdVerifiedManifest {
   final String appId;
   final int? selectionProtocol;
   final String? releaseBuildId;
+  final bool linkedAot;
 }
 
 List<int> _unb64url(String value, String what) {
@@ -342,6 +346,16 @@ ShorebirdVerifiedManifest verifyShorebirdBuildManifest(
     );
   }
 
+  final linkedAot = yaml['aot_patch_runtime_mode'] == kShorebirdAotLinkRuntimeMode;
+  if (linkedAot &&
+      (platform != 'ios' ||
+          expected.securityProfile != 'hardened' ||
+          !shorebirdValidAotLinkPolicy(yaml) ||
+          modules.length != 1 ||
+          !modules.containsKey(('ios', 'aarch64')))) {
+    _fail('manifest_policy_mismatch', 'invalid signed ios-aot-link release policy');
+  }
+
   final Object? deployment = yaml[kShorebirdDeploymentTrustKey];
   if (deployment is! String ||
       !config.split('\n').contains('$kShorebirdDeploymentTrustKey: $deployment')) {
@@ -363,6 +377,7 @@ ShorebirdVerifiedManifest verifyShorebirdBuildManifest(
     appId,
     selectionProtocol as int?,
     releaseBuildId is String ? releaseBuildId : null,
+    linkedAot,
   );
 }
 
@@ -756,6 +771,7 @@ List<Map<String, Object?>> _publicationTargets({
   required Map<String, String> observedHashes,
   required Map<String, ShorebirdVerifiedManifest> policies,
   required Map<String, Set<String>> loaderArches,
+  required String Function(Uint8List application)? measureLinkedAot,
 }) {
   final targets = <Map<String, Object?>>[];
   final bool native = const <String>{'android', 'linux', 'windows'}.contains(platform);
@@ -805,13 +821,14 @@ List<Map<String, Object?>> _publicationTargets({
       final Object? runtime = decoded['runtime_profile'];
       final Object? hostAbi = decoded['host_abi_hash'];
       final bool supported = switch (runtime) {
+        kShorebirdAotLinkRuntimeMode => platform == 'ios' && arch == 'aarch64' && hostAbi == null,
         'native-aot' => native && hostAbi == null,
         'interpreter-body' || 'interpreter-structural' => platform == 'ios' && hostAbi == null,
         'interpreter-full' =>
           !native && hostAbi is String && shorebirdLowerHexDigest.hasMatch(hostAbi),
         _ => false,
       };
-      if (!supported) {
+      if (!supported || policy.linkedAot != (runtime == kShorebirdAotLinkRuntimeMode)) {
         _fail('artifact_scope', 'unsupported final-host runtime profile');
       }
       final String baseline = switch (platform) {
@@ -819,6 +836,8 @@ List<Map<String, Object?>> _publicationTargets({
           'lib/${kShorebirdAndroidAbiArches.entries.singleWhere((MapEntry<String, String> abi) => abi.value == arch).key}/libapp.so',
         'linux' => 'lib/libapp.so',
         'windows' => 'data/app.so',
+        'ios' when policy.linkedAot =>
+          '${prefix.substring(0, prefix.length - 'flutter_assets/'.length)}App',
         _ =>
           prefix +
               (runtime == 'interpreter-full'
@@ -829,7 +848,21 @@ List<Map<String, Object?>> _publicationTargets({
       if (image == null || image.isEmpty) {
         _fail('artifact_scope', 'missing final-host application baseline');
       }
-      final digest = sha256.convert(image).toString();
+      final String digest;
+      if (policy.linkedAot) {
+        if (measureLinkedAot == null ||
+            entries.containsKey('$prefix$kShorebirdInterpreterBaseAsset') ||
+            entries.containsKey('$prefix$kShorebirdReplacementBaseAsset')) {
+          _fail('artifact_scope', 'ios-aot-link requires its release supplement and native App');
+        }
+        try {
+          digest = measureLinkedAot(image);
+        } on FormatException {
+          _fail('artifact_scope', 'the packaged iOS AOT snapshot cannot be measured');
+        }
+      } else {
+        digest = sha256.convert(image).toString();
+      }
       if (digest != decoded['base_artifact_hash']) {
         _fail('artifact_scope', 'final-host application baseline differs from its scope');
       }
@@ -913,6 +946,7 @@ ShorebirdArtifactReport verifyShorebirdReleaseArtifact({
   List<String> splitApks = const <String>[],
   DateTime? verificationTime,
   ShorebirdDistributionVerifier? verifyDistribution,
+  String Function(Uint8List application)? measureLinkedAot,
 }) {
   if (!kShorebirdVerifiablePlatforms.contains(platform)) {
     _fail('artifact_unsupported', 'cannot verify $platform distributables');
@@ -994,6 +1028,11 @@ ShorebirdArtifactReport verifyShorebirdReleaseArtifact({
     final String? digest = targets[path] ?? recordManifests?.single;
     if (digest != null && digest != manifest.manifestSha256) {
       _fail('artifact_not_recorded', '$path differs from its registered manifest digest');
+    }
+    if (manifest.linkedAot &&
+        (stage == ShorebirdArtifactStage.component ||
+            (stage == ShorebirdArtifactStage.finalHost && !artifactPath.endsWith('.ipa')))) {
+      _fail('artifact_unsupported', 'ios-aot-link distribution requires an exported IPA');
     }
     policies[path] = manifest;
   }
@@ -1166,6 +1205,7 @@ ShorebirdArtifactReport verifyShorebirdReleaseArtifact({
       observedHashes: observedHashes,
       policies: policies,
       loaderArches: loaderArches,
+      measureLinkedAot: measureLinkedAot,
     );
     distribution = verifyDistribution(
       ShorebirdDistributionInput(

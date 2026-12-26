@@ -53,7 +53,7 @@ void main() {
   });
 
   testUsingContext('precache --macos --offline selects the immutable Apple closure', () async {
-    cache.shorebirdManagedAppleInterpreter = true;
+    cache.shorebirdManagedApple = true;
     final command = PrecacheCommand(
       cache: cache,
       logger: BufferLogger.test(),
@@ -67,6 +67,24 @@ void main() {
       DevelopmentArtifact.universal,
       DevelopmentArtifact.informative,
       DevelopmentArtifact.macOS,
+    });
+  });
+
+  testUsingContext('precache --ios --offline selects the immutable iOS closure', () async {
+    cache.shorebirdManagedApple = true;
+    final command = PrecacheCommand(
+      cache: cache,
+      logger: BufferLogger.test(),
+      platform: FakePlatform(operatingSystem: 'macos'),
+      featureFlags: TestFeatureFlags(),
+    );
+    await createTestCommandRunner(command).run(<String>['precache', '--ios', '--offline']);
+    expect(cache.offline, isTrue);
+    expect(cache.clearedStampFiles, isFalse);
+    expect(cache.artifacts, <DevelopmentArtifact>{
+      DevelopmentArtifact.universal,
+      DevelopmentArtifact.informative,
+      DevelopmentArtifact.iOS,
     });
   });
 
@@ -555,7 +573,7 @@ class FakeCache extends Fake implements Cache {
   bool? offline;
 
   @override
-  bool shorebirdManagedAppleInterpreter = false;
+  bool shorebirdManagedApple = false;
 
   @override
   Future<void> lock() async {

@@ -13,7 +13,6 @@
 #include "flutter/common/constants.h"
 #include "flutter/fml/command_line.h"
 #include "flutter/fml/logging.h"
-#include "flutter/fml/paths.h"
 #include "flutter/shell/common/shorebird/shorebird.h"
 #include "flutter/shell/platform/common/app_lifecycle_state.h"
 #include "flutter/shell/platform/common/engine_switches.h"
@@ -37,6 +36,7 @@
 #import "flutter/shell/platform/darwin/macos/framework/Source/FlutterView.h"
 #import "flutter/shell/platform/darwin/macos/framework/Source/FlutterViewController_Internal.h"
 #import "flutter/shell/platform/darwin/macos/framework/Source/FlutterViewEngineProvider.h"
+#import "flutter/shell/platform/darwin/macos/framework/Source/shorebird_macos_storage.h"
 
 #import <CoreVideo/CoreVideo.h>
 #import <IOSurface/IOSurface.h>
@@ -753,17 +753,10 @@ static void SetThreadPriority(FlutterThreadPriority priority) {
 
 - (flutter::shorebird::StartupResult)
     configureShorebird:(std::string*)patchPath
+                  args:(const flutter::ShorebirdConfigArgs&)args
                 policy:(const flutter::InstalledShorebirdPolicy&)policy
                  paths:(const FlutterShorebirdPackagedPaths&)paths
     signedHostIdentity:(std::string*)signedHostIdentity {
-  NSString* version =
-      [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"";
-  NSString* build = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"";
-  const auto cachePath = fml::paths::JoinPaths(
-      {NSHomeDirectory().UTF8String, "Library", "Application Support", "shorebird"});
-  flutter::ShorebirdConfigArgs args(cachePath, cachePath, paths.executable, "",
-                                    {version.UTF8String, build.UTF8String});
-  args.assets_path = paths.assets;
 #if SHOREBIRD_SECURITY_HARDENED
   const auto establish = [&](const std::string& scope, uint8_t* fingerprint) {
     using flutter::shorebird::HostReadiness;
@@ -794,6 +787,12 @@ static void SetThreadPriority(FlutterThreadPriority priority) {
 
   if (!_allowHeadlessExecution && [_viewControllers count] == 0) {
     NSLog(@"Attempted to run an engine with no view controller without headless mode enabled.");
+    return NO;
+  }
+
+  NSString* storageRoot = flutter::shorebird::ResolveMacOSStorageRoot();
+  if (!storageRoot.UTF8String) {
+    NSLog(@"Shorebird refused the macOS storage configuration.");
     return NO;
   }
 
@@ -937,6 +936,14 @@ static void SetThreadPriority(FlutterThreadPriority priority) {
   };
   flutterArguments.custom_task_runners = &custom_task_runners;
 
+  NSString* version =
+      [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"";
+  NSString* build = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"";
+  const std::string storagePath = storageRoot.UTF8String;
+  flutter::ShorebirdConfigArgs args(storagePath, storagePath, paths.executable, "",
+                                    {version.UTF8String, build.UTF8String});
+  args.assets_path = paths.assets;
+
   const bool fullInterpreter = flutter::LoadInterpreterReplacementBaseConfig(
                                    installedPolicy.bytes(), paths.assets) != nullptr;
   bool updaterConfigured = false;
@@ -946,6 +953,7 @@ static void SetThreadPriority(FlutterThreadPriority priority) {
     std::string patchPath;
     std::string signedHostIdentity;
     const auto startup = [self configureShorebird:&patchPath
+                                             args:args
                                            policy:installedPolicy
                                             paths:paths
                                signedHostIdentity:&signedHostIdentity];
@@ -1015,14 +1023,6 @@ static void SetThreadPriority(FlutterThreadPriority priority) {
 
   FlutterEngineResult result;
   if (fullInterpreter) {
-    NSString* version =
-        [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"";
-    NSString* build = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"";
-    const std::string cachePath = fml::paths::JoinPaths(
-        {NSHomeDirectory().UTF8String, "Library", "Application Support", "shorebird"});
-    flutter::ShorebirdConfigArgs args(cachePath, cachePath, paths.executable, "",
-                                      {version.UTF8String, build.UTF8String});
-    args.assets_path = paths.assets;
     args.installed_policy = &installedPolicy;
     result = [self initializeShorebirdInterpreter:&args
                                    rendererConfig:&rendererConfig

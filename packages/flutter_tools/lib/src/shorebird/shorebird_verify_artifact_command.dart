@@ -3,11 +3,14 @@
 // found in the LICENSE file.
 
 import 'dart:convert';
+import 'dart:typed_data';
 
 import '../base/common.dart';
 import '../base/file_system.dart';
 import '../globals.dart' as globals;
 import '../runner/flutter_command.dart';
+import 'shorebird_aot_link.dart';
+import 'shorebird_aot_link_selection.dart';
 import 'shorebird_artifact_signature.dart';
 import 'shorebird_release_artifact.dart';
 import 'shorebird_yaml.dart';
@@ -135,6 +138,23 @@ class ShorebirdVerifyArtifactCommand extends FlutterCommand {
           splitArches.length != splitArches.toSet().length) {
         throw const FormatException('Duplicate manifest digest or architecture option');
       }
+      final Map<String, String> environment = globals.platform.environment;
+      final String? sidecar = environment[kShorebirdAotLinkBaseEnvVar];
+      String Function(Uint8List)? measureLinkedAot;
+      if (platform == 'ios' && stage == ShorebirdArtifactStage.finalHost && sidecar != null) {
+        if (!globals.fs.path.isAbsolute(sidecar)) {
+          throw const FormatException(
+            'The iOS release supplement needs an absolute App.link path.',
+          );
+        }
+        final ShorebirdAotLinkTool tool = await ShorebirdAotLinkTool.resolve(
+          globals.fs,
+          environment,
+          store: globals.cache.shorebirdArtifactStore,
+        );
+        measureLinkedAot = (Uint8List application) =>
+            tool.baselineHash(globals.processManager, application, globals.fs.file(sidecar));
+      }
       ShorebirdArtifactReport verify(String selected, List<String> splits) =>
           verifyShorebirdReleaseArtifact(
             fileSystem: globals.fs,
@@ -149,6 +169,7 @@ class ShorebirdVerifyArtifactCommand extends FlutterCommand {
             splitApks: splits,
             verificationTime: DateTime.now().toUtc(),
             verifyDistribution: verifyShorebirdDistribution,
+            measureLinkedAot: measureLinkedAot,
           );
       final List<String> splitApks = stringsArg('split-apk');
       final ShorebirdArtifactReport report = stage == ShorebirdArtifactStage.finalHost

@@ -11,7 +11,7 @@ import 'package:flutter_tools/src/shorebird/shorebird_release_trust.dart';
 import 'package:test/test.dart';
 
 const _directory = 'test/general.shard/shorebird/fixtures/selection-v3';
-const _manifestDigest = '4fbc1c781bd5b6ec3fe81d1f56efe14e36b3908fae13c4313ece968a330ca634';
+const _manifestDigest = 'c39ef6b5aee44ceca6c3ca1ad1c7bf9108466fe26390ba9a2608c71030c850ed';
 
 List<int> _read(String path) => File('$_directory/$path').readAsBytesSync();
 

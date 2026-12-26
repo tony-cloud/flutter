@@ -188,6 +188,8 @@ class CheckedStartupState {
   Admission admission_ = Admission::kUnarmed;
   bool consuming_ = false;
   std::optional<Source> confirmed_source_;
+  bool ios_aot_link_ = false;
+  std::optional<AotLinkActivation> aot_link_;
 };
 
 std::unique_ptr<Updater> Updater::instance_;
@@ -358,6 +360,10 @@ StartupResult Updater::InitForStartup(
   if (!DoInitWithHost(config, establish_host)) {
     return FinishCheckedStartup(attempt, InitFailureResult());
   }
+  if (config.ios_aot_link && protocol == 3) {
+    std::lock_guard<std::mutex> lock(startup_mutex_);
+    attempt->ios_aot_link_ = true;
+  }
   return FinishCheckedStartup(attempt, StartupResult::kAdmitted);
 }
 
@@ -448,7 +454,9 @@ bool Updater::IsCurrentAdmitted(const CheckedStartupAttempt& attempt) const {
   return !current_startup_
              ? !attempt || attempt->admission_ == Admission::kUnarmed
              : attempt == current_startup_ &&
-                   attempt->admission_ == Admission::kAdmitted;
+                   attempt->admission_ == Admission::kAdmitted &&
+                   !(attempt->ios_aot_link_ &&
+                     prepared_recovery_failed_.load());
 }
 
 bool Updater::AllowsStartupWork(const CheckedStartupAttempt& attempt) const {
@@ -481,7 +489,7 @@ bool Updater::CanReportStartup(const CheckedStartupAttempt& attempt) const {
       return false;
     }
     if (attempt && attempt->confirmed_source_ &&
-        attempt->confirmed_source_->bundled_base &&
+        (attempt->confirmed_source_->bundled_base || attempt->ios_aot_link_) &&
         prepared_recovery_failed_.load()) {
       return false;
     }
@@ -543,8 +551,50 @@ bool Updater::ReuseStartupSource(const CheckedStartupAttempt& previous,
     }
     source = previous->confirmed_source_;
   }
-  return source &&
-         CommitStartupSource(attempt, source->bundled_base, source->identity);
+  if (!source ||
+      !CommitStartupSource(attempt, source->bundled_base, source->identity)) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(startup_mutex_);
+  if (attempt->ios_aot_link_ && previous->aot_link_) {
+    attempt->aot_link_ = previous->aot_link_;
+    attempt->aot_link_->main_succeeded = false;
+  }
+  return true;
+}
+
+void Updater::RecordAotLink(const CheckedStartupAttempt& attempt,
+                            const PreparedBootSource& source,
+                            uint64_t linked_entries) {
+  std::lock_guard<std::mutex> lock(startup_mutex_);
+  if (!attempt || attempt != current_startup_ ||
+      attempt->admission_ != CheckedStartupState::Admission::kAdmitted ||
+      !attempt->ios_aot_link_ ||
+      source.kind() != PreparedBootSource::Kind::kMemory ||
+      !attempt->confirmed_source_ || attempt->confirmed_source_->bundled_base ||
+      attempt->confirmed_source_->identity !=
+          PreparedSourceIdentity(source.selection_id()) ||
+      attempt->aot_link_) {
+    return;
+  }
+  attempt->aot_link_ = AotLinkActivation{source.selection_id(),
+                                         source.patch_number(), linked_entries};
+  FML_LOG(INFO) << "Shorebird iOS AOT linked patch " << source.patch_number()
+                << " selection " << source.selection_id() << " entries "
+                << linked_entries;
+}
+
+std::optional<AotLinkActivation> Updater::CurrentAotLinkActivation() const {
+  if (!DynamicOperationAllowed()) {
+    return std::nullopt;
+  }
+  std::lock_guard<std::mutex> lock(startup_mutex_);
+  if (!current_startup_ || prepared_recovery_failed_.load() ||
+      current_startup_->admission_ !=
+          CheckedStartupState::Admission::kAdmitted) {
+    return std::nullopt;
+  }
+  return current_startup_->aot_link_;
 }
 
 void Updater::BindLaunchCallbacks(Settings& settings) {
@@ -568,8 +618,21 @@ void Updater::BindLaunchCallbacks(Settings& settings) {
     settings.shorebird_checked_main_result_callback =
         [attempt](bool succeeded) {
           auto& updater = Instance();
-          return succeeded ? updater.ReportLaunchSuccess(attempt)
-                           : updater.ReportLaunchFailure(attempt);
+          if (!succeeded) {
+            return updater.ReportLaunchFailure(attempt);
+          }
+          if (!updater.ReportLaunchSuccess(attempt)) {
+            return false;
+          }
+          std::lock_guard<std::mutex> lock(startup_mutex_);
+          if (attempt->aot_link_ && !prepared_recovery_failed_.load()) {
+            auto& activation = *attempt->aot_link_;
+            activation.main_succeeded = true;
+            FML_LOG(INFO) << "Shorebird iOS AOT main succeeded for patch "
+                          << activation.patch_number << " selection "
+                          << activation.selection_id;
+          }
+          return true;
         };
   }
 }
@@ -831,6 +894,14 @@ bool Updater::ReportLaunchFailure(const CheckedStartupAttempt& attempt) {
   if (!launch_completed_.compare_exchange_strong(expected, true)) {
     return true;
   }
+  if (attempt) {
+    std::lock_guard<std::mutex> lock(startup_mutex_);
+    if (attempt->ios_aot_link_) {
+      // The process-wide VM gates cannot switch images after commitment.
+      prepared_recovery_failed_.store(true);
+      attempt->aot_link_.reset();
+    }
+  }
   DoReportLaunchFailure();
   launch_report_finished_.store(true);
   return true;
@@ -872,8 +943,9 @@ bool Updater::ReportLaunchDeferred(const std::string& expected_patch_path,
 // RealUpdater implementation - wraps the Rust C API
 
 bool RealUpdater::SupportsPreparedBootSources() const {
-#if FML_OS_LINUX || FML_OS_WIN ||                     \
-    (FML_OS_ANDROID && !SHOREBIRD_USE_INTERPRETER) || \
+#if (FML_OS_IOS && SHOREBIRD_MIXED_MODE && SHOREBIRD_SECURITY_HARDENED) || \
+    FML_OS_LINUX || FML_OS_WIN ||                                          \
+    (FML_OS_ANDROID && !SHOREBIRD_USE_INTERPRETER) ||                      \
     (FML_OS_MACOSX && !FML_OS_IOS && SHOREBIRD_SECURITY_HARDENED)
   return true;
 #else
@@ -969,6 +1041,13 @@ bool RealUpdater::DoInitWithHost(const AppConfig& config,
     return Updater::DoInitWithHost(config, establish_host);
   }
 #endif
+  if (config.ios_aot_link &&
+      (!establish_host || config.selection_protocol != 3 ||
+       !SupportsPreparedBootSources() || !EnforcesInstalledPolicy() ||
+       config.max_native_image_bytes == 0)) {
+    RecordConfigurationRefusal();
+    return false;
+  }
   if (config.selection_protocol == 3 &&
       !EnsurePlatformInstallationKeyProvider(config.app_storage_dir,
                                              config.installation_key_app_id)) {
@@ -1007,6 +1086,11 @@ bool RealUpdater::DoInitWithHost(const AppConfig& config,
     ShorebirdEngineOptions options = {};
     options.struct_size = sizeof(options);
     options.max_native_image_bytes = config.max_native_image_bytes;
+#if FML_OS_IOS && SHOREBIRD_MIXED_MODE && SHOREBIRD_SECURITY_HARDENED
+    if (config.ios_aot_link) {
+      options.native_source_capability = 2;  // VERIFIED_MEMORY_V1
+    }
+#endif
     struct ReadinessAttempt {
       const EstablishShorebirdHost* pending;
       const std::string& scope;

@@ -16,6 +16,8 @@ import '../../dart/package_map.dart';
 import '../../devfs.dart';
 import '../../flutter_manifest.dart';
 import '../../isolated/native_assets/dart_hook_result.dart';
+import '../../shorebird/shorebird_aot_link.dart';
+import '../../shorebird/shorebird_aot_link_selection.dart';
 import '../../shorebird/shorebird_build_key.dart';
 import '../../shorebird/shorebird_interpreter.dart';
 import '../../shorebird/shorebird_native_assets.dart';
@@ -156,7 +158,39 @@ Future<Depfile> copyAssets(
         environment: environment.platform.environment,
         fileSystem: environment.fileSystem,
       );
-      if (compiled['aot_patch_runtime_mode'] != 'dart-bytecode-interpreter') {
+      if (compiled['aot_patch_runtime_mode'] == kShorebirdAotLinkRuntimeMode) {
+        final Map<String, String> env = environment.platform.environment;
+        final ShorebirdAotLinkTool tool = await ShorebirdAotLinkTool.resolve(
+          environment.fileSystem,
+          env,
+          store: shorebirdAotLinkStore(environment.artifacts),
+          compiler: environment.artifacts,
+        );
+        final File application = environment.buildDir
+            .childDirectory('App.framework')
+            .childFile('App');
+        final File sidecar = environment.buildDir.childFile(kShorebirdAotLinkReleaseSidecar);
+        final Map<String, Object?> scope = shorebirdAotLinkScope(
+          compiled: compiled,
+          environment: env,
+          target: targetPlatform,
+          defines: environment.defines,
+          measureRelease: () {
+            inputs.addAll(<File>[application, sidecar]);
+            return tool.baselineHash(
+              environment.processManager,
+              application.readAsBytesSync(),
+              sidecar,
+            );
+          },
+        );
+        selectionAssets.add(kShorebirdAotLinkScopeAsset);
+        assetEntries[kShorebirdAotLinkScopeAsset] = AssetBundleEntry(
+          DevFSStringContent(jsonEncode(scope)),
+          kind: AssetKind.regular,
+          transformers: const <AssetTransformerEntry>[],
+        );
+      } else if (compiled['aot_patch_runtime_mode'] != 'dart-bytecode-interpreter') {
         final native = ShorebirdNativeSelectionInputs.read(
           environment.fileSystem,
           environment.platform.environment,

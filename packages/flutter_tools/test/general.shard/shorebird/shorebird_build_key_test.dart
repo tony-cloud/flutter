@@ -23,6 +23,7 @@ import 'package:flutter_tools/src/build_system/targets/linux.dart';
 import 'package:flutter_tools/src/build_system/targets/macos.dart';
 import 'package:flutter_tools/src/build_system/targets/web.dart';
 import 'package:flutter_tools/src/build_system/targets/windows.dart';
+import 'package:flutter_tools/src/shorebird/shorebird_aot_link.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_build_key.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_build_manifest.dart';
 import 'package:flutter_tools/src/shorebird/shorebird_dd.dart';
@@ -152,6 +153,23 @@ void main() {
     bool changes(Target target, Map<String, String> processEnvironment) =>
         target.buildKeyFor(environmentWith(processEnvironment)) !=
         target.buildKeyFor(environmentWith(noValues));
+
+    test('linked iOS targets track release sidecar contents at a reused path', () {
+      final File sidecar = fileSystem.file('/App.link')..writeAsStringSync('first');
+      final env = <String, String>{
+        kShorebirdAotLinkBaseEnvVar: sidecar.path,
+        kShorebirdSelectionProtocolEnvVar: '3',
+      };
+      fileSystem.file('shorebird.yaml').writeAsStringSync('aot_patch_runtime_mode: ios-aot-link');
+      final Environment build = environmentWith(env)..defines[kTargetPlatform] = 'ios';
+      for (final target in const <Target>[AotAssemblyRelease(), ReleaseIosApplicationBundle()]) {
+        sidecar.writeAsStringSync('first');
+        final String before = target.buildKeyFor(build)!;
+        expect(before, isNot(contains(sidecar.path)));
+        sidecar.writeAsStringSync('other');
+        expect(target.buildKeyFor(build), isNot(before));
+      }
+    });
 
     for (final mode in <BuildMode>[BuildMode.debug, BuildMode.profile, BuildMode.release]) {
       test('hardened Android ${mode.cliName} assets track every jar and the NDK strip tool', () {

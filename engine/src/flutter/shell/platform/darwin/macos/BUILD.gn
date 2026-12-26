@@ -137,6 +137,8 @@ source_set("flutter_framework_source") {
     "framework/Source/FlutterWindowController.h",
     "framework/Source/FlutterWindowController.mm",
     "framework/Source/KeyCodeMap.g.mm",
+    "framework/Source/shorebird_macos_storage.h",
+    "framework/Source/shorebird_macos_storage.mm",
   ]
 
   sources += _flutter_framework_headers
@@ -177,6 +179,7 @@ source_set("flutter_framework_source") {
     "IOSurface.framework",
     "Metal.framework",
     "QuartzCore.framework",
+    "Security.framework",
   ]
 }
 

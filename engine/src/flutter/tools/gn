@@ -549,6 +549,8 @@ def to_gn_args(args):
   if gn_args['target_os'] == 'ios' or get_host_os() == 'mac':
     if gn_args['target_os'] == 'ios':
       gn_args['use_ios_simulator'] = args.simulator
+      if args.ios_device_linker is not None:
+        gn_args['ios_device_linker'] = args.ios_device_linker
     else:
       gn_args['use_ios_simulator'] = False
     gn_args['ios_use_simulator'] = gn_args['use_ios_simulator']
@@ -974,6 +976,11 @@ def parse_args(args):
       '--android-cpu', type=str, choices=['arm', 'x64', 'x86', 'arm64', 'riscv64'], default='arm'
   )
   parser.add_argument('--ios', dest='target_os', action='store_const', const='ios')
+  parser.add_argument(
+      '--ios-device-linker',
+      help='Absolute path to the XcodeDefault.xctoolchain/usr/bin/ld for iOS device links. '
+      'Use this when the bundled linker cannot read the device SDK stubs.'
+  )
   parser.add_argument('--mac', dest='target_os', action='store_const', const='mac')
   parser.add_argument('--mac-cpu', type=str, choices=['x64', 'arm64'], default='x64')
   parser.add_argument('--mac-sdk-path', help='Absolute path to the macOS SDK for host tools and macOS targets.')
@@ -1313,9 +1320,18 @@ def parse_args(args):
 
 def validate_args(args):
   valid = True
+  if args.ios_device_linker is not None:
+    import shorebird_ios_device_linker
+    if get_host_os() != 'mac' or args.target_os != 'ios' or args.simulator or args.web:
+      print('--ios-device-linker requires a macOS host and an iOS device target.')
+      valid = False
+    elif not shorebird_ios_device_linker.valid_path(args.ios_device_linker):
+      print('--ios-device-linker requires an absolute Xcode linker path without spaces or shell syntax.')
+      valid = False
+
   if args.mac_sdk_path is not None:
-    if get_host_os() != 'mac' or args.target_os not in (None, 'mac', 'android') or args.web:
-      print('--mac-sdk-path requires a macOS host and a macOS or Android target.')
+    if get_host_os() != 'mac' or args.target_os not in (None, 'mac', 'android', 'ios') or args.web:
+      print('--mac-sdk-path requires a macOS host and a macOS, Android or iOS target.')
       valid = False
     elif not re.fullmatch(r'/[A-Za-z0-9+/=:._-]+', args.mac_sdk_path):
       print('--mac-sdk-path requires an absolute path without spaces or special characters.')
