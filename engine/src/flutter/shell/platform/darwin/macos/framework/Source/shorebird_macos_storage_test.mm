@@ -38,6 +38,15 @@ int main() {
   @autoreleasepool {
     Expect("ordinary host", {@{}, @{}, @"org.example.app", @"/Users/test", 501, 501, nil, nil},
            @"/Users/test/Library/Application Support/shorebird");
+    NSDictionary* app = @{@"CFBundleIdentifier" : @"org.example.app"};
+    Expect("ordinary host without sandbox",
+           {app, app, @"org.example.app", @"/Users/example", 501, 501, @"/Users/example", @NO},
+           @"/Users/example/Library/Application Support/shorebird");
+    Expect("ordinary host with sandbox",
+           {app, app, @"org.example.app", @"/Users/example/Library/Containers/org.example.app/Data",
+            501, 501, @"/Users/example", @YES},
+           @"/Users/example/Library/Containers/org.example.app/Data"
+            "/Library/Application Support/shorebird");
     NSDictionary* unrelated = @{@"ShorebirdMacOSStorageModeDescription" : @"example"};
     Expect("unrelated key", {unrelated, unrelated, nil, @"/Users/test", 501, 501, nil, nil},
            @"/Users/test/Library/Application Support/shorebird");
