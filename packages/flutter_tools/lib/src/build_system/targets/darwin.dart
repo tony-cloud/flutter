@@ -43,6 +43,8 @@ abstract class UnpackDarwin extends Target {
       environmentType: environmentType,
     );
 
+    // Shorebird SDK frameworks can be read-only. Replace stale copies before
+    // rsync so making the new output writable cannot affect SDK hard links.
     final Directory? freshCopy = await shorebirdPrepareFrameworkCopy(
       environment,
       basePath,
@@ -66,6 +68,29 @@ abstract class UnpackDarwin extends Target {
     }
     if (freshCopy != null) {
       await shorebirdMakeFrameworkWritable(environment, freshCopy);
+      return;
+    }
+    final String copiedPath = environment.outputDir
+        .childDirectory(environment.fileSystem.path.basename(basePath))
+        .path;
+    try {
+      final ProcessResult chmodResult = await environment.processManager.run(<String>[
+        'chmod',
+        '-R',
+        'u+w',
+        copiedPath,
+      ]);
+      if (chmodResult.exitCode != 0) {
+        printXcodeWarning(
+          'Failed to make the framework writable. This may cause the build to '
+          'fail when using lipo.\nError: $copiedPath: ${chmodResult.stderr}',
+        );
+      }
+    } on ProcessException catch (e) {
+      printXcodeWarning(
+        'Failed to make the framework writable. This may cause the build to '
+        'fail when using lipo.\nError: $copiedPath: $e',
+      );
     }
   }
 

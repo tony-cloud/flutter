@@ -18,6 +18,7 @@ import '../darwin/darwin.dart';
 import '../features.dart';
 import '../globals.dart' as globals;
 import '../ios/migrations/metal_api_validation_migration.dart';
+import '../ios/plist_parser.dart';
 import '../ios/xcode_build_settings.dart';
 import '../ios/xcodeproj.dart';
 import '../migrations/swift_package_manager_gitignore_migration.dart';
@@ -26,7 +27,11 @@ import '../migrations/xcode_project_object_version_migration.dart';
 import '../migrations/xcode_script_build_phase_migration.dart';
 import '../migrations/xcode_thin_binary_build_phase_input_paths_migration.dart';
 import '../project.dart';
+import '../shorebird/apple_native_build_cache_hook.dart';
+import '../shorebird/apple_native_shell_swapper.dart';
 import '../shorebird/ios_build_trace_session.dart';
+import '../shorebird/native_build_cache_session.dart';
+import '../shorebird/native_fingerprint.dart';
 import '../shorebird/shorebird_interpreter.dart';
 import '../shorebird/shorebird_replacement_host.dart';
 import 'application_package.dart';
@@ -89,7 +94,7 @@ Future<void> buildMacOS({
   bool codesign = true,
   SizeAnalyzer? sizeAnalyzer,
   bool usingCISystem = false,
-  List<DarwinArch>? darwinArchitectures,
+  List<CpuArch>? darwinArchitectures,
 }) async {
   // Shorebird: preserve the requested architecture set, including no selection.
   final bool fullReplacement = shorebirdUsesFullReplacement(
@@ -105,7 +110,7 @@ Future<void> buildMacOS({
   }
   if (fullReplacement) {
     final String arch = shorebirdValidateMacOSReplacementArchitectures(
-      darwinArchitectures ?? <DarwinArch>[],
+      darwinArchitectures ?? <CpuArch>[],
     );
     if (!buildInfo.isRelease) {
       throwToolExit('Full replacement requires a PRODUCT release build');
@@ -114,19 +119,24 @@ Future<void> buildMacOS({
       throwToolExit('The protected macOS interpreter installation requires explicit darwin-arm64.');
     }
   }
-  if (globals.xcodeProjectInterpreter?.isInstalled != true) {
-    throwToolExit(globals.userMessages.xcodeMissing);
-  }
-
-  final Directory? xcodeWorkspace = flutterProject.macos.xcodeWorkspace;
-  if (xcodeWorkspace == null) {
+  final Directory xcodeProject = flutterProject.macos.xcodeProject;
+  if (!xcodeProject.existsSync()) {
     throwToolExit(
       'No macOS desktop project configured. '
       'See https://flutter.dev/to/add-desktop-support '
       'to learn about adding macOS support to a project.',
     );
   }
-  const FlutterDarwinPlatform darwinPlatform = FlutterDarwinPlatform.macos;
+
+  if (globals.xcodeProjectInterpreter?.isInstalled != true) {
+    throwToolExit(globals.userMessages.xcodeMissing);
+  }
+
+  // The .xcworkspace may not exist (e.g. a project using Swift Package Manager
+  // without CocoaPods). When absent, xcodebuild builds the .xcodeproj directly.
+  final Directory? xcodeWorkspace = flutterProject.macos.xcodeWorkspace;
+
+  const FlutterDarwinPlatform darwinPlatform = .macos;
   final migrators = <ProjectMigrator>[
     RemoveMacOSFrameworkLinkAndEmbeddingMigration(
       flutterProject.macos,
@@ -170,6 +180,7 @@ Future<void> buildMacOS({
     logger: globals.logger,
     cocoapods: globals.cocoaPods,
     analytics: globals.analytics,
+    featureFlags: featureFlags,
   );
 
   final String buildDirectoryPath = getMacOSBuildDirectory();
@@ -177,8 +188,6 @@ Future<void> buildMacOS({
   if (!flutterBuildDir.existsSync()) {
     flutterBuildDir.createSync(recursive: true);
   }
-
-  final Directory xcodeProject = flutterProject.macos.xcodeProject;
 
   // If the standard project exists, specify it to getInfo to handle the case where there are
   // other Xcode projects in the macos/ directory. Otherwise pass no name, which will work
@@ -233,6 +242,9 @@ Future<void> buildMacOS({
     shorebirdTraceFilePath: buildInfo.shorebirdTraceFilePath,
     fileSystem: globals.fs,
     buildDirectoryPath: buildDirectoryPath,
+    projectDirectory: flutterProject.directory,
+    buildInfo: buildInfo,
+    platform: NativeFingerprintPlatform.macos,
   );
 
   traceSession?.onBeforePodInstall();
@@ -280,7 +292,9 @@ Future<void> buildMacOS({
   final String? archs;
   if (darwinArchitectures != null) {
     destination = XcodeSdk.MacOSX.genericPlatform;
-    archs = darwinArchitectures.map((DarwinArch architecture) => architecture.name).join(' ');
+    archs = darwinArchitectures
+        .map((CpuArch architecture) => architecture.darwinArchName)
+        .join(' ');
   } else if (buildInfo.isDebug) {
     // Debug builds default to current host architecture
     destination = 'platform=${XcodeSdk.MacOSX.displayName},arch=$hostArch';
@@ -315,6 +329,9 @@ Future<void> buildMacOS({
 
   var hasMacOSMinDeploymentTargetIssue = false;
   String? macOSMinDeploymentTarget;
+  Map<String, Object?>? nativeCacheArgs;
+  NativeBuildCacheSession<Directory>? nativeCacheSession;
+  var statusCancelled = false;
   try {
     if (archs != null && excludedArchs != null && excludedArchs.contains(archs)) {
       throwToolExit(
@@ -323,6 +340,75 @@ Future<void> buildMacOS({
         "arm64 is present in your macOS app's xcode project EXCLUDED_ARCHS settings. "
         'Consider removing arm64 from EXCLUDED_ARCHS.',
       );
+    }
+    if (buildInfo.nativeCache) {
+      final String? wrapperName = _resolveMacOSWrapperName(
+        macosProject: flutterProject.macos,
+        buildSettings: buildSettings,
+      );
+      final List<String> cacheArchs = _resolveMacOSNativeCacheArchs(
+        archsOverride: archs,
+        buildSettings: buildSettings,
+        excludedArchs: excludedArchs,
+      );
+      nativeCacheSession = startAppleNativeBuildCache(
+        target: AppleNativeShellTarget.macos,
+        projectDirectory: flutterProject.directory,
+        buildInfo: buildInfo,
+        targetFile: targetOverride ?? globals.fs.path.join('lib', 'main.dart'),
+        outputDir: _resolveMacOSNativeCacheOutputDir(
+          flutterBuildDir: flutterBuildDir,
+          configuration: configuration,
+          wrapperName: wrapperName,
+          fileSystem: globals.fs,
+        ),
+        fileSystem: globals.fs,
+        platform: globals.platform,
+        processManager: globals.processManager,
+        logger: globals.logger,
+        codesign: codesign && buildSettings['CODE_SIGNING_ALLOWED']?.trim().toUpperCase() != 'NO',
+        codesignIdentity: resolveAppleCodesignIdentity(<String?>[
+          buildSettings['EXPANDED_CODE_SIGN_IDENTITY'],
+          buildSettings['CODE_SIGN_IDENTITY'],
+        ]),
+        sdkRoot: buildSettings['SDKROOT'],
+        configuration: configuration,
+        archs: cacheArchs,
+        appBundleName: wrapperName,
+        fallbackReason: usingCISystem
+            ? 'ci_system'
+            : cacheArchs.isEmpty
+            ? 'no_valid_target_arch'
+            : null,
+        onTraceArgs: (Map<String, Object?> args) => nativeCacheArgs = args,
+      );
+      final Directory? restoredFromCache = await nativeCacheSession?.tryRestore();
+      if (restoredFromCache != null) {
+        if (wrapperName != null) {
+          final File nameFile = flutterProject.macos.nameFile;
+          if (!nameFile.existsSync() || nameFile.readAsStringSync().trim() != wrapperName) {
+            nameFile
+              ..createSync(recursive: true)
+              ..writeAsStringSync('$wrapperName\n');
+          }
+        }
+        statusCancelled = true;
+        status.cancel();
+        final int? directorySize = globals.os.getDirectorySize(restoredFromCache);
+        final appSize = directorySize == null ? '' : ' (${getSizeAsPlatformMB(directorySize)})';
+        globals.printStatus(
+          '${globals.terminal.successMark} '
+          'Built ${globals.fs.path.relative(restoredFromCache.path)}$appSize',
+          color: TerminalColor.green,
+        );
+        traceSession?.finish(
+          buildTarget: 'macos',
+          printStatus: globals.printStatus,
+          outputArtifact: restoredFromCache,
+          nativeCacheArgs: nativeCacheArgs,
+        );
+        return;
+      }
     }
     final List<String> xcodebuildCommandArgs = await globals.xcode!
         .fetchDependenciesAndGenerateXcodebuildArgs(
@@ -335,8 +421,10 @@ Future<void> buildMacOS({
       <String>[
         '/usr/bin/env',
         ...xcodebuildCommandArgs,
-        '-workspace',
-        xcodeWorkspace.path,
+        if (xcodeWorkspace != null) ...<String>['-workspace', xcodeWorkspace.path] else ...<String>[
+          '-project',
+          xcodeProject.path,
+        ],
         '-configuration',
         configuration,
         '-scheme',
@@ -381,7 +469,9 @@ Future<void> buildMacOS({
       },
     );
   } finally {
-    status.cancel();
+    if (!statusCancelled) {
+      status.cancel();
+    }
   }
 
   await traceSession?.onXcodeFinished(
@@ -399,9 +489,8 @@ Future<void> buildMacOS({
     }
     throwToolExit('Build process failed');
   }
-  final String? applicationBundle = MacOSApp.fromMacOSProject(
-    flutterProject.macos,
-  ).applicationBundle(buildInfo);
+  final String? applicationBundle = MacOSApp.fromMacOSProject(flutterProject.macos)
+      .applicationBundle(buildInfo);
   if (applicationBundle != null) {
     final Directory outputDirectory = globals.fs.directory(applicationBundle);
     // This output directory is the .app folder itself.
@@ -414,9 +503,33 @@ Future<void> buildMacOS({
       'Built ${globals.fs.path.relative(outputDirectory.path)}$appSize',
       color: TerminalColor.green,
     );
+
+    final File builtInfoPlist = globals.fs.file(
+      globals.fs.path.join(outputDirectory.path, 'Contents', 'Info.plist'),
+    );
+    final String plistPath = builtInfoPlist.existsSync()
+        ? builtInfoPlist.path
+        : flutterProject.macos.defaultHostInfoPlist.path;
+    final bool? impellerEnabled = globals.plistParser.getValueFromFile<bool>(
+      plistPath,
+      PlistParser.kFLTEnableImpellerKey,
+    );
+
+    final buildLabel = impellerEnabled == false
+        ? 'plist-impeller-disabled'
+        : 'plist-impeller-enabled';
+    globals.analytics.send(Event.flutterBuildInfo(label: buildLabel, buildType: 'macos'));
   }
   await _writeCodeSizeAnalysis(buildInfo, sizeAnalyzer);
-  traceSession?.finish(buildTarget: 'macos', printStatus: globals.printStatus);
+  nativeCacheSession?.populate(
+    applicationBundle == null ? null : globals.fs.directory(applicationBundle),
+  );
+  traceSession?.finish(
+    buildTarget: 'macos',
+    printStatus: globals.printStatus,
+    outputArtifact: applicationBundle == null ? null : globals.fs.directory(applicationBundle),
+    nativeCacheArgs: nativeCacheArgs,
+  );
   final Duration elapsedDuration = sw.elapsed;
   globals.analytics.send(
     Event.timing(
@@ -437,11 +550,11 @@ Future<void> _writeCodeSizeAnalysis(BuildInfo buildInfo, SizeAnalyzer? sizeAnaly
   if (buildInfo.codeSizeDirectory == null || sizeAnalyzer == null) {
     return;
   }
-  final File? aotSnapshot = DarwinArch.values
-      .map<File?>((DarwinArch arch) {
+  final File? aotSnapshot = const <CpuArch>[CpuArch.armv7, CpuArch.arm64, CpuArch.x64]
+      .map<File?>((CpuArch arch) {
         return globals.fs
             .directory(buildInfo.codeSizeDirectory)
-            .childFile('snapshot.${arch.name}.json');
+            .childFile('snapshot.${arch.darwinArchName}.json');
         // Pick the first if there are multiple for simplicity
       })
       .firstWhere((File? file) => file!.existsSync(), orElse: () => null);
@@ -450,11 +563,11 @@ Future<void> _writeCodeSizeAnalysis(BuildInfo buildInfo, SizeAnalyzer? sizeAnaly
       'No code size snapshot file (snapshot.<ARCH>.json) found in ${buildInfo.codeSizeDirectory}',
     );
   }
-  final File? precompilerTrace = DarwinArch.values
-      .map<File?>((DarwinArch arch) {
+  final File? precompilerTrace = const <CpuArch>[CpuArch.armv7, CpuArch.arm64, CpuArch.x64]
+      .map<File?>((CpuArch arch) {
         return globals.fs
             .directory(buildInfo.codeSizeDirectory)
-            .childFile('trace.${arch.name}.json');
+            .childFile('trace.${arch.darwinArchName}.json');
       })
       .firstWhere((File? file) => file!.existsSync(), orElse: () => null);
   if (precompilerTrace == null) {
@@ -552,4 +665,57 @@ To upgrade your macOS deployment target, follow these steps:
   3. Select the "Runner" TARGET, and in the "General" tab:
      Update "Minimum Deployments" to at least $versionText.
 ════════════════════════════════════════════════════════════════════════════════''';
+}
+
+String? _resolveMacOSWrapperName({
+  required MacOSProject macosProject,
+  required Map<String, String> buildSettings,
+}) {
+  final String? fromSettings = buildSettings['WRAPPER_NAME']?.trim();
+  if (fromSettings != null && fromSettings.isNotEmpty) {
+    return fromSettings;
+  }
+  final File nameFile = macosProject.nameFile;
+  if (nameFile.existsSync()) {
+    final String fromFile = nameFile.readAsStringSync().trim();
+    if (fromFile.isNotEmpty) {
+      return fromFile;
+    }
+  }
+  return null;
+}
+
+Directory? _resolveMacOSNativeCacheOutputDir({
+  required Directory flutterBuildDir,
+  required String configuration,
+  required String? wrapperName,
+  required FileSystem fileSystem,
+}) {
+  if (wrapperName == null ||
+      wrapperName.isEmpty ||
+      fileSystem.path.basename(wrapperName) != wrapperName ||
+      wrapperName == '.' ||
+      wrapperName == '..') {
+    return null;
+  }
+  return flutterBuildDir.absolute
+      .childDirectory('Build')
+      .childDirectory('Products')
+      .childDirectory(configuration)
+      .childDirectory(wrapperName);
+}
+
+List<String> _resolveMacOSNativeCacheArchs({
+  required String? archsOverride,
+  required Map<String, String> buildSettings,
+  required String? excludedArchs,
+}) {
+  final String? rawArchs = archsOverride ?? buildSettings['ARCHS']?.trim();
+  final List<String> candidates = (rawArchs == null || rawArchs.isEmpty)
+      ? const <String>['arm64', 'x86_64']
+      : rawArchs.split(RegExp(r'\s+')).where((String a) => a.isNotEmpty).toList();
+  final Set<String> excluded = excludedArchs == null
+      ? const <String>{}
+      : excludedArchs.split(RegExp(r'\s+')).where((String a) => a.isNotEmpty).toSet();
+  return candidates.where((String a) => !excluded.contains(a)).toSet().toList()..sort();
 }

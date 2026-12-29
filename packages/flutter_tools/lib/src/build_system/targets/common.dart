@@ -13,8 +13,6 @@ import '../../compile.dart';
 import '../../dart/package_map.dart';
 import '../../darwin/darwin.dart';
 import '../../devfs.dart';
-import '../../features.dart';
-import '../../globals.dart' as globals show xcode;
 import '../../isolated/native_assets/dart_hook_result.dart';
 import '../../project.dart';
 import '../../shorebird/shorebird_aot_link.dart';
@@ -159,11 +157,11 @@ class KernelSnapshot extends Target with ShorebirdInterpreterBuildKey {
   ];
 
   @override
-  List<Source> get outputs => <Source>[
-    const Source.pattern('{BUILD_DIR}/${KernelSnapshot.dillName}'),
-    const ShorebirdNativeAssetsOutput(),
-    if (featureFlags.isRecordUseEnabled)
-      const Source.pattern('{BUILD_DIR}/${KernelSnapshot.recordedUsesFileName}'),
+  List<Source> get outputs => const <Source>[
+    Source.pattern('{BUILD_DIR}/${KernelSnapshot.dillName}'),
+    // Shorebird binds full replacement kernels to their native assets descriptor.
+    ShorebirdNativeAssetsOutput(),
+    Source.pattern('{BUILD_DIR}/${KernelSnapshot.recordedUsesFileName}'),
   ];
 
   static const depfile = 'kernel_snapshot_program.d';
@@ -224,21 +222,20 @@ class KernelSnapshot extends Target with ShorebirdInterpreterBuildKey {
     final File recordedUsesFile = environment.buildDir.childFile(
       KernelSnapshot.recordedUsesFileName,
     );
-    if (featureFlags.isRecordUseEnabled) {
-      if (buildMode.isPrecompiled) {
-        extraFrontEndOptions.add('--recorded-uses=${recordedUsesFile.path}');
-      } else {
-        // Produce an empty file to satisfy the build system in JIT mode.
-        // Always overwrite to avoid stale data.
-        recordedUsesFile.writeAsStringSync(KernelSnapshot.recordedUsesEmptyContent);
-      }
+    if (buildMode.isPrecompiled) {
+      // Always pass --recorded-uses in AOT mode because both recorded uses for
+      // link hooks and icon tree shaking depend on this file.
+      extraFrontEndOptions.add('--recorded-uses=${recordedUsesFile.path}');
+    } else {
+      // Produce an empty file to satisfy the build system in JIT mode.
+      // Always overwrite to avoid stale data.
+      recordedUsesFile.writeAsStringSync(KernelSnapshot.recordedUsesEmptyContent);
     }
     final List<String>? fileSystemRoots = environment.defines[kFileSystemRoots]?.split(',');
     final String? fileSystemScheme = environment.defines[kFileSystemScheme];
 
     TargetModel targetModel = TargetModel.flutter;
-    if (targetPlatform == TargetPlatform.fuchsia_x64 ||
-        targetPlatform == TargetPlatform.fuchsia_arm64) {
+    if (targetPlatform.os == .fuchsia) {
       targetModel = TargetModel.flutterRunner;
     }
     // Force linking of the platform for desktop embedder targets since these
@@ -267,20 +264,15 @@ class KernelSnapshot extends Target with ShorebirdInterpreterBuildKey {
         TargetPlatform.throwUnsupportedTarget();
     }
 
-    final String? targetOS = switch (targetPlatform) {
-      TargetPlatform.fuchsia_arm64 || TargetPlatform.fuchsia_x64 => 'fuchsia',
-      TargetPlatform.android ||
-      TargetPlatform.android_arm ||
-      TargetPlatform.android_arm64 ||
-      TargetPlatform.android_x64 => 'android',
-      TargetPlatform.darwin => 'macos',
-      TargetPlatform.ios => 'ios',
-      TargetPlatform.linux_arm64 ||
-      TargetPlatform.linux_riscv64 ||
-      TargetPlatform.linux_x64 => 'linux',
-      TargetPlatform.windows_arm64 || TargetPlatform.windows_x64 => 'windows',
-      TargetPlatform.tester || TargetPlatform.web_javascript => null,
-      TargetPlatform.unsupported => TargetPlatform.throwUnsupportedTarget(),
+    final String? targetOS = switch (targetPlatform.os) {
+      .fuchsia => 'fuchsia',
+      .android => 'android',
+      .macos => 'macos',
+      .ios => 'ios',
+      .linux => 'linux',
+      .windows => 'windows',
+      .tester || .web => null,
+      .unsupported => TargetPlatform.throwUnsupportedTarget(),
     };
 
     final PackageConfig packageConfig = await loadPackageConfigWithLogging(
@@ -320,9 +312,7 @@ class KernelSnapshot extends Target with ShorebirdInterpreterBuildKey {
       checkDartPluginRegistry: environment.generateDartPluginRegistry,
       shorebirdNativeAssetsDescriptor: nativeAssetsDescriptor,
       targetArch: targetOS == 'macos' && nativeAssetsDescriptor != null
-          ? shorebirdValidateMacOSReplacementArchitectures(
-              getDarwinArchsFromEnv(environment.defines),
-            )
+          ? shorebirdValidateMacOSReplacementArchitectures(getCpuArchsFromEnv(environment.defines))
           : 'arm64',
     );
     if (output == null || output.errorCount != 0) {
@@ -339,10 +329,13 @@ class KernelSnapshot extends Target with ShorebirdInterpreterBuildKey {
         targetOS: targetOS!,
         targetArch: targetOS == 'macos'
             ? shorebirdValidateMacOSReplacementArchitectures(
-                getDarwinArchsFromEnv(environment.defines),
+                getCpuArchsFromEnv(environment.defines),
               )
             : 'arm64',
       );
+    }
+    if (buildMode.isPrecompiled && !recordedUsesFile.existsSync()) {
+      throw Exception('${KernelSnapshot.recordedUsesFileName} was not generated by the compiler.');
     }
   }
 
@@ -399,7 +392,6 @@ abstract class AotElfBase extends Target {
       projectDirectory: environment.projectDir,
       fileSystem: environment.fileSystem,
       logger: environment.logger,
-      xcode: globals.xcode!,
       processManager: environment.processManager,
       artifacts: environment.artifacts,
     );
@@ -531,7 +523,7 @@ abstract final class Lipo {
   /// Otherwise, `lipo` would fail if the given paths didn't exist.
   static Future<void> create(
     Environment environment,
-    List<DarwinArch> darwinArchs, {
+    List<CpuArch> cpuArchs, {
     required String relativePath,
     required String inputDir,
     bool skipMissingInputs = false,
@@ -542,9 +534,9 @@ abstract final class Lipo {
     );
     environment.fileSystem.directory(resultPath).parent.createSync(recursive: true);
 
-    Iterable<String> inputPaths = darwinArchs.map(
-      (DarwinArch iosArch) =>
-          environment.fileSystem.path.join(inputDir, iosArch.name, relativePath),
+    Iterable<String> inputPaths = cpuArchs.map(
+      (CpuArch cpuArch) =>
+          environment.fileSystem.path.join(inputDir, cpuArch.darwinArchName, relativePath),
     );
     if (skipMissingInputs) {
       inputPaths = inputPaths.where(environment.fileSystem.isFileSync);
@@ -581,6 +573,7 @@ abstract final class LinkSupplement {
       final String path = environment.fileSystem.path.join(inputBuildDir, name);
       final File file = environment.fileSystem.file(path);
       if (file.existsSync()) {
+        shorebirdDir.createSync(recursive: true);
         file.copySync(environment.fileSystem.path.join(shorebirdDir.path, name));
         environment.logger.printTrace('LinkSupplement: copied $name');
       } else {

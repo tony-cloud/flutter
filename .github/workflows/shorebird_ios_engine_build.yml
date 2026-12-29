@@ -1,0 +1,267 @@
+name: shorebird_ios_engine_build
+
+# Builds the iOS engine's Shorebird sources on engine PRs, so a break shows
+# on the PR instead of in the release's engine build.
+# Before this, iOS engine code was first compiled by _build_engine's macos/ios
+# shard after merge: #243 landed code that failed `gn check` and didn't
+# compile, and the 3.47.9 release couldn't build until #285 fixed it.
+#
+# What it does: `flutter/tools/gn` for the configuration a release ships
+# (ios_release with mixed mode enabled, macos.json's `ios`
+# shard), which runs `gn gen --check` over //flutter/shell/* and
+# //flutter/runtime/*, then builds the non-test source sets under
+# shell/platform/darwin/{common,ios}, shell/common/shorebird and
+# runtime/shorebird. That builds what those
+# sources depend on (Skia, Dart, the updater, the shell: most of the engine's
+# objects) but doesn't link or package the framework, so a link error still
+# shows only in the release build. Not covered here: debug and profile iOS
+# (code under their #ifs), and macOS (darwin/macos isn't built).
+#
+# The sync mirrors shorebird_engine_tests.yml (a Namespace runner whose
+# persistent volume holds the gclient git mirrors, depot_tools and the CIPD
+# cache), on its own cache tag for the same reason: PR code runs with it
+# mounted, and must not be able to plant anything a release build later runs.
+
+concurrency:
+  # Named, not ${{ github.workflow }}: called from shorebird_ci.yml, that
+  # is the caller's name, and sharing the caller's group deadlocks.
+  group: shorebird_ios_engine_build-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  # PRs run this through shorebird_ci.yml, so the required `ci` check waits
+  # on it; its `changes` job holds the path filter for PRs.
+  workflow_call:
+    secrets:
+      DART_SDK_DEPLOY_KEY:
+        required: false
+  push:
+    branches:
+      - shorebird/dev
+    paths:
+      - DEPS
+      - engine/**
+      - .github/workflows/shorebird_ios_engine_build.yml
+
+permissions:
+  contents: read
+
+jobs:
+  # Looks for an earlier pass on this job's inputs (DEPS, engine/, this
+  # workflow): see shorebird/ci/engine_pass.sh. A push of a PR's squash
+  # usually has the inputs its PR run passed on.
+  reuse:
+    name: ♻️ Look for an earlier pass
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      artifact: ${{ steps.find.outputs.artifact }}
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      - name: 📚 Git Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: shorebird/ci
+          persist-credentials: false
+
+      - name: ♻️ Look for an earlier pass
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash shorebird/ci/engine_pass.sh ios_engine_build
+
+  ios-engine-build:
+    name: 🍎 Shorebird iOS Engine Build
+    # Fork PRs get no secrets (the sync needs the dart-sdk deploy key) and
+    # must not run on our Namespace runners.
+    needs: reuse
+    # !cancelled(): a failed lookup leaves the job to run, not skipped.
+    if: ${{ !cancelled() && needs.reuse.outputs.run == '' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on:
+      - nscloud-macos-sequoia-arm64-12x28-with-cache
+      - nscloud-cache-tag-shorebird-ios-engine-build
+      - nscloud-cache-size-100gb
+    timeout-minutes: 45
+
+    steps:
+      - name: 📚 Git Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # Since Xcode 26 the Metal Toolchain is a separate download, and some
+      # Namespace macOS nodes lack it, which fails ninja at the first
+      # metal_library.py edge. Before the sync, so a failed download shows early.
+      # As _build_engine's metal_toolchain.dart does.
+      # Probes with `metal` itself: `xcrun -f metal` finds the shim even when
+      # the toolchain is missing.
+      - name: 🤘 Download the Metal Toolchain if this node lacks it
+        timeout-minutes: 10
+        run: |
+          if ! error="$(xcrun metal --version 2>&1)"; then
+            echo "::warning::$RUNNER_NAME can't run metal; downloading the Metal Toolchain. xcrun said: ${error//$'\n'/ }"
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun metal --version
+          fi
+
+      - name: 📦 Setup namespace cache
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+        with:
+          path: |
+            ~/git_cache
+            ~/depot_tools
+            ~/cipd_cache
+
+      # CIPD_CACHE_DIR must be absolute; ~ doesn't expand in `env:`.
+      - name: 📦 Configure CIPD cache
+        run: |
+          mkdir -p "$HOME/cipd_cache"
+          echo "CIPD_CACHE_DIR=$HOME/cipd_cache" >> "$GITHUB_ENV"
+
+      # The updater's cargo build is an action the Shorebird sources'
+      # generated headers can wait on. Pinned to the release build's
+      # toolchain (_build_engine shard-build.yaml).
+      - name: 🦀 Setup Rust
+        shell: bash
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --no-self-update
+          rustup default 1.99.1
+          rustup target add --toolchain 1.99.1 aarch64-apple-ios
+          echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
+
+      # Only upstream fetches its private Dart SDK over SSH.
+      - name: 🔑 Setup SSH
+        if: github.repository == 'shorebirdtech/flutter'
+        shell: bash
+        env:
+          DART_SDK_DEPLOY_KEY: ${{ secrets.DART_SDK_DEPLOY_KEY }}
+        run: |
+          # Assigned first so a failed ssh-agent fails the step.
+          agent="$(ssh-agent -s)"
+          eval "$agent"
+          ssh-add - <<< "$DART_SDK_DEPLOY_KEY"
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
+          # GitHub's published host keys (api.github.com/meta).
+          mkdir -p ~/.ssh
+          cat >> ~/.ssh/known_hosts <<'EOF'
+          github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+          github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=
+          github.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk=
+          EOF
+
+      - name: 🧰 Setup depot_tools
+        run: |
+          if [[ ! -d $HOME/depot_tools/.git ]]; then
+            git clone https://chromium.googlesource.com/chromium/tools/depot_tools.git "$HOME/depot_tools"
+          else
+            cd "$HOME/depot_tools"
+            git checkout main 2>/dev/null || git checkout -b main origin/main
+            git pull --quiet
+          fi
+          echo "$HOME/depot_tools" >> "$GITHUB_PATH"
+
+      # As in shorebird_engine_tests.yml: an unmanaged solution rooted at
+      # this checkout. No Android or Fuchsia deps, and no prebuilt Dart SDK
+      # (gn below passes --no-prebuilt-dart-sdk).
+      - name: ⚙️ Setup gclient config
+        run: |
+          cat > .gclient << EOF
+          solutions = [
+            {
+              "managed": False,
+              "name": ".",
+              "url": "git@github.com:shorebirdtech/flutter.git",
+              "custom_deps": {},
+              "custom_vars": {
+                "download_android_deps": False,
+                "download_dart_sdk": False,
+                "download_fuchsia_deps": False,
+              },
+              "deps_file": "DEPS",
+              "safesync_url": "",
+            },
+          ]
+          cache_dir = "$HOME/git_cache"
+          EOF
+
+      - name: 🔄 Sync engine dependencies (gclient)
+        run: |
+          for attempt in 1 2 3; do
+            gclient sync --delete_unversioned_trees --with_tags && exit 0
+            echo "gclient sync failed (attempt $attempt), retrying in $((attempt * 30))s"
+            sleep $((attempt * 30))
+          done
+          exit 1
+
+      # Only the sync needs the deploy key; drop it before gn and ninja.
+      # gclient sync has already run the PR's DEPS hooks with it loaded, which
+      # is why fork PRs don't run this job.
+      - name: 🔑 Remove deploy key
+        if: github.repository == 'shorebirdtech/flutter'
+        run: ssh-add -D
+
+      # macos.json's ios_release step, which is what ships. tools/gn runs
+      # `gn gen --check`, so a source including a header its target doesn't
+      # depend on fails here.
+      - name: ⚙️ Generate build files (gn gen --check)
+        run: >-
+          ./flutter/tools/gn --ios --runtime-mode release --no-rbe
+          --no-prebuilt-dart-sdk
+          --gn-args=dart_dynamic_modules=false
+          --gn-args=dart_enable_aot_patching=true
+          --gn-args=dart_enable_shorebird_interpreter=true
+          --gn-args=dart_mixed_mode=true
+          --gn-args=shorebird_mixed_mode=true
+          --gn-args=shorebird_mixed_dev_patch=false
+        working-directory: engine/src
+
+      # Every non-test source set in those directories, as ninja targets.
+      # set -o pipefail: a gn ls failure must fail the step, and an empty list
+      # must not reach ninja, which would build the default (all) target.
+      - name: 🔨 Build the iOS and Shorebird source sets
+        working-directory: engine/src
+        run: |
+          set -o pipefail
+          # The DEPS-pinned gn that tools/gn runs; depot_tools' gn wrapper
+          # looks for it under buildtools/, which the engine doesn't use.
+          gn=flutter/third_party/gn/gn
+          out=out/ios_release
+          targets=$("$gn" ls "$out" --type=source_set --testonly=false \
+            '//flutter/shell/platform/darwin/*' \
+            '//flutter/shell/common/shorebird/*' \
+            '//flutter/runtime/shorebird/*' | sed 's|^//||')
+          if [[ -z "$targets" ]]; then
+            echo "::error::gn ls found no source sets"
+            exit 1
+          fi
+          echo "$targets"
+          # shellcheck disable=SC2086 # one target per word
+          ninja -C "$out" $targets
+
+  # Lets a later run on the same inputs skip ios-engine-build
+  # (shorebird/ci/engine_pass.sh). Its own job, after ios-engine-build has
+  # concluded, so a failure in its post steps or a timeout records nothing.
+  # Best effort: a failure here costs a rerun later, never the check.
+  record-pass:
+    name: 📝 Record the pass
+    needs: [reuse, ios-engine-build]
+    if: needs.ios-engine-build.result == 'success' && needs.reuse.outputs.artifact != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - name: 📝 Write the pass
+        run: echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > "$RUNNER_TEMP/pass.txt"
+
+      - name: 📝 Upload the pass
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ needs.reuse.outputs.artifact }}
+          path: ${{ runner.temp }}/pass.txt
+          retention-days: 30
+          # A re-run attempt of a run uploads the same name again.
+          overwrite: true

@@ -14,6 +14,9 @@ generated_file("artifacts_entitlement_config") {
   # dev/bots/suite_runners/run_verify_binaries_codesigned_tests.dart
   # when adding/removing binaries from the entitlement config.
   deps = [ "//flutter/lib/snapshot:generate_snapshot_bin" ]
+  if (host_os == "mac" && build_analyze_snapshot) {
+    deps += [ ":shorebird_analyze_snapshot_entitlement" ]
+  }
   if (flutter_runtime_mode == "debug") {
     deps += [
       "//flutter/impeller/compiler:impellerc",
@@ -21,6 +24,15 @@ generated_file("artifacts_entitlement_config") {
       "//flutter/shell/testing",
       "//flutter/tools/path_ops",
     ]
+  }
+}
+
+# Sign analyze_snapshot with the same entitlements as gen_snapshot.
+if (host_os == "mac" && build_analyze_snapshot) {
+  group("shorebird_analyze_snapshot_entitlement") {
+    metadata = {
+      entitlement_file_path = [ "analyze_snapshot" ]
+    }
   }
 }
 
@@ -231,6 +243,7 @@ _dart_sdk_without_entitlement_contents = [
   "dart-sdk/bin/snapshots/dart2bytecode.dart.snapshot",
   "dart-sdk/bin/snapshots/dart2js_aot.dart.snapshot",
   "dart-sdk/bin/snapshots/dart2wasm_product.snapshot",
+  "dart-sdk/bin/snapshots/dart_runtime_service_vm_aot.dart.snapshot",
   "dart-sdk/bin/snapshots/dart_tooling_daemon_aot.dart.snapshot",
   "dart-sdk/bin/snapshots/dartdev_aot.dart.snapshot",
   "dart-sdk/bin/snapshots/dartdevc_aot.dart.snapshot",

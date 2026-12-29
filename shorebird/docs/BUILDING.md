@@ -14,7 +14,14 @@ All commands assume you are running from the `engine/src` directory.
 ### iOS (arm64)
 
 ```bash
-./flutter/tools/gn --no-rbe --no-enable-unittests --runtime-mode=release --ios --gn-arg='shorebird_runtime=true'
+./flutter/tools/gn --no-rbe --no-enable-unittests --runtime-mode=release --ios \
+  --no-prebuilt-dart-sdk \
+  --gn-args=dart_dynamic_modules=false \
+  --gn-args=dart_enable_aot_patching=true \
+  --gn-args=dart_enable_shorebird_interpreter=true \
+  --gn-args=dart_mixed_mode=true \
+  --gn-args=shorebird_mixed_mode=true \
+  --gn-args=shorebird_mixed_dev_patch=false
 ninja -C out/ios_release flutter/shell/platform/darwin/ios:flutter_framework flutter/lib/snapshot:generate_snapshot_bins
 ```
 

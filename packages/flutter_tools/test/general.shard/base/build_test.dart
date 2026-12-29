@@ -18,27 +18,20 @@ import '../../src/shorebird_replacement.dart';
 
 const kWhichSysctlCommand = FakeCommand(command: <String>['which', 'sysctl']);
 
-const kARMCheckCommand = FakeCommand(command: <String>['sysctl', 'hw.optional.arm64'], exitCode: 1);
+// A failed sysctl probe falls back to the test runner's own ABI.
+const kARMCheckCommand = FakeCommand(
+  command: <String>['sysctl', 'hw.optional.arm64'],
+  stdout: 'hw.optional.arm64: 1',
+);
+const _xcrun = <String>['/usr/bin/arch', '-arm64e', 'xcrun'];
 
-const kDefaultClang = <String>[
-  '-miphoneos-version-min=15.0',
-  '-isysroot',
-  'path/to/sdk',
-  '-dynamiclib',
-  '-Xlinker',
-  '-rpath',
-  '-Xlinker',
-  '@executable_path/Frameworks',
-  '-Xlinker',
-  '-rpath',
-  '-Xlinker',
-  '@loader_path/Frameworks',
-  '-fapplication-extension',
-  '-install_name',
-  '@rpath/App.framework/App',
-  '-o',
-  'build/foo/App.framework/App',
-  'build/foo/snapshot_assembly.o',
+List<String> _machoArgs(String outputPath, {String minVersion = '15.0'}) => <String>[
+  '--snapshot_kind=app-aot-macho-dylib',
+  '--macho=$outputPath/App.framework/App',
+  '--macho-object=$outputPath/app.o',
+  '--macho-min-os-version=$minVersion',
+  '--macho-rpath=@executable_path/Frameworks,@loader_path/Frameworks',
+  '--macho-install-name=@rpath/App.framework/App',
 ];
 
 // Shorebird link info arguments added for iOS/macOS builds.
@@ -112,7 +105,7 @@ void main() {
 
       final int result = await genSnapshot.run(
         snapshotType: SnapshotType(TargetPlatform.ios, BuildMode.release),
-        darwinArch: DarwinArch.arm64,
+        cpuArch: CpuArch.arm64,
         additionalArgs: <String>['--additional_arg'],
       );
       expect(result, 0);
@@ -175,7 +168,7 @@ void main() {
       expect(
         await snapshotter.build(
           platform: TargetPlatform.ios,
-          darwinArch: DarwinArch.arm64,
+          cpuArch: CpuArch.arm64,
           sdkRoot: 'path/to/sdk',
           buildMode: BuildMode.debug,
           mainPath: 'main.dill',
@@ -218,7 +211,6 @@ void main() {
 
     testWithoutContext('builds iOS snapshot with dwarfStackTraces', () async {
       final String outputPath = fileSystem.path.join('build', 'foo');
-      final String assembly = fileSystem.path.join(outputPath, 'snapshot_assembly.S');
       final String debugPath = fileSystem.path.join('foo', 'app.ios-arm64.symbols');
       final String genSnapshotPath = artifacts.getArtifactPath(
         Artifact.genSnapshotArm64,
@@ -230,8 +222,7 @@ void main() {
           command: <String>[
             genSnapshotPath,
             '--deterministic',
-            '--snapshot_kind=app-aot-assembly',
-            '--assembly=$assembly',
+            ..._machoArgs(outputPath),
             '--dwarf-stack-traces',
             '--resolve-dwarf-paths',
             'main.dill',
@@ -239,25 +230,9 @@ void main() {
         ),
         kWhichSysctlCommand,
         kARMCheckCommand,
-        const FakeCommand(
-          command: <String>[
-            'xcrun',
-            'cc',
-            '-arch',
-            'arm64',
-            '-miphoneos-version-min=15.0',
-            '-isysroot',
-            'path/to/sdk',
-            '-c',
-            'build/foo/snapshot_assembly.S',
-            '-o',
-            'build/foo/snapshot_assembly.o',
-          ],
-        ),
-        const FakeCommand(command: <String>['xcrun', 'clang', '-arch', 'arm64', ...kDefaultClang]),
         FakeCommand(
           command: const <String>[
-            'xcrun',
+            ..._xcrun,
             'dsymutil',
             '-o',
             'build/foo/App.framework.dSYM',
@@ -267,7 +242,7 @@ void main() {
         ),
         const FakeCommand(
           command: <String>[
-            'xcrun',
+            ..._xcrun,
             'strip',
             '-x',
             'build/foo/App.framework/App',
@@ -282,7 +257,7 @@ void main() {
         buildMode: BuildMode.profile,
         mainPath: 'main.dill',
         outputPath: outputPath,
-        darwinArch: DarwinArch.arm64,
+        cpuArch: CpuArch.arm64,
         sdkRoot: 'path/to/sdk',
         splitDebugInfo: 'foo',
         dartObfuscation: false,
@@ -295,7 +270,6 @@ void main() {
 
     testWithoutContext('builds iOS snapshot with obfuscate', () async {
       final String outputPath = fileSystem.path.join('build', 'foo');
-      final String assembly = fileSystem.path.join(outputPath, 'snapshot_assembly.S');
       final String genSnapshotPath = artifacts.getArtifactPath(
         Artifact.genSnapshotArm64,
         platform: TargetPlatform.ios,
@@ -306,8 +280,7 @@ void main() {
           command: <String>[
             genSnapshotPath,
             '--deterministic',
-            '--snapshot_kind=app-aot-assembly',
-            '--assembly=$assembly',
+            ..._machoArgs(outputPath),
             '--obfuscate',
             'main.dill',
           ],
@@ -316,23 +289,7 @@ void main() {
         kARMCheckCommand,
         const FakeCommand(
           command: <String>[
-            'xcrun',
-            'cc',
-            '-arch',
-            'arm64',
-            '-miphoneos-version-min=15.0',
-            '-isysroot',
-            'path/to/sdk',
-            '-c',
-            'build/foo/snapshot_assembly.S',
-            '-o',
-            'build/foo/snapshot_assembly.o',
-          ],
-        ),
-        const FakeCommand(command: <String>['xcrun', 'clang', '-arch', 'arm64', ...kDefaultClang]),
-        const FakeCommand(
-          command: <String>[
-            'xcrun',
+            ..._xcrun,
             'dsymutil',
             '-o',
             'build/foo/App.framework.dSYM',
@@ -341,7 +298,7 @@ void main() {
         ),
         const FakeCommand(
           command: <String>[
-            'xcrun',
+            ..._xcrun,
             'strip',
             '-x',
             'build/foo/App.framework/App',
@@ -356,7 +313,7 @@ void main() {
         buildMode: BuildMode.profile,
         mainPath: 'main.dill',
         outputPath: outputPath,
-        darwinArch: DarwinArch.arm64,
+        cpuArch: CpuArch.arm64,
         sdkRoot: 'path/to/sdk',
         dartObfuscation: true,
       );
@@ -431,8 +388,7 @@ void main() {
                 '--deterministic',
                 if (structural) '--shorebird-structural-patching',
                 if (full) '--shorebird-full-replacement',
-                '--snapshot_kind=app-aot-assembly',
-                '--assembly=${fileSystem.path.join(outputPath, 'snapshot_assembly.S')}',
+                ..._machoArgs(outputPath),
                 'main.dill',
               ],
             ),
@@ -440,25 +396,7 @@ void main() {
             kARMCheckCommand,
             const FakeCommand(
               command: <String>[
-                'xcrun',
-                'cc',
-                '-arch',
-                'arm64',
-                '-miphoneos-version-min=15.0',
-                '-isysroot',
-                'path/to/sdk',
-                '-c',
-                'build/foo/snapshot_assembly.S',
-                '-o',
-                'build/foo/snapshot_assembly.o',
-              ],
-            ),
-            const FakeCommand(
-              command: <String>['xcrun', 'clang', '-arch', 'arm64', ...kDefaultClang],
-            ),
-            const FakeCommand(
-              command: <String>[
-                'xcrun',
+                ..._xcrun,
                 'dsymutil',
                 '-o',
                 'build/foo/App.framework.dSYM',
@@ -467,7 +405,7 @@ void main() {
             ),
             const FakeCommand(
               command: <String>[
-                'xcrun',
+                ..._xcrun,
                 'strip',
                 '-x',
                 'build/foo/App.framework/App',
@@ -482,7 +420,7 @@ void main() {
             buildMode: BuildMode.release,
             mainPath: 'main.dill',
             outputPath: outputPath,
-            darwinArch: DarwinArch.arm64,
+            cpuArch: CpuArch.arm64,
             sdkRoot: 'path/to/sdk',
             dartObfuscation: false,
           );
@@ -498,6 +436,52 @@ void main() {
         },
       );
     }
+
+    testWithoutContext('legacy DD analysis uses ELF only and stops on compiler failure', () async {
+      snapshotter = AOTSnapshotter(
+        fileSystem: fileSystem,
+        logger: logger,
+        xcode: Xcode.test(processManager: processManager),
+        artifacts: artifacts,
+        processManager: processManager,
+        platform: FakePlatform(
+          environment: <String, String>{
+            'SHOREBIRD_ENABLE_LEGACY_AOT_TOOLS': '1',
+            'SHOREBIRD_DD_MAX_BYTES': '10000',
+          },
+        ),
+      );
+      processManager.addCommand(
+        FakeCommand(
+          command: <String>[
+            artifacts.getArtifactPath(
+              Artifact.genSnapshotArm64,
+              platform: TargetPlatform.ios,
+              mode: BuildMode.release,
+            ),
+            '--deterministic',
+            ...kLinkInfoArgs,
+            '--snapshot_kind=app-aot-elf',
+            '--elf=build/App_dd_analysis.so',
+            '--print_dd_function_identity_to=build/App.dd_identity.link',
+            'main.dill',
+          ],
+          exitCode: 17,
+        ),
+      );
+
+      final int result = await snapshotter.build(
+        platform: TargetPlatform.ios,
+        buildMode: BuildMode.release,
+        mainPath: 'main.dill',
+        outputPath: 'build/foo',
+        cpuArch: CpuArch.arm64,
+        dartObfuscation: false,
+      );
+
+      expect(result, 17);
+      expect(processManager, hasNoRemainingExpectations);
+    });
 
     testWithoutContext('iOS build without DD deletes tables from an earlier DD pass', () async {
       snapshotter = AOTSnapshotter(
@@ -535,8 +519,7 @@ void main() {
             genSnapshotPath,
             '--deterministic',
             ...kLinkInfoArgs,
-            '--snapshot_kind=app-aot-assembly',
-            '--assembly=${fileSystem.path.join(outputPath, 'snapshot_assembly.S')}',
+            ..._machoArgs(outputPath),
             'main.dill',
           ],
         ),
@@ -544,23 +527,7 @@ void main() {
         kARMCheckCommand,
         const FakeCommand(
           command: <String>[
-            'xcrun',
-            'cc',
-            '-arch',
-            'arm64',
-            '-miphoneos-version-min=15.0',
-            '-isysroot',
-            'path/to/sdk',
-            '-c',
-            'build/foo/snapshot_assembly.S',
-            '-o',
-            'build/foo/snapshot_assembly.o',
-          ],
-        ),
-        const FakeCommand(command: <String>['xcrun', 'clang', '-arch', 'arm64', ...kDefaultClang]),
-        const FakeCommand(
-          command: <String>[
-            'xcrun',
+            ..._xcrun,
             'dsymutil',
             '-o',
             'build/foo/App.framework.dSYM',
@@ -569,7 +536,7 @@ void main() {
         ),
         const FakeCommand(
           command: <String>[
-            'xcrun',
+            ..._xcrun,
             'strip',
             '-x',
             'build/foo/App.framework/App',
@@ -584,7 +551,7 @@ void main() {
         buildMode: BuildMode.release,
         mainPath: 'main.dill',
         outputPath: outputPath,
-        darwinArch: DarwinArch.arm64,
+        cpuArch: CpuArch.arm64,
         sdkRoot: 'path/to/sdk',
         dartObfuscation: false,
       );
@@ -603,7 +570,6 @@ void main() {
 
     testWithoutContext('builds iOS snapshot with obfuscate and dwarfStackTraces', () async {
       final String outputPath = fileSystem.path.join('build', 'foo');
-      final String assembly = fileSystem.path.join(outputPath, 'snapshot_assembly.S');
       final String debugPath = fileSystem.path.join('foo', 'app.ios-arm64.symbols');
       final String genSnapshotPath = artifacts.getArtifactPath(
         Artifact.genSnapshotArm64,
@@ -615,8 +581,7 @@ void main() {
           command: <String>[
             genSnapshotPath,
             '--deterministic',
-            '--snapshot_kind=app-aot-assembly',
-            '--assembly=$assembly',
+            ..._machoArgs(outputPath),
             '--dwarf-stack-traces',
             '--resolve-dwarf-paths',
             '--obfuscate',
@@ -625,25 +590,9 @@ void main() {
         ),
         kWhichSysctlCommand,
         kARMCheckCommand,
-        const FakeCommand(
-          command: <String>[
-            'xcrun',
-            'cc',
-            '-arch',
-            'arm64',
-            '-miphoneos-version-min=15.0',
-            '-isysroot',
-            'path/to/sdk',
-            '-c',
-            'build/foo/snapshot_assembly.S',
-            '-o',
-            'build/foo/snapshot_assembly.o',
-          ],
-        ),
-        const FakeCommand(command: <String>['xcrun', 'clang', '-arch', 'arm64', ...kDefaultClang]),
         FakeCommand(
           command: const <String>[
-            'xcrun',
+            ..._xcrun,
             'dsymutil',
             '-o',
             'build/foo/App.framework.dSYM',
@@ -653,7 +602,7 @@ void main() {
         ),
         const FakeCommand(
           command: <String>[
-            'xcrun',
+            ..._xcrun,
             'strip',
             '-x',
             'build/foo/App.framework/App',
@@ -668,7 +617,7 @@ void main() {
         buildMode: BuildMode.release,
         mainPath: 'main.dill',
         outputPath: outputPath,
-        darwinArch: DarwinArch.arm64,
+        cpuArch: CpuArch.arm64,
         sdkRoot: 'path/to/sdk',
         splitDebugInfo: 'foo',
         dartObfuscation: true,
@@ -683,7 +632,6 @@ void main() {
     // the companion is named per-arch.
     testWithoutContext('builds macOS snapshot with dwarfStackTraces', () async {
       final String outputPath = fileSystem.path.join('build', 'foo');
-      final String assembly = fileSystem.path.join(outputPath, 'snapshot_assembly.S');
       final String debugPath = fileSystem.path.join('foo', 'app.darwin-arm64.symbols');
       final String genSnapshotPath = artifacts.getArtifactPath(
         Artifact.genSnapshotArm64,
@@ -695,8 +643,7 @@ void main() {
           command: <String>[
             genSnapshotPath,
             '--deterministic',
-            '--snapshot_kind=app-aot-assembly',
-            '--assembly=$assembly',
+            ..._machoArgs(outputPath, minVersion: '12.0'),
             '--dwarf-stack-traces',
             '--resolve-dwarf-paths',
             'main.dill',
@@ -704,44 +651,9 @@ void main() {
         ),
         kWhichSysctlCommand,
         kARMCheckCommand,
-        const FakeCommand(
-          command: <String>[
-            'xcrun',
-            'cc',
-            '-arch',
-            'arm64',
-            '-c',
-            'build/foo/snapshot_assembly.S',
-            '-o',
-            'build/foo/snapshot_assembly.o',
-          ],
-        ),
-        const FakeCommand(
-          command: <String>[
-            'xcrun',
-            'clang',
-            '-arch',
-            'arm64',
-            '-dynamiclib',
-            '-Xlinker',
-            '-rpath',
-            '-Xlinker',
-            '@executable_path/Frameworks',
-            '-Xlinker',
-            '-rpath',
-            '-Xlinker',
-            '@loader_path/Frameworks',
-            '-fapplication-extension',
-            '-install_name',
-            '@rpath/App.framework/App',
-            '-o',
-            'build/foo/App.framework/App',
-            'build/foo/snapshot_assembly.o',
-          ],
-        ),
         FakeCommand(
           command: const <String>[
-            'xcrun',
+            ..._xcrun,
             'dsymutil',
             '-o',
             'build/foo/App.framework.dSYM',
@@ -751,7 +663,7 @@ void main() {
         ),
         const FakeCommand(
           command: <String>[
-            'xcrun',
+            ..._xcrun,
             'strip',
             '-x',
             'build/foo/App.framework/App',
@@ -766,7 +678,7 @@ void main() {
         buildMode: BuildMode.release,
         mainPath: 'main.dill',
         outputPath: outputPath,
-        darwinArch: DarwinArch.arm64,
+        cpuArch: CpuArch.arm64,
         splitDebugInfo: 'foo',
         dartObfuscation: false,
       );
@@ -781,7 +693,6 @@ void main() {
     // companion would ship empty.
     testWithoutContext('iOS split debug info keeps DWARF when --strip is passed', () async {
       final String outputPath = fileSystem.path.join('build', 'foo');
-      final String assembly = fileSystem.path.join(outputPath, 'snapshot_assembly.S');
       final String debugPath = fileSystem.path.join('foo', 'app.ios-arm64.symbols');
       final String genSnapshotPath = artifacts.getArtifactPath(
         Artifact.genSnapshotArm64,
@@ -793,8 +704,7 @@ void main() {
           command: <String>[
             genSnapshotPath,
             '--deterministic',
-            '--snapshot_kind=app-aot-assembly',
-            '--assembly=$assembly',
+            ..._machoArgs(outputPath),
             '--dwarf-stack-traces',
             '--resolve-dwarf-paths',
             '--obfuscate',
@@ -803,25 +713,9 @@ void main() {
         ),
         kWhichSysctlCommand,
         kARMCheckCommand,
-        const FakeCommand(
-          command: <String>[
-            'xcrun',
-            'cc',
-            '-arch',
-            'arm64',
-            '-miphoneos-version-min=15.0',
-            '-isysroot',
-            'path/to/sdk',
-            '-c',
-            'build/foo/snapshot_assembly.S',
-            '-o',
-            'build/foo/snapshot_assembly.o',
-          ],
-        ),
-        const FakeCommand(command: <String>['xcrun', 'clang', '-arch', 'arm64', ...kDefaultClang]),
         FakeCommand(
           command: const <String>[
-            'xcrun',
+            ..._xcrun,
             'dsymutil',
             '-o',
             'build/foo/App.framework.dSYM',
@@ -831,7 +725,7 @@ void main() {
         ),
         const FakeCommand(
           command: <String>[
-            'xcrun',
+            ..._xcrun,
             'strip',
             '-x',
             'build/foo/App.framework/App',
@@ -846,7 +740,7 @@ void main() {
         buildMode: BuildMode.release,
         mainPath: 'main.dill',
         outputPath: outputPath,
-        darwinArch: DarwinArch.arm64,
+        cpuArch: CpuArch.arm64,
         sdkRoot: 'path/to/sdk',
         splitDebugInfo: 'foo',
         extraGenSnapshotOptions: const <String>['--strip'],
@@ -863,7 +757,6 @@ void main() {
     // still reaches gen_snapshot.
     testWithoutContext('iOS forwards --strip when not splitting debug info', () async {
       final String outputPath = fileSystem.path.join('build', 'foo');
-      final String assembly = fileSystem.path.join(outputPath, 'snapshot_assembly.S');
       final String genSnapshotPath = artifacts.getArtifactPath(
         Artifact.genSnapshotArm64,
         platform: TargetPlatform.ios,
@@ -875,8 +768,7 @@ void main() {
             genSnapshotPath,
             '--deterministic',
             '--strip',
-            '--snapshot_kind=app-aot-assembly',
-            '--assembly=$assembly',
+            ..._machoArgs(outputPath),
             'main.dill',
           ],
         ),
@@ -884,23 +776,7 @@ void main() {
         kARMCheckCommand,
         const FakeCommand(
           command: <String>[
-            'xcrun',
-            'cc',
-            '-arch',
-            'arm64',
-            '-miphoneos-version-min=15.0',
-            '-isysroot',
-            'path/to/sdk',
-            '-c',
-            'build/foo/snapshot_assembly.S',
-            '-o',
-            'build/foo/snapshot_assembly.o',
-          ],
-        ),
-        const FakeCommand(command: <String>['xcrun', 'clang', '-arch', 'arm64', ...kDefaultClang]),
-        const FakeCommand(
-          command: <String>[
-            'xcrun',
+            ..._xcrun,
             'dsymutil',
             '-o',
             'build/foo/App.framework.dSYM',
@@ -909,7 +785,7 @@ void main() {
         ),
         const FakeCommand(
           command: <String>[
-            'xcrun',
+            ..._xcrun,
             'strip',
             '-x',
             'build/foo/App.framework/App',
@@ -924,7 +800,7 @@ void main() {
         buildMode: BuildMode.release,
         mainPath: 'main.dill',
         outputPath: outputPath,
-        darwinArch: DarwinArch.arm64,
+        cpuArch: CpuArch.arm64,
         sdkRoot: 'path/to/sdk',
         extraGenSnapshotOptions: const <String>['--strip'],
         dartObfuscation: false,
@@ -938,7 +814,6 @@ void main() {
     // non-zero.
     testWithoutContext('iOS split debug info fails when dsymutil fails', () async {
       final String outputPath = fileSystem.path.join('build', 'foo');
-      final String assembly = fileSystem.path.join(outputPath, 'snapshot_assembly.S');
       final String genSnapshotPath = artifacts.getArtifactPath(
         Artifact.genSnapshotArm64,
         platform: TargetPlatform.ios,
@@ -949,8 +824,7 @@ void main() {
           command: <String>[
             genSnapshotPath,
             '--deterministic',
-            '--snapshot_kind=app-aot-assembly',
-            '--assembly=$assembly',
+            ..._machoArgs(outputPath),
             '--dwarf-stack-traces',
             '--resolve-dwarf-paths',
             'main.dill',
@@ -960,23 +834,7 @@ void main() {
         kARMCheckCommand,
         const FakeCommand(
           command: <String>[
-            'xcrun',
-            'cc',
-            '-arch',
-            'arm64',
-            '-miphoneos-version-min=15.0',
-            '-isysroot',
-            'path/to/sdk',
-            '-c',
-            'build/foo/snapshot_assembly.S',
-            '-o',
-            'build/foo/snapshot_assembly.o',
-          ],
-        ),
-        const FakeCommand(command: <String>['xcrun', 'clang', '-arch', 'arm64', ...kDefaultClang]),
-        const FakeCommand(
-          command: <String>[
-            'xcrun',
+            ..._xcrun,
             'dsymutil',
             '-o',
             'build/foo/App.framework.dSYM',
@@ -992,7 +850,7 @@ void main() {
           buildMode: BuildMode.release,
           mainPath: 'main.dill',
           outputPath: outputPath,
-          darwinArch: DarwinArch.arm64,
+          cpuArch: CpuArch.arm64,
           sdkRoot: 'path/to/sdk',
           splitDebugInfo: 'foo',
           dartObfuscation: false,
@@ -1009,7 +867,6 @@ void main() {
 
     testWithoutContext('iOS split debug info fails when dsymutil writes no DWARF', () async {
       final String outputPath = fileSystem.path.join('build', 'foo');
-      final String assembly = fileSystem.path.join(outputPath, 'snapshot_assembly.S');
       final String genSnapshotPath = artifacts.getArtifactPath(
         Artifact.genSnapshotArm64,
         platform: TargetPlatform.ios,
@@ -1020,8 +877,7 @@ void main() {
           command: <String>[
             genSnapshotPath,
             '--deterministic',
-            '--snapshot_kind=app-aot-assembly',
-            '--assembly=$assembly',
+            ..._machoArgs(outputPath),
             '--dwarf-stack-traces',
             '--resolve-dwarf-paths',
             'main.dill',
@@ -1031,23 +887,7 @@ void main() {
         kARMCheckCommand,
         const FakeCommand(
           command: <String>[
-            'xcrun',
-            'cc',
-            '-arch',
-            'arm64',
-            '-miphoneos-version-min=15.0',
-            '-isysroot',
-            'path/to/sdk',
-            '-c',
-            'build/foo/snapshot_assembly.S',
-            '-o',
-            'build/foo/snapshot_assembly.o',
-          ],
-        ),
-        const FakeCommand(command: <String>['xcrun', 'clang', '-arch', 'arm64', ...kDefaultClang]),
-        const FakeCommand(
-          command: <String>[
-            'xcrun',
+            ..._xcrun,
             'dsymutil',
             '-o',
             'build/foo/App.framework.dSYM',
@@ -1061,7 +901,7 @@ void main() {
         buildMode: BuildMode.release,
         mainPath: 'main.dill',
         outputPath: outputPath,
-        darwinArch: DarwinArch.arm64,
+        cpuArch: CpuArch.arm64,
         sdkRoot: 'path/to/sdk',
         splitDebugInfo: 'foo',
         dartObfuscation: false,
@@ -1085,8 +925,6 @@ void main() {
             '--deterministic',
             '--snapshot_kind=app-aot-elf',
             '--elf=build/foo/app.so',
-            '--strip',
-            '--no-sim-use-hardfp',
             '--no-use-integer-division',
             'main.dill',
           ],
@@ -1119,8 +957,6 @@ void main() {
             '--deterministic',
             '--snapshot_kind=app-aot-elf',
             '--elf=build/foo/app.so',
-            '--strip',
-            '--no-sim-use-hardfp',
             '--no-use-integer-division',
             '--dwarf-stack-traces',
             '--resolve-dwarf-paths',
@@ -1156,8 +992,6 @@ void main() {
             '--deterministic',
             '--snapshot_kind=app-aot-elf',
             '--elf=build/foo/app.so',
-            '--strip',
-            '--no-sim-use-hardfp',
             '--no-use-integer-division',
             '--obfuscate',
             'main.dill',
@@ -1192,8 +1026,6 @@ void main() {
               '--deterministic',
               '--snapshot_kind=app-aot-elf',
               '--elf=build/foo/app.so',
-              '--strip',
-              '--no-sim-use-hardfp',
               '--no-use-integer-division',
               'main.dill',
             ],
@@ -1233,7 +1065,6 @@ void main() {
             '--deterministic',
             '--snapshot_kind=app-aot-elf',
             '--elf=build/foo/app.so',
-            '--strip',
             'main.dill',
           ],
         ),

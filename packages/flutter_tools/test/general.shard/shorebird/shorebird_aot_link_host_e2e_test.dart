@@ -86,7 +86,7 @@ void main() {
       buildMode: BuildMode.release,
       mainPath: config['dill'] as String,
       outputPath: outputPath,
-      darwinArch: DarwinArch.arm64,
+      cpuArch: CpuArch.arm64,
       sdkRoot: config['sdk_root'] as String,
       dartObfuscation: false,
       quiet: true,
@@ -129,5 +129,6 @@ void main() {
         'sidecars': sidecars,
       }),
     );
+    // [intended] The host driver supplies the iOS SDK and linker paths in this config.
   }, skip: configPath == null ? 'set SHOREBIRD_AOT_LINK_E2E to run' : false);
 }

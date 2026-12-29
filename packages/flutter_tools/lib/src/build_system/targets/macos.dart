@@ -213,10 +213,10 @@ class DebugMacOSFramework extends Target {
       environment.fileSystem.path.join(environment.buildDir.path, 'App.framework', 'App'),
     );
 
-    final Iterable<DarwinArch> darwinArchs = getDarwinArchsFromEnv(environment.defines);
+    final Iterable<CpuArch> cpuArchs = getCpuArchsFromEnv(environment.defines);
 
-    final Iterable<String> darwinArchArguments = darwinArchs.expand(
-      (DarwinArch arch) => <String>['-arch', arch.name],
+    final Iterable<String> darwinArchArguments = cpuArchs.expand(
+      (CpuArch arch) => <String>['-arch', arch.darwinArchName],
     );
 
     outputFile.createSync(recursive: true);
@@ -291,14 +291,14 @@ class CompileMacOSFramework extends Target
       kExtraGenSnapshotOptions,
     );
     final targetPlatform = TargetPlatform.fromName(targetPlatformEnvironment);
-    final List<DarwinArch> darwinArchs = getDarwinArchsFromEnv(environment.defines);
+    final List<CpuArch> cpuArchs = getCpuArchsFromEnv(environment.defines);
     final bool fullReplacement = shorebirdUsesFullReplacement(
       environment.fileSystem,
       targetPlatform.getName(),
       projectDirectory: environment.projectDir,
     );
     if (fullReplacement) {
-      shorebirdValidateMacOSReplacementArchitectures(darwinArchs);
+      shorebirdValidateMacOSReplacementArchitectures(cpuArchs);
     }
     if (targetPlatform != TargetPlatform.darwin) {
       throw Exception('compile_macos_framework is only supported for darwin TargetPlatform.');
@@ -307,7 +307,7 @@ class CompileMacOSFramework extends Target
     final snapshotter = AOTSnapshotter(
       fileSystem: environment.fileSystem,
       logger: environment.logger,
-      xcode: globals.xcode!,
+      xcode: globals.xcode,
       artifacts: environment.artifacts,
       processManager: environment.processManager,
       projectDirectory: environment.projectDir,
@@ -315,16 +315,18 @@ class CompileMacOSFramework extends Target
     );
 
     final pending = <Future<int>>[];
-    for (final darwinArch in darwinArchs) {
+    for (final cpuArch in cpuArchs) {
+      // Shorebird builds both slices concurrently. Each must write its own profiles.
+      final archExtraGenSnapshotOptions = List<String>.of(extraGenSnapshotOptions);
       if (codeSizeDirectory != null) {
         final File codeSizeFile = environment.fileSystem
             .directory(codeSizeDirectory)
-            .childFile('snapshot.${darwinArch.name}.json');
+            .childFile('snapshot.${cpuArch.darwinArchName}.json');
         final File precompilerTraceFile = environment.fileSystem
             .directory(codeSizeDirectory)
-            .childFile('trace.${darwinArch.name}.json');
-        extraGenSnapshotOptions.add('--write-v8-snapshot-profile-to=${codeSizeFile.path}');
-        extraGenSnapshotOptions.add('--trace-precompiler-to=${precompilerTraceFile.path}');
+            .childFile('trace.${cpuArch.darwinArchName}.json');
+        archExtraGenSnapshotOptions.add('--write-v8-snapshot-profile-to=${codeSizeFile.path}');
+        archExtraGenSnapshotOptions.add('--trace-precompiler-to=${precompilerTraceFile.path}');
       }
 
       // Suppress AOTSnapshotter build status logs
@@ -334,12 +336,12 @@ class CompileMacOSFramework extends Target
         snapshotter.build(
           buildMode: buildMode,
           mainPath: environment.buildDir.childFile('app.dill').path,
-          outputPath: environment.fileSystem.path.join(buildOutputPath, darwinArch.name),
+          outputPath: environment.fileSystem.path.join(buildOutputPath, cpuArch.darwinArchName),
           platform: TargetPlatform.darwin,
-          darwinArch: darwinArch,
+          cpuArch: cpuArch,
           splitDebugInfo: splitDebugInfo,
           dartObfuscation: dartObfuscation,
-          extraGenSnapshotOptions: extraGenSnapshotOptions,
+          extraGenSnapshotOptions: archExtraGenSnapshotOptions,
           quiet: quiet,
         ),
       );
@@ -353,7 +355,7 @@ class CompileMacOSFramework extends Target
     // Combine the app lib into a fat framework.
     await Lipo.create(
       environment,
-      darwinArchs,
+      cpuArchs,
       relativePath: 'App.framework/App',
       inputDir: buildOutputPath,
     );
@@ -361,13 +363,15 @@ class CompileMacOSFramework extends Target
     // And combine the dSYM for each architecture too, if it was created.
     await Lipo.create(
       environment,
-      darwinArchs,
+      cpuArchs,
       relativePath: 'App.framework.dSYM/Contents/Resources/DWARF/App',
       inputDir: buildOutputPath,
       // Don't fail if the dSYM wasn't created (i.e. during a debug build).
       skipMissingInputs: true,
     );
 
+    // Shorebird stores the replacement base alongside legacy supplements.
+    // Clear only obsolete link files so the base survives the build.
     if (fullReplacement) {
       shorebirdRemoveNativeLinkOutputs(
         environment.fileSystem.directory(getMacOSBuildDirectory()).childDirectory('shorebird'),

@@ -141,7 +141,7 @@ void main() {
       buildMode: mode,
       mainPath: 'main.dill',
       outputPath: 'build/foo',
-      darwinArch: DarwinArch.arm64,
+      cpuArch: CpuArch.arm64,
       sdkRoot: 'path/to/sdk',
       dartObfuscation: obfuscate,
     );
@@ -154,19 +154,6 @@ void main() {
     List<FakeCommand> frameworkCommands() => const <FakeCommand>[
       kWhichSysctl,
       kArmCheck,
-      FakeCommand(
-        command: <String>[
-          ...xcrun,
-          'cc',
-          '-arch',
-          'arm64',
-          '-miphoneos-version-min=15.0',
-          '-isysroot',
-          'path/to/sdk',
-          '-c', 'build/foo/snapshot_assembly.S', '-o', 'build/foo/snapshot_assembly.o', //
-        ],
-      ),
-      FakeCommand(command: <String>[...xcrun, 'clang', '-arch', 'arm64', ..._kClang]),
       FakeCommand(
         command: <String>[
           ...xcrun,
@@ -188,12 +175,16 @@ void main() {
       ),
     ];
 
-    FakeCommand asm(List<String> extra) => FakeCommand(
+    FakeCommand macho(List<String> extra) => FakeCommand(
       command: <String>[
         genSnapshot,
         '--deterministic',
-        '--snapshot_kind=app-aot-assembly',
-        '--assembly=build/foo/snapshot_assembly.S',
+        '--snapshot_kind=app-aot-macho-dylib',
+        '--macho=build/foo/App.framework/App',
+        '--macho-object=build/foo/app.o',
+        '--macho-min-os-version=15.0',
+        '--macho-rpath=@executable_path/Frameworks,@loader_path/Frameworks',
+        '--macho-install-name=@rpath/App.framework/App',
         ...extra,
         'main.dill',
       ],
@@ -228,7 +219,7 @@ void main() {
 
     testWithoutContext('a release writes the sidecar next to, not into, the output', () async {
       processManager.addCommands(<FakeCommand>[
-        asm(<String>['--print_link_info_to=build/App.link']),
+        macho(<String>['--print_link_info_to=build/App.link']),
         ...frameworkCommands(),
       ]);
 
@@ -241,7 +232,7 @@ void main() {
         fileSystem.file('build/$name').createSync(recursive: true);
       }
       processManager.addCommands(<FakeCommand>[
-        asm(<String>['--print_link_info_to=build/App.link']),
+        macho(<String>['--print_link_info_to=build/App.link']),
         ...frameworkCommands(),
       ]);
 
@@ -266,7 +257,7 @@ void main() {
             '--out', 'build/App.dd', //
           ],
         ),
-        asm(<String>['--print_link_info_to=build/App.link', '--link_dd_targets=build/App.dd']),
+        macho(<String>['--print_link_info_to=build/App.link', '--link_dd_targets=build/App.dd']),
         ...frameworkCommands(),
       ]);
 
@@ -300,7 +291,7 @@ void main() {
             '--link_base=build/constraints.link',
             '--print_link_info_to=build/out.link',
           ]),
-          asm(<String>['--link_base=build/constraints.link']),
+          macho(<String>['--link_base=build/constraints.link']),
           ...frameworkCommands(),
         ]);
 
@@ -340,7 +331,7 @@ void main() {
             '--print_link_info_to=build/out.link',
             dd,
           ]),
-          asm(<String>['--link_base=build/constraints.link', dd]),
+          macho(<String>['--link_base=build/constraints.link', dd]),
           ...frameworkCommands(),
         ]);
 
@@ -404,7 +395,7 @@ void main() {
           buildMode: BuildMode.release,
           mainPath: 'main.dill',
           outputPath: 'build/foo',
-          darwinArch: DarwinArch.arm64,
+          cpuArch: CpuArch.arm64,
           sdkRoot: '/x/iPhoneSimulator.sdk',
           dartObfuscation: false,
         ),
@@ -416,7 +407,7 @@ void main() {
       fileSystem.file('shorebird.yaml').deleteSync();
       fileSystem.file('build/App.link').createSync(recursive: true);
       fileSystem.file('build/out.aot').createSync(recursive: true);
-      processManager.addCommands(<FakeCommand>[asm(<String>[]), ...frameworkCommands()]);
+      processManager.addCommands(<FakeCommand>[macho(<String>[]), ...frameworkCommands()]);
       expect(await build(make(<String, String>{})), 0);
       expect(fileSystem.file('build/App.link').existsSync(), isFalse);
       expect(fileSystem.file('build/out.aot').existsSync(), isFalse);
@@ -429,23 +420,3 @@ const kArmCheck = FakeCommand(
   command: <String>['sysctl', 'hw.optional.arm64'],
   stdout: 'hw.optional.arm64: 1',
 );
-const _kClang = <String>[
-  '-miphoneos-version-min=15.0',
-  '-isysroot',
-  'path/to/sdk',
-  '-dynamiclib',
-  '-Xlinker',
-  '-rpath',
-  '-Xlinker',
-  '@executable_path/Frameworks',
-  '-Xlinker',
-  '-rpath',
-  '-Xlinker',
-  '@loader_path/Frameworks',
-  '-fapplication-extension',
-  '-install_name',
-  '@rpath/App.framework/App',
-  '-o',
-  'build/foo/App.framework/App',
-  'build/foo/snapshot_assembly.o',
-];

@@ -8,6 +8,7 @@
 #import "flutter/shell/platform/darwin/ios/framework/Source/FlutterSceneLifeCycle_Internal.h"
 #import "flutter/shell/platform/darwin/ios/framework/Source/FlutterSharedApplication.h"
 #import "flutter/shell/platform/darwin/ios/framework/Source/SemanticsObject.h"
+#import "flutter/shell/platform/darwin/ios/rendering_api_selection.h"
 
 FLUTTER_ASSERT_ARC
 
@@ -191,8 +192,7 @@ static void PrintWideGamutWarningOnce() {
 }
 
 + (Class)layerClass {
-  return flutter::GetCoreAnimationLayerClassForRenderingAPI(
-      flutter::GetRenderingAPIForProcess(/*force_software=*/false));
+  return flutter::GetCoreAnimationLayerClass();
 }
 
 - (void)drawLayer:(CALayer*)layer inContext:(CGContextRef)context {
@@ -301,9 +301,12 @@ static void PrintWideGamutWarningOnce() {
 - (NSArray<id<UIFocusItem>>*)focusItemsInRect:(CGRect)rect {
   NSObject* rootAccessibilityElement =
       [self.accessibilityElements count] > 0 ? self.accessibilityElements[0] : nil;
-  return [rootAccessibilityElement isKindOfClass:[SemanticsObjectContainer class]]
-             ? @[ [rootAccessibilityElement accessibilityElementAtIndex:0] ]
-             : nil;
+  if ([rootAccessibilityElement isKindOfClass:[SemanticsObjectContainer class]]) {
+    return @[ [rootAccessibilityElement accessibilityElementAtIndex:0] ];
+  } else if ([rootAccessibilityElement isKindOfClass:[FlutterSemanticsScrollView class]]) {
+    return @[ (FlutterSemanticsScrollView*)rootAccessibilityElement ];
+  }
+  return nil;
 }
 
 - (NSArray<id<UIFocusEnvironment>>*)preferredFocusEnvironments {

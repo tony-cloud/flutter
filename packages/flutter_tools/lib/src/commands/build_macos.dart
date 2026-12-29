@@ -2,22 +2,40 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+import 'package:meta/meta.dart';
+
 import '../base/analyze_size.dart';
 import '../base/common.dart';
+import '../base/file_system.dart';
+import '../base/logger.dart';
 import '../build_info.dart';
-import '../cache.dart';
+import '../build_system/build_system.dart';
+import '../context/tool_context.dart';
 import '../features.dart';
-import '../globals.dart' as globals;
 import '../macos/build_macos.dart';
-import '../runner/flutter_command.dart' show FlutterCommandResult;
+import '../runner/flutter_command.dart';
+import '../runner/flutter_command_runner.dart' show FlutterGlobalOptions;
 import 'build.dart';
 
 /// A command to build a macOS desktop target through a build shell script.
 class BuildMacosCommand extends BuildSubCommand {
-  BuildMacosCommand({required super.logger, required bool verboseHelp})
-    : super(verboseHelp: verboseHelp) {
-    addCommonDesktopBuildOptions(verboseHelp: verboseHelp);
-    usesFlavorOption();
+  BuildMacosCommand({
+    required this.buildSystem,
+    required this.featureFlags,
+    required ToolContext super.toolContext,
+    required super.verboseHelp,
+  }) : super(logger: toolContext.logger, outputPreferences: toolContext.outputPreferences) {
+    registerOptionBundles(const <OptionBundle>[
+      CommonBuildOptionsBundle(),
+      BuildModeOptionsBundle(),
+      DartCompileOptionsBundle(),
+      AppleBuildOptionsBundle(),
+    ]);
+    usesShorebirdTraceOption(hide: !verboseHelp);
+    argParser.addDescriptors(const <OptionDescriptor<Object?>>[
+      BuildInfoOptions.trackWidgetCreation,
+      AppleBuildOptionsBundle.configOnly,
+    ], verboseHelp: verboseHelp);
     // Shorebird: allow building an unsigned archive for a later signing step.
     argParser.addFlag('codesign', defaultsTo: true, help: 'Codesign the application bundle.');
     // Shorebird: select architectures explicitly without changing native defaults.
@@ -27,20 +45,23 @@ class BuildMacosCommand extends BuildSubCommand {
       hide: !verboseHelp,
       help: 'The macOS architectures to build. Full replacement requires darwin-arm64 only.',
     );
-    argParser.addFlag(
-      'config-only',
-      help:
-          'Update the project configuration without performing a build. '
-          'This can be used in CI/CD process that create an archive to avoid '
-          'performing duplicate work.',
-    );
   }
+
+  /// The build system used to execute targets.
+  final BuildSystem buildSystem;
+
+  /// Feature flags governing macOS desktop builds.
+  @visibleForTesting
+  final FeatureFlags featureFlags;
+
+  @override
+  ToolContext get toolContext => super.toolContext!;
 
   @override
   final name = 'macos';
 
   @override
-  bool get hidden => !featureFlags.isMacOSEnabled || !globals.platform.isMacOS;
+  bool get hidden => !featureFlags.isMacOSEnabled || !toolContext.platform.isMacOS;
 
   @override
   Future<Set<DevelopmentArtifact>> get requiredArtifacts async => <DevelopmentArtifact>{
@@ -51,12 +72,15 @@ class BuildMacosCommand extends BuildSubCommand {
   String get description => 'Build a macOS desktop application.';
 
   @override
-  bool get supported => globals.platform.isMacOS;
+  bool get supported => toolContext.platform.isMacOS;
 
-  bool get configOnly => boolArg('config-only');
+  bool get configOnly => getValue(AppleBuildOptionsBundle.configOnly);
 
   @override
   Future<FlutterCommandResult> runCommand() async {
+    final FileSystem fs = toolContext.fs;
+    final Logger logger = toolContext.logger;
+
     final BuildInfo buildInfo = await getBuildInfo();
     if (!featureFlags.isMacOSEnabled) {
       throwToolExit(
@@ -71,22 +95,19 @@ class BuildMacosCommand extends BuildSubCommand {
       flutterProject: project,
       buildInfo: buildInfo,
       targetOverride: targetFile,
-      verboseLogging: globals.logger.isVerbose,
+      verboseLogging: logger.isVerbose || globalResults?[FlutterGlobalOptions.kVerboseFlag] == true,
       configOnly: configOnly,
       codesign: boolArg('codesign'),
       sizeAnalyzer: SizeAnalyzer(
-        fileSystem: globals.fs,
-        logger: globals.logger,
+        fileSystem: fs,
+        logger: logger,
         appFilenamePattern: 'App',
         analytics: analytics,
       ),
       usingCISystem: usingCISystem,
       darwinArchitectures: argResults!.wasParsed('target-platform')
           ? stringsArg('target-platform')
-                .map(
-                  (String target) =>
-                      target == 'darwin-arm64' ? DarwinArch.arm64 : DarwinArch.x86_64,
-                )
+                .map((String target) => target == 'darwin-arm64' ? CpuArch.arm64 : CpuArch.x64)
                 .toList()
           : null,
     );

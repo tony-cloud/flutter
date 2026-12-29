@@ -16,6 +16,7 @@ import '../../dart/package_map.dart';
 import '../../devfs.dart';
 import '../../flutter_manifest.dart';
 import '../../isolated/native_assets/dart_hook_result.dart';
+import '../../project.dart';
 import '../../shorebird/shorebird_aot_link.dart';
 import '../../shorebird/shorebird_aot_link_selection.dart';
 import '../../shorebird/shorebird_build_key.dart';
@@ -110,6 +111,7 @@ Future<Depfile> copyAssets(
     logger: environment.logger,
     fileSystem: environment.fileSystem,
     artifacts: environment.artifacts,
+    platform: environment.platform,
   );
   final assetTransformer = AssetTransformer(
     processManager: environment.processManager,
@@ -213,7 +215,7 @@ Future<Depfile> copyAssets(
             (targetPlatform == TargetPlatform.darwin &&
                 selection.scope['arch'] !=
                     (shorebirdValidateMacOSReplacementArchitectures(
-                              getDarwinArchsFromEnv(environment.defines),
+                              getCpuArchsFromEnv(environment.defines),
                             ) ==
                             'x64'
                         ? 'x86_64'
@@ -267,7 +269,7 @@ Future<Depfile> copyAssets(
           targetOS: targetPlatform.getName(),
           targetArch: targetPlatform == TargetPlatform.darwin
               ? shorebirdValidateMacOSReplacementArchitectures(
-                  getDarwinArchsFromEnv(environment.defines),
+                  getCpuArchsFromEnv(environment.defines),
                 )
               : 'arm64',
         ),
@@ -400,8 +402,8 @@ Future<Depfile> copyAssets(
       assetBundle.deferredComponentsEntries.entries.map<Future<void>>((
         MapEntry<String, Map<String, AssetBundleEntry>> componentEntries,
       ) async {
-        final Directory componentOutputDir = environment.projectDir
-            .childDirectory('build')
+        final Directory componentOutputDir = FlutterProject.fromDirectory(environment.projectDir)
+            .buildDirectory
             .childDirectory(componentEntries.key)
             .childDirectory('intermediates')
             .childDirectory('flutter');

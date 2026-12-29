@@ -60,7 +60,7 @@ String? shorebirdPrepareNativeAssetsDescriptor(Environment environment) {
     return null;
   }
   if (shorebirdTargetOS(environment.defines[kTargetPlatform]) == 'macos') {
-    shorebirdValidateMacOSReplacementArchitectures(getDarwinArchsFromEnv(environment.defines));
+    shorebirdValidateMacOSReplacementArchitectures(getCpuArchsFromEnv(environment.defines));
   }
   return descriptor.absolute.path;
 }

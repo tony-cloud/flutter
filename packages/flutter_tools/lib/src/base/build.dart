@@ -33,13 +33,11 @@ class SnapshotType {
 /// Interface to the gen_snapshot command-line tool.
 class GenSnapshot {
   GenSnapshot({
-    required Artifacts artifacts,
+    required this._artifacts,
     required ProcessManager processManager,
     required Logger logger,
-    required FileSystem fileSystem,
-  }) : _artifacts = artifacts,
-       _fileSystem = fileSystem,
-       _processUtils = ProcessUtils(logger: logger, processManager: processManager);
+    required this._fileSystem,
+  }) : _processUtils = ProcessUtils(logger: logger, processManager: processManager);
 
   final Artifacts _artifacts;
   final ProcessUtils _processUtils;
@@ -63,7 +61,7 @@ class GenSnapshot {
     '         See dartbug.com/30524 for more information.',
   };
 
-  /// Returns the path to an analyze_snapshot binary that matches gen_snapshot's
+  /// Returns the path to a Shorebird analyze_snapshot binary that matches gen_snapshot's
   /// SDK version, or null if no matching binary can be found.
   ///
   /// gen_snapshot and analyze_snapshot share a snapshot-format hash baked into
@@ -73,12 +71,12 @@ class GenSnapshot {
   /// a previous BUILD.gn revision) can shadow the freshly built one. Resolve by
   /// probing every candidate location and returning only the one whose
   /// `--sdk_version` matches gen_snapshot's `--version` output.
-  String? getAnalyzeSnapshotPath(SnapshotType snapshotType, DarwinArch? darwinArch) {
+  String? getAnalyzeSnapshotPath(SnapshotType snapshotType, CpuArch? cpuArch) {
     final Artifact genSnapshotArtifact;
     final String analyzeName;
     if (snapshotType.platform == TargetPlatform.ios ||
         snapshotType.platform == TargetPlatform.darwin) {
-      if (darwinArch == DarwinArch.arm64) {
+      if (cpuArch == CpuArch.arm64) {
         genSnapshotArtifact = Artifact.genSnapshotArm64;
         analyzeName = 'analyze_snapshot_arm64';
       } else {
@@ -134,20 +132,23 @@ class GenSnapshot {
 
   Future<int> run({
     required SnapshotType snapshotType,
-    DarwinArch? darwinArch,
+    // TODO(chingjun): The [CpuArch] parameter is only used for iOS builds (to
+    // select the correct per-architecture gen_snapshot). This architecture
+    // information should instead be consolidated into [TargetPlatform] so that
+    // callers do not need to pass it separately.
+    CpuArch? cpuArch,
     Iterable<String> additionalArgs = const <String>[],
   }) {
-    assert(darwinArch != DarwinArch.armv7);
-    assert(snapshotType.platform != TargetPlatform.ios || darwinArch != null);
+    assert(cpuArch != CpuArch.armv7);
+    assert(snapshotType.platform != TargetPlatform.ios || cpuArch != null);
     final args = <String>[...additionalArgs];
 
     // iOS and macOS have separate gen_snapshot binaries for each target
     // architecture (iOS: armv7, arm64; macOS: x86_64, arm64). Select the right
     // one for the target architecture in question.
     Artifact genSnapshotArtifact;
-    if (snapshotType.platform == TargetPlatform.ios ||
-        snapshotType.platform == TargetPlatform.darwin) {
-      genSnapshotArtifact = darwinArch == DarwinArch.arm64
+    if (snapshotType.platform.os case .ios || .macos) {
+      genSnapshotArtifact = cpuArch == CpuArch.arm64
           ? Artifact.genSnapshotArm64
           : Artifact.genSnapshotX64;
     } else {
@@ -167,16 +168,14 @@ class AOTSnapshotter {
   AOTSnapshotter({
     required Logger logger,
     required FileSystem fileSystem,
-    required Xcode xcode,
     required ProcessManager processManager,
     required Artifacts artifacts,
-    // Shorebird: the environment SHOREBIRD_DD_MAX_BYTES is read from.
-    Platform platform = const LocalPlatform(),
+    this._xcode,
+    // Shorebird reads profile settings from the selected project and build environment.
+    this._platform = const LocalPlatform(),
     Directory? projectDirectory,
   }) : _logger = logger,
        _fileSystem = fileSystem,
-       _xcode = xcode,
-       _platform = platform,
        _projectDirectory = projectDirectory ?? fileSystem.currentDirectory,
        _artifacts = artifacts,
        _processManager = processManager,
@@ -190,7 +189,7 @@ class AOTSnapshotter {
 
   final Logger _logger;
   final FileSystem _fileSystem;
-  final Xcode _xcode;
+  final Xcode? _xcode;
   final Platform _platform;
   final Directory _projectDirectory;
   final Artifacts _artifacts;
@@ -204,14 +203,14 @@ class AOTSnapshotter {
     required BuildMode buildMode,
     required String mainPath,
     required String outputPath,
-    DarwinArch? darwinArch,
+    CpuArch? cpuArch,
     String? sdkRoot,
     List<String> extraGenSnapshotOptions = const <String>[],
     String? splitDebugInfo,
     required bool dartObfuscation,
     bool quiet = false,
   }) async {
-    assert(platform != TargetPlatform.ios || darwinArch != null);
+    assert(platform != TargetPlatform.ios || cpuArch != null);
 
     if (!_isValidAotPlatform(platform, buildMode)) {
       _logger.printError('${platform.getName()} does not support AOT compilation.');
@@ -221,7 +220,7 @@ class AOTSnapshotter {
     final Directory outputDir = _fileSystem.directory(outputPath);
     outputDir.createSync(recursive: true);
 
-    // Public native updates use full snapshots; interpreter updates replace
+    // Shorebird native updates use full snapshots. Interpreter updates replace
     // bytecode bodies. Neither needs private native linker flags or DD. Keep
     // the legacy compiler route behind the CLI's explicit development opt-in.
     final bool usesInterpreter = shorebirdUsesBytecodeInterpreter(
@@ -238,12 +237,10 @@ class AOTSnapshotter {
         throw const FormatException('Full replacement requires a PRODUCT release build');
       }
       if (platform == TargetPlatform.darwin) {
-        shorebirdValidateMacOSReplacementArchitectures(<DarwinArch>[
-          if (darwinArch != null) darwinArch,
-        ]);
+        shorebirdValidateMacOSReplacementArchitectures(<CpuArch>[?cpuArch]);
       }
       if (platform == TargetPlatform.ios &&
-          (darwinArch != DarwinArch.arm64 ||
+          (cpuArch != CpuArch.arm64 ||
               (sdkRoot?.toLowerCase().contains('iphonesimulator') ?? false))) {
         throw const FormatException('Full replacement requires an arm64 iOS device build');
       }
@@ -256,7 +253,7 @@ class AOTSnapshotter {
         _artifacts,
         buildMode: buildMode,
         targetOS: platform.getName(),
-        targetArch: darwinArch == DarwinArch.x86_64 ? 'x64' : 'arm64',
+        targetArch: cpuArch == CpuArch.x64 ? 'x64' : 'arm64',
         processManager: _processManager,
       ).validate(inputs.hostAbi);
     }
@@ -269,7 +266,7 @@ class AOTSnapshotter {
       if (buildMode != BuildMode.release) {
         throw const FormatException('ios-aot-link requires a PRODUCT release build');
       }
-      if (darwinArch != DarwinArch.arm64 ||
+      if (cpuArch != CpuArch.arm64 ||
           (sdkRoot?.toLowerCase().contains('iphonesimulator') ?? false)) {
         throw const FormatException('ios-aot-link requires an arm64 iOS device build');
       }
@@ -328,16 +325,17 @@ class AOTSnapshotter {
       if (usesLinker) ...dumpLinkInfoArgs,
     ];
 
-    final bool targetingApplePlatform =
-        platform == TargetPlatform.ios || platform == TargetPlatform.darwin;
+    final bool targetingApplePlatform = platform.os == .ios || platform.os == .macos;
     _logger.printTrace('targetingApplePlatform = $targetingApplePlatform');
 
     final bool extractAppleDebugSymbols =
         buildMode == BuildMode.profile || buildMode == BuildMode.release;
     _logger.printTrace('extractAppleDebugSymbols = $extractAppleDebugSymbols');
 
-    final bool shouldSplitDebugInfo = splitDebugInfo?.isNotEmpty ?? false;
+    final targetingAndroidPlatform = platform.os == .android;
+    _logger.printTrace('targetingAndroidPlatform = $targetingAndroidPlatform');
 
+    final bool shouldSplitDebugInfo = splitDebugInfo?.isNotEmpty ?? false;
     // We strip snapshot by default, but allow to suppress this behavior
     // by supplying --no-strip in extraGenSnapshotOptions.
     var shouldStrip = true;
@@ -348,8 +346,8 @@ class AOTSnapshotter {
           shouldStrip = false;
           continue;
         }
-        // Stripping in gen_snapshot drops the DWARF before it reaches the
-        // assembly, leaving dsymutil nothing to build a dSYM from. The shipped
+        // Stripping in gen_snapshot drops the DWARF from the Mach-O it writes,
+        // leaving dsymutil nothing to build a dSYM from. The shipped
         // binary is still stripped, after the dSYM is extracted.
         if (option == '--strip' && targetingApplePlatform && shouldSplitDebugInfo) {
           _logger.printTrace(
@@ -362,11 +360,36 @@ class AOTSnapshotter {
       }
     }
 
-    final String assembly = _fileSystem.path.join(outputDir.path, 'snapshot_assembly.S');
+    String aotSharedLibrary = _fileSystem.path.join(outputDir.path, 'app.so');
+    String? frameworkPath;
     if (targetingApplePlatform) {
-      genSnapshotArgs.addAll(<String>['--snapshot_kind=app-aot-assembly', '--assembly=$assembly']);
+      // gen_snapshot emits the framework binary and a companion object for dsymutil.
+      const frameworkName = 'App.framework';
+      if (!quiet) {
+        final String targetArch = cpuArch!.darwinArchName;
+        _logger.printStatus('Building $frameworkName for $targetArch...');
+      }
+      frameworkPath = _fileSystem.path.join(outputPath, frameworkName);
+      _fileSystem.directory(frameworkPath).createSync(recursive: true);
+
+      const frameworkSnapshotName = 'App';
+      aotSharedLibrary = _fileSystem.path.join(frameworkPath, frameworkSnapshotName);
+      final String relocatableObject = _fileSystem.path.join(outputPath, 'app.o');
+      // When the minimum version is updated, remember to update
+      // template MinimumOSVersion.
+      // https://github.com/flutter/flutter/pull/62902
+      final minOSVersion = platform == TargetPlatform.ios
+          ? FlutterDarwinPlatform.ios.deploymentTarget().toString()
+          : FlutterDarwinPlatform.macos.deploymentTarget().toString();
+      genSnapshotArgs.addAll(<String>[
+        '--snapshot_kind=app-aot-macho-dylib',
+        '--macho=$aotSharedLibrary',
+        '--macho-object=$relocatableObject',
+        '--macho-min-os-version=$minOSVersion',
+        '--macho-rpath=@executable_path/Frameworks,@loader_path/Frameworks',
+        '--macho-install-name=@rpath/$frameworkName/$frameworkSnapshotName',
+      ]);
     } else {
-      final String aotSharedLibrary = _fileSystem.path.join(outputDir.path, 'app.so');
       genSnapshotArgs.addAll(<String>['--snapshot_kind=app-aot-elf', '--elf=$aotSharedLibrary']);
     }
 
@@ -378,6 +401,9 @@ class AOTSnapshotter {
       if (stripAfterBuild) {
         _logger.printTrace('Will strip AOT snapshot manually after build and dSYM generation.');
       }
+    } else if (targetingAndroidPlatform) {
+      stripAfterBuild = false;
+      // When building for Android, we let AGP handle stripping of debug symbols.
     } else {
       stripAfterBuild = false;
       if (shouldStrip) {
@@ -387,10 +413,6 @@ class AOTSnapshotter {
     }
 
     if (platform == TargetPlatform.android_arm) {
-      // Use softfp for Android armv7 devices.
-      // TODO(cbracken): eliminate this when we fix https://github.com/flutter/flutter/issues/17489
-      genSnapshotArgs.add('--no-sim-use-hardfp');
-
       // Not supported by the Pixel in 32-bit mode.
       genSnapshotArgs.add('--no-use-integer-division');
     }
@@ -398,7 +420,7 @@ class AOTSnapshotter {
     // The name of the debug file must contain additional information about
     // the architecture, since a single build command may produce
     // multiple debug files.
-    final String archName = platform.getName(darwinArch: darwinArch);
+    final String archName = platform.getName(cpuArch: cpuArch);
     final debugFilename = 'app.$archName.symbols';
     if (shouldSplitDebugInfo) {
       _fileSystem.directory(splitDebugInfo).createSync(recursive: true);
@@ -409,9 +431,9 @@ class AOTSnapshotter {
       if (shouldSplitDebugInfo) ...<String>[
         '--dwarf-stack-traces',
         '--resolve-dwarf-paths',
-        // Alongside an assembly snapshot this writes an ELF with no build ID,
-        // which symbol servers skip (dartbug.com/43274). Apple takes the
-        // companion from dsymutil in _buildFramework instead.
+        // On Apple platforms this writes an ELF with no build ID, which symbol
+        // servers skip (dartbug.com/43274). Apple takes the companion from
+        // dsymutil after gen_snapshot instead.
         if (!targetingApplePlatform)
           '--save-debugging-info=${_fileSystem.path.join(splitDebugInfo!, debugFilename)}',
       ],
@@ -423,7 +445,7 @@ class AOTSnapshotter {
     final snapshotType = SnapshotType(platform, buildMode);
 
     final int ddMaxBytes = _readDdMaxBytes();
-    // DD pass requires:
+    // The legacy Shorebird DD pass requires:
     //   1. an analyze_snapshot binary whose --sdk_version matches gen_snapshot's
     //      --version, and
     //   2. a single non-racing ELF output path per build invocation.
@@ -438,12 +460,12 @@ class AOTSnapshotter {
     //
     // Skip DD on macOS until that work is done. Patches built without DD
     // activation will compute DD on the fly when applied, which is the
-    // pre-1.6.99 behavior — slightly worse link percentage but functional.
+    // pre-1.6.99 behavior.
     final ddPassSupported = platform != TargetPlatform.darwin;
     if (ddMaxBytes > 0 && usesLinker && ddPassSupported) {
       final int pass1Exit = await _runDdAnalysisPass(
         snapshotType: snapshotType,
-        darwinArch: darwinArch,
+        cpuArch: cpuArch,
         outputDir: outputDir,
         baseGenSnapshotArgs: genSnapshotArgs,
         mainPath: mainPath,
@@ -460,7 +482,7 @@ class AOTSnapshotter {
       final int aotLinkExit = await _prepareAotLink(
         aotLink,
         snapshotType: snapshotType,
-        darwinArch: darwinArch,
+        cpuArch: cpuArch,
         genSnapshotArgs: genSnapshotArgs,
         mainPath: mainPath,
       );
@@ -472,36 +494,89 @@ class AOTSnapshotter {
     final int genSnapshotExitCode = await _genSnapshot.run(
       snapshotType: snapshotType,
       additionalArgs: genSnapshotArgs,
-      darwinArch: darwinArch,
+      cpuArch: cpuArch,
     );
     if (genSnapshotExitCode != 0) {
       _logger.printError('Dart snapshot generator failed with exit code $genSnapshotExitCode');
       return genSnapshotExitCode;
     }
 
-    // On iOS and macOS, we use Xcode to compile the snapshot into a dynamic library that the
-    // end-developer can link into their app.
     if (targetingApplePlatform) {
-      return _buildFramework(
-        appleArch: darwinArch!,
-        isIOS: platform == TargetPlatform.ios,
-        sdkRoot: sdkRoot,
-        assemblyPath: assembly,
-        outputPath: outputDir.path,
-        quiet: quiet,
-        stripAfterBuild: stripAfterBuild,
-        extractAppleDebugSymbols: extractAppleDebugSymbols,
-        splitDebugInfoSymbols: shouldSplitDebugInfo
-            ? _fileSystem.path.join(splitDebugInfo!, debugFilename)
-            : null,
-      );
-    } else {
-      return 0;
+      if (extractAppleDebugSymbols) {
+        final Xcode? xcode = _xcode;
+        if (xcode == null) {
+          throw StateError('Xcode must be provided when targeting Apple platforms.');
+        }
+        final RunResult dsymResult = await xcode.dsymutil(<String>[
+          '-o',
+          '$frameworkPath.dSYM',
+          aotSharedLibrary,
+        ]);
+        if (dsymResult.exitCode != 0) {
+          _logger.printError(
+            'Failed to generate dSYM - dsymutil terminated with exit code ${dsymResult.exitCode}',
+          );
+          return dsymResult.exitCode;
+        }
+
+        // dsymutil derives the dSYM from the linked binary, so its UUID equals
+        // App.framework's by construction.
+        if (shouldSplitDebugInfo) {
+          final File dwarf = _fileSystem.file(
+            _fileSystem.path.join('$frameworkPath.dSYM', 'Contents', 'Resources', 'DWARF', 'App'),
+          );
+          if (!dwarf.existsSync()) {
+            _logger.printError('dsymutil reported success but wrote no DWARF at ${dwarf.path}');
+            return 1;
+          }
+          dwarf.copySync(_fileSystem.path.join(splitDebugInfo!, debugFilename));
+        }
+
+        if (stripAfterBuild) {
+          // See https://www.unix.com/man-page/osx/1/strip/ for arguments
+          final RunResult stripResult = await xcode.strip(<String>[
+            '-x',
+            aotSharedLibrary,
+            '-o',
+            aotSharedLibrary,
+          ]);
+          if (stripResult.exitCode != 0) {
+            _logger.printError(
+              'Failed to strip debugging symbols from the generated AOT snapshot - strip terminated with exit code ${stripResult.exitCode}',
+            );
+            return stripResult.exitCode;
+          }
+        }
+      } else {
+        assert(!stripAfterBuild);
+        if (shouldSplitDebugInfo) {
+          _logger.printError(
+            'Cannot split debug info for ${cpuArch!.darwinArchName}: debug symbols are only '
+            'extracted for profile and release builds.',
+          );
+          return 1;
+        }
+      }
     }
+    return 0;
   }
 
+  // Shorebird analyzes ELF snapshots separately from the final Apple framework.
+  // Passing Mach-O output paths to those invocations can overwrite the framework.
+  List<String> _sharedSnapshotArgs(List<String> args, String mainPath) => args
+      .where(
+        (String arg) =>
+            arg != mainPath &&
+            !arg.startsWith('--snapshot_kind=') &&
+            !arg.startsWith('--macho=') &&
+            !arg.startsWith('--macho-') &&
+            !arg.startsWith('--assembly=') &&
+            !arg.startsWith('--elf='),
+      )
+      .toList();
+
   /// Runs the extra passes of the linked AOT profile and adds its flags to
-  /// [genSnapshotArgs], which then drives the ordinary assembly build.
+  /// [genSnapshotArgs], which then drives the final Mach-O build.
   ///
   /// Release: an optional DD selection pass, then the final build writes the
   /// sidecar (`--print_link_info_to`, which does not change the output bytes).
@@ -509,7 +584,7 @@ class AOTSnapshotter {
   /// Patch: pass 1 compiles against the release sidecar and writes its own
   /// sidecar, `ios_linker pool-hints` turns the two into constraints, and pass
   /// 2 compiles against those constraints. Pass 2 is an ELF because the linker
-  /// reads the patch as gen_snapshot's ELF; the assembly build that follows
+  /// reads the patch as gen_snapshot's ELF; the Mach-O build that follows
   /// uses the same constraints so the App.framework matches it. The ELF and
   /// its sidecar stay next to the output directory, not in App.framework.
   ///
@@ -517,18 +592,12 @@ class AOTSnapshotter {
   Future<int> _prepareAotLink(
     ShorebirdAotLink aotLink, {
     required SnapshotType snapshotType,
-    required DarwinArch? darwinArch,
+    required CpuArch? cpuArch,
     required List<String> genSnapshotArgs,
     required String mainPath,
   }) async {
     String side(String name) => _fileSystem.path.join(aotLink.sidecarDirectory, name);
-    // Everything except the snapshot kind/output and the kernel is shared.
-    final List<String> common = genSnapshotArgs
-        .where(
-          (String a) =>
-              a != mainPath && !a.startsWith('--snapshot_kind=') && !a.startsWith('--assembly='),
-        )
-        .toList();
+    final List<String> common = _sharedSnapshotArgs(genSnapshotArgs, mainPath);
     List<String> elfArgs(String elf, List<String> extra) => <String>[
       ...common,
       '--snapshot_kind=app-aot-elf',
@@ -588,7 +657,7 @@ class AOTSnapshotter {
         final int analysisExit = await _genSnapshot.run(
           snapshotType: snapshotType,
           additionalArgs: elfArgs(elf, <String>['--print_link_info_to=$sidecar']),
-          darwinArch: darwinArch,
+          cpuArch: cpuArch,
         );
         if (analysisExit != 0) {
           _logger.printError('DD analysis build failed with exit code $analysisExit');
@@ -637,7 +706,7 @@ class AOTSnapshotter {
         '--print_link_info_to=$pass1Sidecar',
         ...ddArgs,
       ]),
-      darwinArch: darwinArch,
+      cpuArch: cpuArch,
     );
     if (pass1Exit != 0) {
       _logger.printError('Linked AOT patch pass 1 failed with exit code $pass1Exit');
@@ -663,7 +732,7 @@ class AOTSnapshotter {
         '--print_link_info_to=${side(kShorebirdAotLinkPatchSidecar)}',
         ...ddArgs,
       ]),
-      darwinArch: darwinArch,
+      cpuArch: cpuArch,
     );
     if (pass2Exit != 0) {
       _logger.printError('Linked AOT patch pass 2 failed with exit code $pass2Exit');
@@ -704,7 +773,7 @@ class AOTSnapshotter {
   /// Returns the gen_snapshot pass-1 exit code (0 on success).
   Future<int> _runDdAnalysisPass({
     required SnapshotType snapshotType,
-    required DarwinArch? darwinArch,
+    required CpuArch? cpuArch,
     required Directory outputDir,
     required List<String> baseGenSnapshotArgs,
     required String mainPath,
@@ -723,13 +792,7 @@ class AOTSnapshotter {
     // Pass 1: build ELF for analysis + DD identity. Strip the existing snapshot
     // kind/output args from the base set; mainPath must remain at the end.
     final elfArgs = <String>[
-      ...baseGenSnapshotArgs.where(
-        (String a) =>
-            a != mainPath &&
-            !a.startsWith('--snapshot_kind=') &&
-            !a.startsWith('--assembly=') &&
-            !a.startsWith('--elf='),
-      ),
+      ..._sharedSnapshotArgs(baseGenSnapshotArgs, mainPath),
       '--snapshot_kind=app-aot-elf',
       '--elf=$elfForAnalysis',
       '--print_dd_function_identity_to=$ddIdentityPath',
@@ -738,17 +801,14 @@ class AOTSnapshotter {
     final int pass1Exit = await _genSnapshot.run(
       snapshotType: snapshotType,
       additionalArgs: elfArgs,
-      darwinArch: darwinArch,
+      cpuArch: cpuArch,
     );
     if (pass1Exit != 0) {
       _logger.printError('DD pass 1 (ELF for analysis) failed with exit code $pass1Exit');
       return pass1Exit;
     }
 
-    final String? analyzeSnapshotPath = _genSnapshot.getAnalyzeSnapshotPath(
-      snapshotType,
-      darwinArch,
-    );
+    final String? analyzeSnapshotPath = _genSnapshot.getAnalyzeSnapshotPath(snapshotType, cpuArch);
     if (analyzeSnapshotPath == null) {
       _logger.printError(
         'DD pass: could not find an analyze_snapshot binary whose --sdk_version '
@@ -819,131 +879,6 @@ class AOTSnapshotter {
     return 0;
   }
 
-  /// Builds an iOS or macOS framework at [outputPath]/App.framework from the assembly
-  /// source at [assemblyPath].
-  Future<int> _buildFramework({
-    required DarwinArch appleArch,
-    required bool isIOS,
-    String? sdkRoot,
-    required String assemblyPath,
-    required String outputPath,
-    required bool quiet,
-    required bool stripAfterBuild,
-    required bool extractAppleDebugSymbols,
-    required String? splitDebugInfoSymbols,
-  }) async {
-    final String targetArch = appleArch.name;
-    if (!quiet) {
-      _logger.printStatus('Building App.framework for $targetArch...');
-    }
-
-    final commonBuildOptions = <String>[
-      '-arch',
-      targetArch,
-      if (isIOS)
-        // When the minimum version is updated, remember to update
-        // template MinimumOSVersion.
-        // https://github.com/flutter/flutter/pull/62902
-        '-miphoneos-version-min=${FlutterDarwinPlatform.ios.deploymentTarget()}',
-      if (sdkRoot != null) ...<String>['-isysroot', sdkRoot],
-    ];
-
-    final String assemblyO = _fileSystem.path.join(outputPath, 'snapshot_assembly.o');
-
-    final RunResult compileResult = await _xcode.cc(<String>[
-      ...commonBuildOptions,
-      '-c',
-      assemblyPath,
-      '-o',
-      assemblyO,
-    ]);
-    if (compileResult.exitCode != 0) {
-      _logger.printError(
-        'Failed to compile AOT snapshot. Compiler terminated with exit code ${compileResult.exitCode}',
-      );
-      return compileResult.exitCode;
-    }
-
-    final String frameworkDir = _fileSystem.path.join(outputPath, 'App.framework');
-    _fileSystem.directory(frameworkDir).createSync(recursive: true);
-    final String appLib = _fileSystem.path.join(frameworkDir, 'App');
-    final linkArgs = <String>[
-      ...commonBuildOptions,
-      '-dynamiclib',
-      '-Xlinker',
-      '-rpath',
-      '-Xlinker',
-      '@executable_path/Frameworks',
-      '-Xlinker',
-      '-rpath',
-      '-Xlinker',
-      '@loader_path/Frameworks',
-      '-fapplication-extension',
-      '-install_name',
-      '@rpath/App.framework/App',
-      '-o',
-      appLib,
-      assemblyO,
-    ];
-
-    final RunResult linkResult = await _xcode.clang(linkArgs);
-    if (linkResult.exitCode != 0) {
-      _logger.printError(
-        'Failed to link AOT snapshot. Linker terminated with exit code ${linkResult.exitCode}',
-      );
-      return linkResult.exitCode;
-    }
-
-    if (extractAppleDebugSymbols) {
-      final RunResult dsymResult = await _xcode.dsymutil(<String>[
-        '-o',
-        '$frameworkDir.dSYM',
-        appLib,
-      ]);
-      if (dsymResult.exitCode != 0) {
-        _logger.printError(
-          'Failed to generate dSYM - dsymutil terminated with exit code ${dsymResult.exitCode}',
-        );
-        return dsymResult.exitCode;
-      }
-
-      // dsymutil derives the dSYM from the linked binary, so its UUID equals
-      // App.framework's by construction.
-      if (splitDebugInfoSymbols != null) {
-        final File dwarf = _fileSystem.file(
-          _fileSystem.path.join('$frameworkDir.dSYM', 'Contents', 'Resources', 'DWARF', 'App'),
-        );
-        if (!dwarf.existsSync()) {
-          _logger.printError('dsymutil reported success but wrote no DWARF at ${dwarf.path}');
-          return 1;
-        }
-        dwarf.copySync(splitDebugInfoSymbols);
-      }
-
-      if (stripAfterBuild) {
-        // See https://www.unix.com/man-page/osx/1/strip/ for arguments
-        final RunResult stripResult = await _xcode.strip(<String>['-x', appLib, '-o', appLib]);
-        if (stripResult.exitCode != 0) {
-          _logger.printError(
-            'Failed to strip debugging symbols from the generated AOT snapshot - strip terminated with exit code ${stripResult.exitCode}',
-          );
-          return stripResult.exitCode;
-        }
-      }
-    } else {
-      assert(!stripAfterBuild);
-      if (splitDebugInfoSymbols != null) {
-        _logger.printError(
-          'Cannot split debug info for $targetArch: debug symbols are only '
-          'extracted for profile and release builds.',
-        );
-        return 1;
-      }
-    }
-
-    return 0;
-  }
-
   bool _isValidAotPlatform(TargetPlatform platform, BuildMode buildMode) {
     if (buildMode == BuildMode.debug) {
       return false;
@@ -956,6 +891,7 @@ class AOTSnapshotter {
       TargetPlatform.darwin,
       TargetPlatform.linux_x64,
       TargetPlatform.linux_arm64,
+      TargetPlatform.linux_riscv64,
       TargetPlatform.windows_x64,
       TargetPlatform.windows_arm64,
     ].contains(platform);

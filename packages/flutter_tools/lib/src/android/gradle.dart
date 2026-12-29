@@ -28,18 +28,23 @@ import '../base/utils.dart';
 import '../base/version.dart';
 import '../build_info.dart';
 import '../cache.dart';
+import '../context/android_context.dart';
+import '../context/tool_context.dart';
 import '../convert.dart';
 import '../flutter_manifest.dart';
 import '../globals.dart' as globals;
 import '../project.dart';
 import '../shorebird/android_build_trace_session.dart';
+import '../shorebird/android_native_build_cache_hook.dart';
+import '../shorebird/android_native_shell_swapper.dart';
+import '../shorebird/native_build_cache_session.dart';
 import '../shorebird/shorebird_artifact_origins.dart';
 import 'android_builder.dart';
 import 'android_sdk.dart';
 import 'android_studio.dart';
 import 'gradle_errors.dart';
-import 'gradle_utils.dart';
 import 'gradle_utils.dart' as gradle;
+import 'gradle_utils.dart';
 import 'java.dart';
 import 'migrations/android_studio_java_gradle_conflict_migration.dart';
 import 'migrations/cmake_android_16k_pages_migration.dart';
@@ -151,8 +156,8 @@ Iterable<String> _apkFilesFor(AndroidBuildInfo androidBuildInfo) {
   final String productFlavor = androidBuildInfo.buildInfo.lowerCasedFlavor ?? '';
   final flavorString = productFlavor.isEmpty ? '' : '-$productFlavor';
   if (androidBuildInfo.splitPerAbi) {
-    return androidBuildInfo.targetArchs.map<String>((AndroidArch arch) {
-      final String abi = arch.archName;
+    return androidBuildInfo.targetArchs.map<String>((CpuArch arch) {
+      final String abi = arch.androidArchName;
       return 'app$flavorString-$abi-$buildType.apk';
     });
   }
@@ -165,37 +170,51 @@ const kMaxRetryTime = Duration(seconds: 10);
 /// An implementation of the [AndroidBuilder] that delegates to gradle.
 class AndroidGradleBuilder implements AndroidBuilder {
   AndroidGradleBuilder({
-    required Java? java,
-    required Logger logger,
-    required ProcessManager processManager,
+    required this._analytics,
+    required this._androidStudio,
+    required this._artifacts,
     required FileSystem fileSystem,
-    required Artifacts artifacts,
-    required Analytics analytics,
-    required GradleUtils gradleUtils,
+    required this._gradleUtils,
+    required this._java,
+    required Logger logger,
     required Platform platform,
-    required AndroidStudio? androidStudio,
-    AndroidSdk? androidSdk,
-  }) : _java = java,
+    required ProcessManager processManager,
+    this._androidSdk,
+  }) : _fileSystem = fileSystem,
        _logger = logger,
-       _fileSystem = fileSystem,
-       _artifacts = artifacts,
-       _analytics = analytics,
-       _gradleUtils = gradleUtils,
-       _androidStudio = androidStudio,
-       _androidSdk = androidSdk,
+       _platform = platform,
+       _processManager = processManager,
        _fileSystemUtils = FileSystemUtils(fileSystem: fileSystem, platform: platform),
        _processUtils = ProcessUtils(logger: logger, processManager: processManager);
 
+  AndroidGradleBuilder.fromContexts({
+    required this._analytics,
+    required AndroidContext androidContext,
+    required ToolContext toolContext,
+  }) : _artifacts = toolContext.artifacts,
+       _fileSystem = toolContext.fs,
+       _gradleUtils = androidContext.gradleUtils,
+       _java = androidContext.java,
+       _logger = toolContext.logger,
+       _platform = toolContext.platform,
+       _processManager = toolContext.processManager,
+       _androidStudio = androidContext.androidStudio,
+       _androidSdk = androidContext.androidSdk,
+       _fileSystemUtils = toolContext.fileSystemUtils,
+       _processUtils = toolContext.processUtils;
+
+  final Analytics _analytics;
   final Java? _java;
   final Logger _logger;
-  final ProcessUtils _processUtils;
+  final Platform _platform;
+  final ProcessManager _processManager;
   final FileSystem _fileSystem;
   final Artifacts _artifacts;
-  final Analytics _analytics;
   final GradleUtils _gradleUtils;
-  final FileSystemUtils _fileSystemUtils;
   final AndroidStudio? _androidStudio;
   final AndroidSdk? _androidSdk;
+  final FileSystemUtils _fileSystemUtils;
+  final ProcessUtils _processUtils;
 
   String? get _verifiedMavenToolchainId {
     if (Cache.flutterRoot == null) {
@@ -206,8 +225,8 @@ class AndroidGradleBuilder implements AndroidBuilder {
   }
 
   Map<String, String>? get _gradleEnvironment => _verifiedMavenToolchainId != null
-      ? _java?.environment
-      : shorebirdGradleEnvironment(_java?.environment, globals.platform.environment);
+      ? _java?.gradleEnvironment
+      : shorebirdGradleEnvironment(_java?.gradleEnvironment, globals.platform.environment);
 
   bool get _gradleOffline =>
       _verifiedMavenToolchainId != null && globals.cache.shorebirdArtifactResolver.offlineByDefault;
@@ -523,6 +542,7 @@ To fix this, you can either:
     bool deferredComponentsEnabled = false,
     int retry = 0,
     @visibleForTesting int? maxRetries,
+    @visibleForTesting AndroidNativeShellSwapper? nativeCacheSwapper,
   }) async {
     if (!project.android.isSupportedVersion) {
       _exitWithUnsupportedProjectMessage(_logger.terminal, _analytics);
@@ -548,7 +568,14 @@ To fix this, you can either:
 
     // The default Gradle script reads the version name and number
     // from the local.properties file.
-    updateLocalProperties(project: project, buildInfo: androidBuildInfo.buildInfo);
+    updateLocalProperties(
+      project: project,
+      analytics: _analytics,
+      androidSdk: _androidSdk,
+      buildInfo: androidBuildInfo.buildInfo,
+      fileSystemUtils: _fileSystemUtils,
+      logger: _logger,
+    );
 
     final options = <String>[];
 
@@ -563,9 +590,49 @@ To fix this, you can either:
       androidBuildInfo,
       _fileSystem,
       project.android.buildDirectory,
+      projectDirectory: project.directory,
     );
 
     final BuildInfo buildInfo = androidBuildInfo.buildInfo;
+    Map<String, Object?>? nativeCacheArgs;
+    final NativeBuildCacheSession<File>? cacheSession = startAndroidNativeBuildCache(
+      project: project,
+      androidBuildInfo: androidBuildInfo,
+      target: target,
+      isBuildingBundle: isBuildingBundle,
+      outputDirectory: isBuildingBundle ? getBundleDirectory(project) : getApkDirectory(project),
+      fileSystem: _fileSystem,
+      platform: _platform,
+      processManager: _processManager,
+      logger: _logger,
+      androidSdk: _androidSdk,
+      java: _java,
+      isLocalEngine: _artifacts.localEngineInfo != null,
+      onTraceArgs: (Map<String, Object?> args) => nativeCacheArgs = args,
+      // ignore: invalid_use_of_visible_for_testing_member
+      swapper: nativeCacheSwapper,
+    );
+    final File? cachedArtifact = await cacheSession?.tryRestore();
+    if (cachedArtifact != null) {
+      if (!isBuildingBundle) {
+        cachedArtifact.parent
+            .childFile('${cachedArtifact.basename}.sha1')
+            .writeAsStringSync(calculateSha(cachedArtifact));
+      }
+      traceSession?.finish(
+        buildTarget: isBuildingBundle ? 'appbundle' : 'apk',
+        printStatus: _logger.printStatus,
+        outputArtifact: cachedArtifact,
+        nativeCacheArgs: nativeCacheArgs,
+      );
+      final appSize = ' (${getSizeAsPlatformMB(cachedArtifact.lengthSync())})';
+      _logger.printStatus(
+        '${_logger.terminal.successMark} '
+        'Built ${_fileSystem.path.relative(cachedArtifact.path)}$appSize',
+        color: TerminalColor.green,
+      );
+      return;
+    }
     final String assembleTask = isBuildingBundle
         ? getBundleTaskFor(buildInfo)
         : getAssembleTaskFor(buildInfo);
@@ -603,9 +670,17 @@ To fix this, you can either:
       );
     } else if (androidBuildInfo.targetArchs.isNotEmpty) {
       final String targetPlatforms = androidBuildInfo.targetArchs
-          .map((AndroidArch e) => e.platformName)
+          .map((CpuArch e) => e.androidPlatformName)
           .join(',');
       options.add('-Ptarget-platform=$targetPlatforms');
+    }
+    if (androidBuildInfo.releaseManifestEngineShellArgs != null) {
+      // Base64-encode the JSON string to prevent shell or Gradle argument parser
+      // from splitting or stripping double quotes and spaces across operating systems.
+      final String base64JsonArgs = base64Encode(
+        utf8.encode(jsonEncode(androidBuildInfo.releaseManifestEngineShellArgs)),
+      );
+      options.add('-Pflutter.engineShellArgs=$base64JsonArgs');
     }
     options.add('-Ptarget=$target');
     // If using v1 embedding, we want to use FlutterApplication as the base app.
@@ -691,13 +766,14 @@ To fix this, you can either:
       );
     }
 
-    traceSession?.finish(
-      buildTarget: isBuildingBundle ? 'appbundle' : 'apk',
-      printStatus: _logger.printStatus,
-    );
-
     if (isBuildingBundle) {
       final File bundleFile = findBundleFile(project, buildInfo, _logger, _analytics);
+      traceSession?.finish(
+        buildTarget: 'appbundle',
+        printStatus: _logger.printStatus,
+        outputArtifact: bundleFile,
+        nativeCacheArgs: nativeCacheArgs,
+      );
 
       if ((buildInfo.mode == BuildMode.release) &&
           !(await _isAabStrippedOfDebugSymbols(
@@ -707,6 +783,7 @@ To fix this, you can either:
           ))) {
         throwToolExit(failedToStripDebugSymbolsErrorMessage);
       }
+      cacheSession?.populate(bundleFile);
 
       final appSize = (buildInfo.mode == BuildMode.debug)
           ? '' // Don't display the size when building a debug variant.
@@ -730,6 +807,8 @@ To fix this, you can either:
     final Directory apkDirectory = getApkDirectory(project);
 
     // Generate sha1 for every generated APKs.
+    File? singleApk;
+    var apkCount = 0;
     for (final File apkFile in apkFilesPaths.map(apkDirectory.childFile)) {
       if (!apkFile.existsSync()) {
         _exitWithExpectedFileNotFound(
@@ -757,7 +836,18 @@ To fix this, you can either:
       if (buildInfo.codeSizeDirectory != null) {
         await _performCodeSizeAnalysis('apk', apkFile, androidBuildInfo);
       }
+      singleApk = apkFile;
+      apkCount++;
     }
+    if (apkCount == 1) {
+      cacheSession?.populate(singleApk);
+    }
+    traceSession?.finish(
+      buildTarget: 'apk',
+      printStatus: _logger.printStatus,
+      outputArtifact: apkCount == 1 ? singleApk : null,
+      nativeCacheArgs: nativeCacheArgs,
+    );
   }
 
   // Checks whether AGP has successfully stripped debug symbols from native libraries
@@ -769,7 +859,7 @@ To fix this, you can either:
   Future<bool> _isAabStrippedOfDebugSymbols(
     FlutterProject project,
     String aabPath,
-    Iterable<AndroidArch> targetArchs,
+    Iterable<CpuArch> targetArchs,
   ) async {
     if (_androidSdk == null) {
       _logger.printTrace(
@@ -777,13 +867,14 @@ To fix this, you can either:
       );
       return false;
     }
-    if (!_androidSdk.cmdlineToolsAvailable) {
+    final AndroidSdk androidSdk = _androidSdk;
+    if (!androidSdk.cmdlineToolsAvailable) {
       _logger.printTrace(
         'Failed to find cmdline-tools when checking final appbundle for debug symbols.',
       );
       return false;
     }
-    final String? apkAnalyzerPath = _androidSdk.getCmdlineToolsPath(apkAnalyzerBinaryName);
+    final String? apkAnalyzerPath = androidSdk.getCmdlineToolsPath(apkAnalyzerBinaryName);
     if (apkAnalyzerPath == null) {
       _logger.printTrace(
         'Failed to find apkanalyzer when checking final appbundle for debug symbols.',
@@ -821,11 +912,11 @@ To fix this, you can either:
       //
       // Upstream Flutter PR #181275 (3.44) inverted libapp.so strip
       // responsibility — Flutter stopped stripping it, AGP is expected to,
-      // and this check fails the build if `.sym/.dbg` is absent. Shorebird
-      // flows that either keep libapp.so unstripped (legacy fixtures with
-      // `keepDebugSymbols.add("**/libapp.so")`) or pre-strip via
-      // `--extra-gen-snapshot-options=--strip` (obfuscated builds) both
-      // produce AABs without `libapp.so.sym`. Returning `true` here lets the
+      // and this check fails the build if `.sym/.dbg` is absent. Apps that
+      // keep libapp.so unstripped (legacy `keepDebugSymbols.add("**/libapp.so")`)
+      // or pass `--strip` to gen_snapshot themselves (e.g.
+      // `--extra-gen-snapshot-options=--strip`) produce AABs without
+      // `libapp.so.sym`. Returning `true` here lets the
       // build succeed; the trade-off is that Play Console won't get Dart
       // crash symbols for these AABs. New apps should remove the legacy
       // `keepDebugSymbols` line to re-enable AGP-side stripping.
@@ -852,7 +943,7 @@ To fix this, you can either:
       logger: _logger,
       analytics: _analytics,
     );
-    final String archName = androidBuildInfo.targetArchs.single.archName;
+    final String archName = androidBuildInfo.targetArchs.single.androidArchName;
     final BuildInfo buildInfo = androidBuildInfo.buildInfo;
     final File aotSnapshot = _fileSystem
         .directory(buildInfo.codeSizeDirectory)
@@ -912,6 +1003,7 @@ To fix this, you can either:
       androidBuildInfo,
       _fileSystem,
       project.android.buildDirectory,
+      projectDirectory: project.directory,
     );
 
     final String flutterRoot = _fileSystem.path.absolute(Cache.flutterRoot!);
@@ -984,7 +1076,7 @@ To fix this, you can either:
       );
     } else if (androidBuildInfo.targetArchs.isNotEmpty) {
       final String targetPlatforms = androidBuildInfo.targetArchs
-          .map((AndroidArch e) => e.platformName)
+          .map((CpuArch e) => e.androidPlatformName)
           .join(',');
       command.add('-Ptarget-platform=$targetPlatforms');
     }
@@ -1285,7 +1377,25 @@ bool isAppUsingAndroidX(Directory androidDirectory) {
   if (!properties.existsSync()) {
     return false;
   }
-  return properties.readAsStringSync().contains('android.useAndroidX=true');
+  bool? usesAndroidX;
+  final androidXRegExp = RegExp(r'^android\.useAndroidX(?:\s*[=:]\s*|\s+)(\S+)');
+  for (final String rawLine in properties.readAsLinesSync()) {
+    final String line = rawLine.trimLeft();
+    if (line.isEmpty || line.startsWith('#') || line.startsWith('!')) {
+      continue;
+    }
+    final RegExpMatch? match = androidXRegExp.firstMatch(line);
+    if (match == null) {
+      continue;
+    }
+    final String value = match.group(1)!.toLowerCase();
+    if (value == 'true') {
+      usesAndroidX = true;
+    } else if (value == 'false') {
+      usesAndroidX = false;
+    }
+  }
+  return usesAndroidX ?? false;
 }
 
 /// Returns the APK files for a given [FlutterProject] and [AndroidBuildInfo].
@@ -1344,8 +1454,8 @@ Iterable<String> listApkPaths(AndroidBuildInfo androidBuildInfo) {
   ];
   if (androidBuildInfo.splitPerAbi) {
     return <String>[
-      for (final AndroidArch androidArch in androidBuildInfo.targetArchs)
-        <String>['app', androidArch.archName, ...apkPartialName].join('-'),
+      for (final CpuArch cpuArch in androidBuildInfo.targetArchs)
+        <String>['app', cpuArch.androidArchName, ...apkPartialName].join('-'),
     ];
   }
   return <String>[

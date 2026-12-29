@@ -8,9 +8,11 @@ import 'package:flutter_tools/src/artifacts.dart';
 import 'package:flutter_tools/src/base/file_system.dart';
 import 'package:flutter_tools/src/base/logger.dart';
 import 'package:flutter_tools/src/base/platform.dart';
+import 'package:flutter_tools/src/base/version.dart';
 import 'package:flutter_tools/src/build_info.dart';
 import 'package:flutter_tools/src/build_system/build_system.dart';
 import 'package:flutter_tools/src/build_system/targets/macos.dart';
+import 'package:flutter_tools/src/features.dart';
 import 'package:flutter_tools/src/ios/xcodeproj.dart';
 import 'package:flutter_tools/src/project.dart';
 import 'package:test/fake.dart';
@@ -34,6 +36,8 @@ void main() {
   late FakeCommand copyFrameworkCommand;
   late FakeCommand releaseCopyFrameworkCommand;
   late FakeCommand copyFrameworkDsymCommand;
+  late FakeCommand chmodDebugFrameworkCommand;
+  late FakeCommand chmodReleaseFrameworkCommand;
   late FakeCommand lipoInfoNonFatCommand;
   late FakeCommand lipoInfoFatCommand;
   late FakeCommand lipoVerifyX86_64Command;
@@ -84,6 +88,15 @@ void main() {
       ],
     );
 
+    chmodDebugFrameworkCommand = FakeCommand(
+      command: <String>[
+        'chmod',
+        '-R',
+        'u+w',
+        environment.outputDir.childDirectory('Artifact.flutterMacOSFramework.debug').path,
+      ],
+    );
+
     releaseCopyFrameworkCommand = FakeCommand(
       command: <String>[
         'rsync',
@@ -94,6 +107,15 @@ void main() {
         '--chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r',
         'Artifact.flutterMacOSFramework.release',
         environment.outputDir.path,
+      ],
+    );
+
+    chmodReleaseFrameworkCommand = FakeCommand(
+      command: <String>[
+        'chmod',
+        '-R',
+        'u+w',
+        environment.outputDir.childDirectory('Artifact.flutterMacOSFramework.release').path,
       ],
     );
 
@@ -223,6 +245,7 @@ void main() {
       binary.createSync(recursive: true);
       processManager.addCommands(<FakeCommand>[
         copyFrameworkCommand,
+        chmodDebugFrameworkCommand,
         lipoInfoNonFatCommand,
         lipoVerifyX86_64Command,
       ]);
@@ -272,6 +295,7 @@ void main() {
             nestedEntitlements.writeAsStringSync('somefile.bin');
           },
         ),
+        chmodDebugFrameworkCommand,
         lipoInfoNonFatCommand,
         lipoVerifyX86_64Command,
       ]);
@@ -294,6 +318,7 @@ void main() {
     'thinning fails when framework missing',
     () async {
       processManager.addCommand(copyFrameworkCommand);
+      processManager.addCommand(chmodDebugFrameworkCommand);
       await expectLater(
         const DebugUnpackMacOS().build(environment),
         throwsA(
@@ -318,6 +343,7 @@ void main() {
       binary.createSync(recursive: true);
       processManager.addCommands(<FakeCommand>[
         copyFrameworkCommand,
+        chmodDebugFrameworkCommand,
         lipoInfoFatCommand,
         FakeCommand(command: <String>['lipo', binary.path, '-verify_arch', 'arm64'], exitCode: 1),
       ]);
@@ -345,6 +371,7 @@ void main() {
     binary.createSync(recursive: true);
     processManager.addCommands(<FakeCommand>[
       copyFrameworkCommand,
+      chmodDebugFrameworkCommand,
       lipoInfoNonFatCommand,
       lipoVerifyX86_64Command,
     ]);
@@ -361,6 +388,7 @@ void main() {
     binary.createSync(recursive: true);
     processManager.addCommands(<FakeCommand>[
       copyFrameworkCommand,
+      chmodDebugFrameworkCommand,
       lipoInfoFatCommand,
       lipoVerifyX86_64Command,
       lipoExtractX86_64Command,
@@ -377,6 +405,7 @@ void main() {
       binary.createSync(recursive: true);
       processManager.addCommands(<FakeCommand>[
         releaseCopyFrameworkCommand,
+        chmodReleaseFrameworkCommand,
         lipoInfoNonFatCommand,
         lipoVerifyX86_64Command,
       ]);
@@ -398,6 +427,7 @@ void main() {
       frameworkDsym.createSync(recursive: true);
       processManager.addCommands(<FakeCommand>[
         releaseCopyFrameworkCommand,
+        chmodReleaseFrameworkCommand,
         lipoInfoNonFatCommand,
         lipoVerifyX86_64Command,
         copyFrameworkDsymCommand,
@@ -433,6 +463,7 @@ void main() {
       );
       processManager.addCommands(<FakeCommand>[
         releaseCopyFrameworkCommand,
+        chmodReleaseFrameworkCommand,
         lipoInfoFatCommand,
         lipoVerifyX86_64Command,
         lipoExtractX86_64Command,
@@ -937,6 +968,8 @@ flavors:
       environment.defines[kDarwinArchs] = 'arm64 x86_64';
       environment.defines[kBuildMode] = 'release';
 
+      environment.defines[kCodeSizeDirectory] = 'code_size';
+
       // Input dSYMs need to exist for `lipo` to combine them
       environment.buildDir
           .childFile('arm64/App.framework.dSYM/Contents/Resources/DWARF/App')
@@ -945,101 +978,35 @@ flavors:
           .childFile('x86_64/App.framework.dSYM/Contents/Resources/DWARF/App')
           .createSync(recursive: true);
 
-      // Public builds omit native linker metadata and the DD pass, so neither
-      // architecture has an extra async hop. With concurrent Future.wait, the
-      // archs reach gen_snapshot in iteration order: arm64 first
-      // (`kDarwinArchs = 'arm64 x86_64'`), x86_64 second. They then
-      // interleave at each subsequent await point in the same order.
       processManager.addCommands(<FakeCommand>[
-        // arm64 gen_snapshot runs first (iteration order).
         FakeCommand(
           command: <String>[
             'Artifact.genSnapshotArm64.TargetPlatform.darwin.release',
             '--deterministic',
-            '--snapshot_kind=app-aot-assembly',
-            '--assembly=${environment.buildDir.childFile('arm64/snapshot_assembly.S').path}',
+            '--write-v8-snapshot-profile-to=code_size/snapshot.arm64.json',
+            '--trace-precompiler-to=code_size/trace.arm64.json',
+            '--snapshot_kind=app-aot-macho-dylib',
+            '--macho=${environment.buildDir.childFile('arm64/App.framework/App').path}',
+            '--macho-object=${environment.buildDir.childFile('arm64/app.o').path}',
+            '--macho-min-os-version=12.0',
+            '--macho-rpath=@executable_path/Frameworks,@loader_path/Frameworks',
+            '--macho-install-name=@rpath/App.framework/App',
             environment.buildDir.childFile('app.dill').path,
           ],
         ),
-        // x86_64 gen_snapshot runs next.
         FakeCommand(
           command: <String>[
             'Artifact.genSnapshotX64.TargetPlatform.darwin.release',
             '--deterministic',
-            '--snapshot_kind=app-aot-assembly',
-            '--assembly=${environment.buildDir.childFile('x86_64/snapshot_assembly.S').path}',
+            '--write-v8-snapshot-profile-to=code_size/snapshot.x86_64.json',
+            '--trace-precompiler-to=code_size/trace.x86_64.json',
+            '--snapshot_kind=app-aot-macho-dylib',
+            '--macho=${environment.buildDir.childFile('x86_64/App.framework/App').path}',
+            '--macho-object=${environment.buildDir.childFile('x86_64/app.o').path}',
+            '--macho-min-os-version=12.0',
+            '--macho-rpath=@executable_path/Frameworks,@loader_path/Frameworks',
+            '--macho-install-name=@rpath/App.framework/App',
             environment.buildDir.childFile('app.dill').path,
-          ],
-        ),
-        // From here on the two builds interleave: arm64 then x86_64 at each step.
-        FakeCommand(
-          command: <String>[
-            'xcrun',
-            'cc',
-            '-arch',
-            'arm64',
-            '-c',
-            environment.buildDir.childFile('arm64/snapshot_assembly.S').path,
-            '-o',
-            environment.buildDir.childFile('arm64/snapshot_assembly.o').path,
-          ],
-        ),
-        FakeCommand(
-          command: <String>[
-            'xcrun',
-            'cc',
-            '-arch',
-            'x86_64',
-            '-c',
-            environment.buildDir.childFile('x86_64/snapshot_assembly.S').path,
-            '-o',
-            environment.buildDir.childFile('x86_64/snapshot_assembly.o').path,
-          ],
-        ),
-        FakeCommand(
-          command: <String>[
-            'xcrun',
-            'clang',
-            '-arch',
-            'arm64',
-            '-dynamiclib',
-            '-Xlinker',
-            '-rpath',
-            '-Xlinker',
-            '@executable_path/Frameworks',
-            '-Xlinker',
-            '-rpath',
-            '-Xlinker',
-            '@loader_path/Frameworks',
-            '-fapplication-extension',
-            '-install_name',
-            '@rpath/App.framework/App',
-            '-o',
-            environment.buildDir.childFile('arm64/App.framework/App').path,
-            environment.buildDir.childFile('arm64/snapshot_assembly.o').path,
-          ],
-        ),
-        FakeCommand(
-          command: <String>[
-            'xcrun',
-            'clang',
-            '-arch',
-            'x86_64',
-            '-dynamiclib',
-            '-Xlinker',
-            '-rpath',
-            '-Xlinker',
-            '@executable_path/Frameworks',
-            '-Xlinker',
-            '-rpath',
-            '-Xlinker',
-            '@loader_path/Frameworks',
-            '-fapplication-extension',
-            '-install_name',
-            '@rpath/App.framework/App',
-            '-o',
-            environment.buildDir.childFile('x86_64/App.framework/App').path,
-            environment.buildDir.childFile('x86_64/snapshot_assembly.o').path,
           ],
         ),
         FakeCommand(
@@ -1114,6 +1081,7 @@ flavors:
       ProcessManager: () => processManager,
     },
   );
+
   testUsingContext(
     'CompileMacOSFramework full profile uses the selected project and skips private supplements',
     () async {
@@ -1180,44 +1148,13 @@ flavors:
             ),
             '--deterministic',
             '--shorebird-full-replacement',
-            '--snapshot_kind=app-aot-assembly',
-            '--assembly=$output/snapshot_assembly.S',
+            '--snapshot_kind=app-aot-macho-dylib',
+            '--macho=$output/App.framework/App',
+            '--macho-object=$output/app.o',
+            '--macho-min-os-version=12.0',
+            '--macho-rpath=@executable_path/Frameworks,@loader_path/Frameworks',
+            '--macho-install-name=@rpath/App.framework/App',
             environment.buildDir.childFile('app.dill').path,
-          ],
-        ),
-        FakeCommand(
-          command: <String>[
-            'xcrun',
-            'cc',
-            '-arch',
-            'arm64',
-            '-c',
-            '$output/snapshot_assembly.S',
-            '-o',
-            '$output/snapshot_assembly.o',
-          ],
-        ),
-        FakeCommand(
-          command: <String>[
-            'xcrun',
-            'clang',
-            '-arch',
-            'arm64',
-            '-dynamiclib',
-            '-Xlinker',
-            '-rpath',
-            '-Xlinker',
-            '@executable_path/Frameworks',
-            '-Xlinker',
-            '-rpath',
-            '-Xlinker',
-            '@loader_path/Frameworks',
-            '-fapplication-extension',
-            '-install_name',
-            '@rpath/App.framework/App',
-            '-o',
-            '$output/App.framework/App',
-            '$output/snapshot_assembly.o',
           ],
           onRun: (_) {
             fileSystem.file('$output/App.framework/App').createSync(recursive: true);
@@ -1277,13 +1214,43 @@ flavors:
       ProcessManager: () => processManager,
     },
   );
+  group('FlutterMacOS output', () {
+    late MemoryFileSystem testFileSystem;
+
+    setUp(() {
+      testFileSystem = MemoryFileSystem.test();
+      testFileSystem.file('pubspec.yaml').createSync(recursive: true);
+      testFileSystem.directory('macos').createSync(recursive: true);
+      testFileSystem
+          .directory('macos/Flutter/ephemeral/Packages/.packages/FlutterFramework')
+          .createSync(recursive: true);
+    });
+    testUsingContext(
+      'included when not using SwiftPM',
+      () async {
+        const Target target = ReleaseUnpackMacOS();
+        expect(target.outputs.contains(kFlutterMacOSFrameworkBinarySource), isTrue);
+      },
+      overrides: <Type, Generator>{
+        FeatureFlags: () => TestFeatureFlags(),
+        XcodeProjectInterpreter: () => FakeXcodeProjectInterpreter(version: Version(15, 0, 0)),
+      },
+    );
+  });
 }
 
 class FakeXcodeProjectInterpreter extends Fake implements XcodeProjectInterpreter {
-  FakeXcodeProjectInterpreter({this.isInstalled = true, this.schemes = const <String>['Runner']});
+  FakeXcodeProjectInterpreter({
+    this.isInstalled = true,
+    this.version,
+    this.schemes = const <String>['Runner'],
+  });
 
   @override
   final bool isInstalled;
+
+  @override
+  final Version? version;
 
   List<String> schemes;
 

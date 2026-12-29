@@ -137,15 +137,15 @@ String _targetOS(String targetOS) {
 
 /// Rejects universal full builds, including the universal default.
 /// The caller must pass the complete requested architecture set unchanged.
-String shorebirdValidateMacOSReplacementArchitectures(List<DarwinArch> architectures) {
+String shorebirdValidateMacOSReplacementArchitectures(List<CpuArch> architectures) {
   if (architectures.length != 1 ||
-      !const <DarwinArch>{DarwinArch.arm64, DarwinArch.x86_64}.contains(architectures.single)) {
+      !const <CpuArch>{CpuArch.arm64, CpuArch.x64}.contains(architectures.single)) {
     throw const FormatException(
       'macOS full replacement requires explicit darwin-arm64 or darwin-x64; '
       'universal and implicit architecture selection are not supported',
     );
   }
-  return architectures.single == DarwinArch.x86_64 ? 'x64' : 'arm64';
+  return architectures.single == CpuArch.x64 ? 'x64' : 'arm64';
 }
 
 void _validateArchitecture(String targetOS, String targetArch) {

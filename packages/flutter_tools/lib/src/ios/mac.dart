@@ -10,6 +10,7 @@ import 'package:unified_analytics/unified_analytics.dart';
 
 import '../artifacts.dart';
 import '../base/config.dart';
+import '../base/error_handling_io.dart';
 import '../base/file_system.dart';
 import '../base/fingerprint.dart';
 import '../base/io.dart';
@@ -20,6 +21,7 @@ import '../base/utils.dart';
 import '../base/version.dart';
 import '../build_info.dart';
 import '../cache.dart';
+import '../convert.dart';
 import '../darwin/darwin.dart';
 import '../device.dart';
 import '../features.dart';
@@ -38,7 +40,10 @@ import '../migrations/xcode_script_build_phase_migration.dart';
 import '../migrations/xcode_thin_binary_build_phase_input_paths_migration.dart';
 import '../plugins.dart';
 import '../project.dart';
+import '../shorebird/apple_native_build_cache_hook.dart';
+import '../shorebird/apple_native_shell_swapper.dart';
 import '../shorebird/ios_build_trace_session.dart';
+import '../shorebird/native_build_cache_session.dart';
 import 'application_package.dart';
 import 'code_signing.dart';
 import 'migrations/host_app_info_plist_migration.dart';
@@ -75,15 +80,12 @@ For more information, please visit:
 
 class IMobileDevice {
   IMobileDevice({
-    required Artifacts artifacts,
+    required this._artifacts,
     required Cache cache,
     required ProcessManager processManager,
     required Logger logger,
-  }) : _idevicesyslogPath = artifacts.getHostArtifact(HostArtifact.idevicesyslog).path,
-       _idevicescreenshotPath = artifacts.getHostArtifact(HostArtifact.idevicescreenshot).path,
-       _dyLdLibEntry = cache.dyLdLibEntry,
-       _processUtils = ProcessUtils(logger: logger, processManager: processManager),
-       _processManager = processManager;
+  }) : _dyLdLibEntry = cache.dyLdLibEntry,
+       _processUtils = ProcessUtils(logger: logger, processManager: processManager);
 
   /// Create an [IMobileDevice] for testing.
   factory IMobileDevice.test({required ProcessManager processManager}) {
@@ -96,13 +98,11 @@ class IMobileDevice {
     );
   }
 
-  final String _idevicesyslogPath;
-  final String _idevicescreenshotPath;
+  final Artifacts _artifacts;
   final MapEntry<String, String> _dyLdLibEntry;
-  final ProcessManager _processManager;
   final ProcessUtils _processUtils;
 
-  late final bool isInstalled = _processManager.canRun(_idevicescreenshotPath);
+  String get _idevicesyslogPath => _artifacts.getHostArtifact(HostArtifact.idevicesyslog).path;
 
   /// Starts `idevicesyslog` and returns the running process.
   Future<Process> startLogger(String deviceID, bool isWirelesslyConnected) {
@@ -113,25 +113,6 @@ class IMobileDevice {
       if (isWirelesslyConnected) '--network',
     ], environment: Map<String, String>.fromEntries(<MapEntry<String, String>>[_dyLdLibEntry]));
   }
-
-  /// Captures a screenshot to the specified outputFile.
-  Future<void> takeScreenshot(
-    File outputFile,
-    String deviceID,
-    DeviceConnectionInterface interfaceType,
-  ) {
-    return _processUtils.run(
-      <String>[
-        _idevicescreenshotPath,
-        outputFile.path,
-        '--udid',
-        deviceID,
-        if (interfaceType == DeviceConnectionInterface.wireless) '--network',
-      ],
-      throwOnError: true,
-      environment: Map<String, String>.fromEntries(<MapEntry<String, String>>[_dyLdLibEntry]),
-    );
-  }
 }
 
 Future<XcodeBuildResult> buildXcodeProject({
@@ -139,7 +120,7 @@ Future<XcodeBuildResult> buildXcodeProject({
   required BuildInfo buildInfo,
   String? targetOverride,
   EnvironmentType environmentType = EnvironmentType.physical,
-  DarwinArch? activeArch,
+  CpuArch? activeArch,
   bool codesign = true,
   String? deviceID,
   bool configOnly = false,
@@ -212,6 +193,7 @@ Future<XcodeBuildResult> buildXcodeProject({
     logger: globals.logger,
     cocoapods: globals.cocoaPods,
     analytics: globals.analytics,
+    featureFlags: featureFlags,
   );
 
   await removeExtendedAttributesForProject(
@@ -398,6 +380,8 @@ Future<XcodeBuildResult> buildXcodeProject({
     shorebirdTraceFilePath: buildInfo.shorebirdTraceFilePath,
     fileSystem: globals.fs,
     buildDirectoryPath: globals.fs.path.join(getBuildDirectory(), 'ios'),
+    projectDirectory: project.directory,
+    buildInfo: buildInfo,
   );
 
   traceSession?.onBeforePodInstall();
@@ -431,16 +415,17 @@ Future<XcodeBuildResult> buildXcodeProject({
 
   final Directory? workspacePath = app.project.xcodeWorkspace;
   if (workspacePath != null) {
-    buildCommands.addAll(<String>[
-      '-workspace',
-      workspacePath.basename,
-      '-scheme',
-      scheme,
-      if (buildAction !=
-          XcodeBuildAction.archive) // dSYM files aren't copied to the archive if BUILD_DIR is set.
-        'BUILD_DIR=${globals.fs.path.absolute(buildDirectoryPath)}',
-    ]);
+    buildCommands.addAll(<String>['-workspace', workspacePath.basename]);
+  } else {
+    buildCommands.addAll(<String>['-project', app.project.xcodeProject.basename]);
   }
+  buildCommands.addAll(<String>[
+    '-scheme',
+    scheme,
+    if (buildAction !=
+        XcodeBuildAction.archive) // dSYM files aren't copied to the archive if BUILD_DIR is set.
+      'BUILD_DIR=${globals.fs.path.absolute(buildDirectoryPath)}',
+  ]);
 
   // Check if the project contains a watchOS companion app.
   final bool hasWatchCompanion = await app.project.containsWatchCompanion(
@@ -482,10 +467,10 @@ Future<XcodeBuildResult> buildXcodeProject({
     if (!hasWatchCompanion) {
       // ONLY_ACTIVE_ARCH specifies whether the product includes only code for
       // the native architecture.
-      final onlyActiveArch = activeArch == getCurrentDarwinArch();
+      final onlyActiveArch = activeArch == CpuArch.fromHostPlatform(getCurrentHostPlatform());
 
       buildCommands.add('ONLY_ACTIVE_ARCH=${onlyActiveArch ? 'YES' : 'NO'}');
-      buildCommands.add('ARCHS=${activeArch.name}');
+      buildCommands.add('ARCHS=${activeArch.darwinArchName}');
     }
   }
 
@@ -495,6 +480,56 @@ Future<XcodeBuildResult> buildXcodeProject({
       'CODE_SIGNING_REQUIRED=NO',
       'CODE_SIGNING_IDENTITY=""',
     ]);
+  }
+
+  Map<String, Object?>? nativeCacheArgs;
+  final NativeBuildCacheSession<Directory>? nativeCacheSession = startAppleNativeBuildCache(
+    target: buildAction == XcodeBuildAction.archive
+        ? AppleNativeShellTarget.ipa
+        : AppleNativeShellTarget.ios,
+    projectDirectory: project.directory,
+    buildInfo: buildInfo,
+    targetFile: targetOverride ?? globals.fs.path.join('lib', 'main.dart'),
+    outputDir: resolveIosNativeCacheOutputDir(
+      isArchive: buildAction == XcodeBuildAction.archive,
+      archiveBundleOutputPath: app.archiveBundleOutputPath,
+      buildSettings: buildSettings,
+      configuration: configuration,
+      hasWatchCompanion: hasWatchCompanion,
+      isSimulator: environmentType == EnvironmentType.simulator,
+      fileSystem: globals.fs,
+    ),
+    fileSystem: globals.fs,
+    platform: globals.platform,
+    processManager: globals.processManager,
+    logger: globals.logger,
+    codesign: codesign && environmentType == EnvironmentType.physical,
+    codesignIdentity: resolveAppleCodesignIdentity(<String?>[
+      autoSigningConfigs?['CODE_SIGN_IDENTITY'],
+      buildSettings['EXPANDED_CODE_SIGN_IDENTITY'],
+      buildSettings['CODE_SIGN_IDENTITY'],
+    ]),
+    sdkRoot: buildSettings['SDKROOT'],
+    configuration: configuration,
+    archs: resolveIosNativeCacheArchs(
+      activeArch: activeArch,
+      hasWatchCompanion: hasWatchCompanion,
+      environmentType: environmentType,
+      buildSettings: buildSettings,
+      artifacts: globals.artifacts!,
+    ),
+    appBundleName: buildSettings['WRAPPER_NAME'],
+    onTraceArgs: (Map<String, Object?> args) => nativeCacheArgs = args,
+  );
+  final Directory? restoredFromCache = await nativeCacheSession?.tryRestore();
+  if (restoredFromCache != null) {
+    traceSession?.finish(
+      buildTarget: 'ios',
+      printStatus: globals.printStatus,
+      outputArtifact: restoredFromCache,
+      nativeCacheArgs: nativeCacheArgs,
+    );
+    return XcodeBuildResult(success: true, output: restoredFromCache.path);
   }
 
   Status? buildSubStatus;
@@ -512,7 +547,24 @@ Future<XcodeBuildResult> buildXcodeProject({
       globals.os.makePipe(scriptOutputPipeFile.path);
 
       Future<void> listenToScriptOutputLine() async {
-        final List<String> lines = await scriptOutputPipeFile!.readAsLines();
+        // The temporary directory may have been deleted mid-build (e.g. by
+        // fatal-signal temp cleanup), so there's nothing left to listen to.
+        if (!scriptOutputPipeFile!.existsSync()) {
+          return;
+        }
+        final List<String> lines;
+        try {
+          // Use openRead() instead of readAsLines() so ErrorHandlingFile does
+          // not convert ENOENT into a ToolExit if the pipe is deleted between
+          // existsSync() and opening the stream.
+          lines = await scriptOutputPipeFile
+              .openRead()
+              .transform(utf8AllowMalformed.decoder)
+              .transform(const LineSplitter())
+              .toList();
+        } on FileSystemException {
+          return;
+        }
         var inWarningBlock = false;
         var inNoteBlock = false;
         for (final line in lines) {
@@ -594,8 +646,15 @@ Future<XcodeBuildResult> buildXcodeProject({
 
     buildResult = await _runBuildWithRetries(buildCommands, app, resultBundleDirectory);
 
-    // Notifies listener that no more output is coming.
-    scriptOutputPipeFile?.writeAsStringSync('all done');
+    // Notifies listener that no more output is coming. The temporary directory
+    // may have been deleted mid-build (e.g. by fatal-signal temp cleanup).
+    try {
+      ErrorHandlingFileSystem.noExitOnFailure(
+        () => scriptOutputPipeFile?.writeAsStringSync('all done'),
+      );
+    } on FileSystemException {
+      // Ignore if the temporary directory or pipe was deleted mid-build.
+    }
     buildSubStatus?.stop();
     buildSubStatus = null;
     initialBuildStatus?.cancel();
@@ -618,7 +677,6 @@ Future<XcodeBuildResult> buildXcodeProject({
       resultBundleDirectory: resultBundleDirectory,
       runXcresultTool: (List<String> args) => globals.processManager.run(args),
     );
-    traceSession?.finish(buildTarget: 'ios', printStatus: globals.printStatus);
 
     if (tempDir.existsSync()) {
       // Display additional warning and error message from xcresult bundle.
@@ -644,9 +702,14 @@ Future<XcodeBuildResult> buildXcodeProject({
       }
     }
   } finally {
-    tempDir.deleteSync(recursive: true);
+    ErrorHandlingFileSystem.deleteIfExists(tempDir, recursive: true);
   }
   if (buildResult != null && buildResult.exitCode != 0) {
+    traceSession?.finish(
+      buildTarget: 'ios',
+      printStatus: globals.printStatus,
+      nativeCacheArgs: nativeCacheArgs,
+    );
     globals.printStatus('Failed to build iOS app');
     return XcodeBuildResult(
       success: false,
@@ -669,6 +732,11 @@ Future<XcodeBuildResult> buildXcodeProject({
       // The value of TARGET_BUILD_DIR is adjusted to accommodate for this effect.
       String? targetBuildDir = buildSettings['TARGET_BUILD_DIR'];
       if (targetBuildDir == null) {
+        traceSession?.finish(
+          buildTarget: 'ios',
+          printStatus: globals.printStatus,
+          nativeCacheArgs: nativeCacheArgs,
+        );
         globals.printError('Xcode build is missing expected TARGET_BUILD_DIR build setting.');
         return XcodeBuildResult(success: false);
       }
@@ -712,6 +780,13 @@ Future<XcodeBuildResult> buildXcodeProject({
         globals.printError('Archive succeeded but the expected xcarchive at $outputDir not found');
       }
     }
+    nativeCacheSession?.populate(outputDir == null ? null : globals.fs.directory(outputDir));
+    traceSession?.finish(
+      buildTarget: 'ios',
+      printStatus: globals.printStatus,
+      outputArtifact: outputDir == null ? null : globals.fs.directory(outputDir),
+      nativeCacheArgs: nativeCacheArgs,
+    );
     return XcodeBuildResult(
       success: true,
       output: outputDir,
@@ -1138,16 +1213,15 @@ _XCResultIssueHandlingResult _handleXCResultIssue({
       hasProvisioningProfileIssue: false,
       duplicateModule: duplicateModule,
     );
-  } else if (message.toLowerCase().contains('not found')) {
-    final String? missingModule = _parseMissingModule(message);
-    if (missingModule != null) {
-      return _XCResultIssueHandlingResult(
-        requiresProvisioningProfile: false,
-        hasProvisioningProfileIssue: false,
-        missingModule: missingModule,
-      );
-    }
-  } else if (message.toLowerCase().contains('has been modified since')) {
+  } else if (message.toLowerCase().contains('not found') && _parseMissingModule(message) != null) {
+    return _XCResultIssueHandlingResult(
+      requiresProvisioningProfile: false,
+      hasProvisioningProfileIssue: false,
+      missingModule: _parseMissingModule(message),
+    );
+  } else if (message.toLowerCase().contains('has been modified since') ||
+      (message.toLowerCase().contains('module map file') &&
+          message.toLowerCase().contains('not found'))) {
     return _XCResultIssueHandlingResult(
       requiresProvisioningProfile: false,
       hasProvisioningProfileIssue: false,
@@ -1324,7 +1398,7 @@ Future<bool> _handleIssues(
   } else if (modifiedPrecompiledSource) {
     logger.printError(
       '════════════════════════════════════════════════════════════════════════════════\n'
-      'A precompiled file has been changed since last built. Please run "flutter clean" to clear '
+      'A precompiled file has been changed since last built. Please run "flutter clean --include-xcode-workspace" to clear '
       'the cache.\n'
       '════════════════════════════════════════════════════════════════════════════════',
     );
@@ -1402,8 +1476,10 @@ bool _missingDevelopmentTeam(XcodeBuildExecution? xcodeBuildExecution) {
   // Make sure the user has specified one of:
   // * DEVELOPMENT_TEAM (automatic signing)
   // * PROVISIONING_PROFILE (manual signing)
+  // A build with code signing disabled (--no-codesign) needs neither.
   return xcodeBuildExecution != null &&
       xcodeBuildExecution.environmentType == EnvironmentType.physical &&
+      !xcodeBuildExecution.buildCommands.contains('CODE_SIGNING_ALLOWED=NO') &&
       !<String>[
         'DEVELOPMENT_TEAM',
         'PROVISIONING_PROFILE',
@@ -1592,7 +1668,7 @@ class _XCResultIssueHandlingResult {
   final String? missingModule;
 
   /// An issue indicates that a source file, such as a header in the Flutter framework, has
-  /// changed since last built. This requires "flutter clean" to resolve.
+  /// changed since last built. This requires "flutter clean --include-xcode-workspace" to resolve.
   final bool modifiedPrecompiledSource;
 
   final bool unableToFindArmDestination;

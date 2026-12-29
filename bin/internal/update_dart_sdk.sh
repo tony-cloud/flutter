@@ -71,8 +71,11 @@ if shorebird::dart_sdk_needs_update; then
     exit 1
   }
 
-  # `uname -m` may be running in Rosetta mode, instead query sysctl
-  if [ "$OS" = 'Darwin' ]; then
+  if [ -n "$FLUTTER_HOST_ARCH" ]; then
+    # FLUTTER_HOST_ARCH can be set to override the host architecture detection.
+    ARCH="$FLUTTER_HOST_ARCH"
+  elif [ "$OS" = 'Darwin' ]; then
+    # `uname -m` may be running in Rosetta mode, instead query sysctl
     # Allow non-zero exit so we can do control flow
     set +e
     # -n means only print value, not key
@@ -142,15 +145,11 @@ if shorebird::dart_sdk_needs_update; then
   # pinned digest, or exits with the precise reason none is usable.
   shorebird::resolve_dart_sdk "$DART_ZIP_NAME"
 
-  # if the sdk path exists, copy it to a temporary location
-  if [ -d "$DART_SDK_PATH" ]; then
-    rm -rf "$DART_SDK_PATH_OLD"
-    mv "$DART_SDK_PATH" "$DART_SDK_PATH_OLD"
-  fi
+  # Create a temporary directory for extraction to ensure atomicity
+  DART_SDK_PATH_TEMP="$FLUTTER_ROOT/bin/cache/dart-sdk.tmp"
+  rm -rf -- "$DART_SDK_PATH_TEMP"
+  mkdir -m 755 -p -- "$DART_SDK_PATH_TEMP"
 
-  # install the new sdk
-  rm -rf -- "$DART_SDK_PATH"
-  mkdir -m 755 -p -- "$DART_SDK_PATH"
   # Open Shorebird: content-addressed, so a verified archive left here (or
   # pre-seeded for offline use) is reused without network access.
   DART_SDK_ZIP="$FLUTTER_ROOT/bin/cache/${DART_SDK_PIN%% *}-$DART_ZIP_NAME"
@@ -167,21 +166,51 @@ if shorebird::dart_sdk_needs_update; then
     >&2 echo "  https://flutter.dev/community/china"
     >&2 echo
     rm -f -- "$DART_SDK_ZIP"
+    rm -rf -- "$DART_SDK_PATH_TEMP"
     exit 1
   }
-  unzip -o -q "$DART_SDK_ZIP" -d "$FLUTTER_ROOT/bin/cache" || {
+  unzip -o -q "$DART_SDK_ZIP" -d "$DART_SDK_PATH_TEMP" || {
     >&2 echo
     >&2 echo "It appears that the downloaded file is corrupt; please try again."
     >&2 echo "If this problem persists, please report the problem at:"
     >&2 echo "  https://github.com/flutter/flutter/issues/new?template=01_activation.yml"
     >&2 echo
     rm -f -- "$DART_SDK_ZIP"
+    rm -rf -- "$DART_SDK_PATH_TEMP"
     exit 1
   }
   rm -f -- "$DART_SDK_ZIP"
-  $FIND "$DART_SDK_PATH" -type d -exec chmod 755 {} +
-  $FIND "$DART_SDK_PATH" -type f $IS_USER_EXECUTABLE -exec chmod a+x,a+r {} +
+
+  if [ ! -d "$DART_SDK_PATH_TEMP/dart-sdk" ]; then
+    >&2 echo "Dart SDK extraction failed: '$DART_SDK_PATH_TEMP/dart-sdk' not found."
+    rm -rf -- "$DART_SDK_PATH_TEMP"
+    exit 1
+  fi
+
+  # The unzip might have extracted LICENSE.dart_sdk_archive.md to the temp dir
+  if [ -f "$DART_SDK_PATH_TEMP/LICENSE.dart_sdk_archive.md" ]; then
+    mv "$DART_SDK_PATH_TEMP/LICENSE.dart_sdk_archive.md" "$FLUTTER_ROOT/bin/cache/LICENSE.dart_sdk_archive.md"
+  fi
+
+  $FIND "$DART_SDK_PATH_TEMP/dart-sdk" -type d -exec chmod 755 {} +
+  $FIND "$DART_SDK_PATH_TEMP/dart-sdk" -type f $IS_USER_EXECUTABLE -exec chmod a+x,a+r {} +
+
+  # Move old SDK to a temporary location in case it is still in use (e.g. by an IDE).
+  if [ -d "$DART_SDK_PATH" ]; then
+    rm -rf "$DART_SDK_PATH_OLD"
+    mv "$DART_SDK_PATH" "$DART_SDK_PATH_OLD"
+  fi
+
+  # Move the extracted SDK to the final location
+  mv "$DART_SDK_PATH_TEMP/dart-sdk" "$DART_SDK_PATH" || {
+    >&2 echo "Failed to move Dart SDK to final destination."
+    rm -rf -- "$DART_SDK_PATH_TEMP"
+    exit 1
+  }
+  rm -rf -- "$DART_SDK_PATH_TEMP"
+
   echo "$ENGINE_VERSION" > "$ENGINE_STAMP"
+
   shorebird::record_dart_sdk_identity
 
   # delete any temporary sdk path

@@ -7,6 +7,7 @@ import 'dart:convert';
 import 'package:file/file.dart';
 import 'package:file/memory.dart';
 import 'package:file_testing/file_testing.dart';
+import 'package:flutter_tools/src/base/io.dart' show ProcessException;
 import 'package:flutter_tools/src/base/logger.dart';
 import 'package:flutter_tools/src/base/platform.dart';
 import 'package:flutter_tools/src/base/process.dart';
@@ -58,6 +59,34 @@ void main() {
     );
   });
 
+  // Shorebird checks the exact commit for a release trailer before upstream
+  // computes a prerelease, since SDK checkouts can lack release refs.
+  FakeCommand mockReleaseTrailer(
+    String gitRef, {
+    String stdout = '',
+    int exitCode = 0,
+    ProcessException? exception,
+    Map<String, String>? environment,
+  }) {
+    return FakeCommand(
+      command: [
+        'git',
+        '-c',
+        'log.showSignature=false',
+        'log',
+        '-1',
+        '--no-walk',
+        '--format=%(trailers:key=Shorebird-Flutter-Version)',
+        gitRef,
+        '--',
+      ],
+      stdout: stdout,
+      exitCode: exitCode,
+      exception: exception,
+      environment: environment,
+    );
+  }
+
   /// Mocks the series of commands used to determine the Flutter version for `master`.
   @useResult
   List<FakeCommand> mockGitTagHistory({
@@ -65,6 +94,7 @@ void main() {
     required String headRef,
     required String ancestorRef,
     required int commitsBetweenRefs,
+    FakeCommand? releaseTrailer,
   }) {
     return [
       // Shorebird release branch check (returns empty to fall through to
@@ -79,8 +109,8 @@ void main() {
           '%(refname:short)',
           'refs/remotes/origin/flutter_release/*',
         ],
-        stdout: '',
       ),
+      releaseTrailer ?? mockReleaseTrailer(headRef),
       FakeCommand(
         command: const [
           'git',
@@ -96,6 +126,80 @@ void main() {
       FakeCommand(
         command: ['git', 'rev-list', '--count', '$ancestorRef..$headRef'],
         stdout: '$commitsBetweenRefs',
+      ),
+    ];
+  }
+
+  List<FakeCommand> mockLocalGitVersionCheckCommands({
+    required String channel,
+    required String flutterUpstreamUrl,
+    required DateTime localCommitDate,
+  }) {
+    return <FakeCommand>[
+      const FakeCommand(
+        command: <String>[
+          'git',
+          '-c',
+          'log.showSignature=false',
+          'log',
+          '-n',
+          '1',
+          '--pretty=format:%H',
+        ],
+        stdout: '1234abcd',
+      ),
+      const FakeCommand(command: <String>['git', 'tag', '--points-at', '1234abcd']),
+      ...mockGitTagHistory(
+        latestTag: '',
+        headRef: '1234abcd',
+        ancestorRef: '',
+        commitsBetweenRefs: 0,
+      ),
+      FakeCommand(
+        command: const <String>['git', 'symbolic-ref', '--short', 'HEAD'],
+        stdout: channel,
+      ),
+      FakeCommand(
+        command: const <String>['git', 'rev-parse', '--abbrev-ref', '--symbolic', '@{upstream}'],
+        stdout: 'origin/$channel',
+      ),
+      FakeCommand(
+        command: const <String>['git', 'ls-remote', '--get-url', 'origin'],
+        stdout: flutterUpstreamUrl,
+      ),
+      FakeCommand(
+        command: const <String>[
+          'git',
+          '-c',
+          'log.showSignature=false',
+          'log',
+          'HEAD',
+          '-n',
+          '1',
+          '--pretty=format:%ad',
+          '--date=iso',
+        ],
+        stdout: localCommitDate.toString(),
+      ),
+    ];
+  }
+
+  List<FakeCommand> mockServerPingGitCommands({required DateTime remoteCommitDate}) {
+    return <FakeCommand>[
+      const FakeCommand(command: <String>['git', 'fetch', '--tags']),
+      FakeCommand(
+        command: const <String>[
+          'git',
+          '-c',
+          'log.showSignature=false',
+          'log',
+          '@{upstream}',
+          '-n',
+          '1',
+          '--pretty=format:%ad',
+          '--date=iso',
+        ],
+        stdout: remoteCommitDate.toString(),
       ),
     ];
   }
@@ -556,135 +660,168 @@ void main() {
         },
       );
 
-      testWithoutContext(
-        'prints nothing when Flutter installation looks out-of-date but is actually up-to-date',
-        () async {
-          final flutterVersion = FakeFlutterVersion(branch: channel);
-          final stamp = VersionCheckStamp(
-            lastTimeVersionWasChecked: _stampOutOfDate,
-            lastKnownRemoteVersion: getChannelOutOfDateVersion(),
-          );
-          cache.versionStamp = json.encode(stamp);
-
-          await VersionFreshnessValidator(
-            version: flutterVersion,
-            cache: cache,
-            clock: _testClock,
-            logger: testLogger,
-            localFrameworkCommitDate: getChannelOutOfDateVersion(),
-            latestFlutterCommitDate: getChannelOutOfDateVersion(),
-          ).run();
-
-          expect(testLogger.statusText, isEmpty);
-        },
-      );
-
       testWithoutContext('does not ping server when version stamp is up-to-date', () async {
-        final flutterVersion = FakeFlutterVersion(branch: channel);
+        const flutterUpstreamUrl = 'https://github.com/flutter/flutter.git';
         final stamp = VersionCheckStamp(
           lastTimeVersionWasChecked: _stampUpToDate,
           lastKnownRemoteVersion: getChannelUpToDateVersion(),
         );
         cache.versionStamp = json.encode(stamp);
 
-        await VersionFreshnessValidator(
-          version: flutterVersion,
-          cache: cache,
-          clock: _testClock,
-          logger: testLogger,
-          localFrameworkCommitDate: getChannelOutOfDateVersion(),
-          latestFlutterCommitDate: getChannelUpToDateVersion(),
-        ).run();
-
-        expect(testLogger.statusText, contains('A new version of Flutter is available!'));
-        expect(cache.setVersionStamp, true);
-      });
-
-      testWithoutContext('does not print warning if printed recently', () async {
-        final flutterVersion = FakeFlutterVersion(branch: channel);
-        final stamp = VersionCheckStamp(
-          lastTimeVersionWasChecked: _stampUpToDate,
-          lastKnownRemoteVersion: getChannelUpToDateVersion(),
-          lastTimeWarningWasPrinted: _testClock.now(),
+        processManager.addCommands(
+          mockLocalGitVersionCheckCommands(
+            channel: channel,
+            flutterUpstreamUrl: flutterUpstreamUrl,
+            localCommitDate: getChannelUpToDateVersion(),
+          ),
         );
-        cache.versionStamp = json.encode(stamp);
 
-        await VersionFreshnessValidator(
-          version: flutterVersion,
-          cache: cache,
+        final flutterVersion = FlutterVersion(
           clock: _testClock,
+          fs: fs,
+          flutterRoot: flutterRoot,
+          git: git,
+          platform: FakePlatform(),
           logger: testLogger,
-          localFrameworkCommitDate: getChannelOutOfDateVersion(),
-          latestFlutterCommitDate: getChannelUpToDateVersion(),
-        ).run();
+          cache: cache,
+        );
+        await flutterVersion.checkFlutterVersionFreshness();
 
         expect(testLogger.statusText, isEmpty);
+        expect(cache.setVersionStamp, false);
+        expect(processManager, hasNoRemainingExpectations);
       });
 
       testWithoutContext('pings server when version stamp is missing', () async {
-        final flutterVersion = FakeFlutterVersion(branch: channel);
-        final logger = BufferLogger.test();
-        cache.versionStamp = '{}';
+        const flutterUpstreamUrl = 'https://github.com/flutter/flutter.git';
+        cache.versionStamp = null;
 
-        await VersionFreshnessValidator(
-          version: flutterVersion,
-          cache: cache,
+        processManager.addCommands(<FakeCommand>[
+          ...mockLocalGitVersionCheckCommands(
+            channel: channel,
+            flutterUpstreamUrl: flutterUpstreamUrl,
+            localCommitDate: getChannelUpToDateVersion(),
+          ),
+          ...mockServerPingGitCommands(remoteCommitDate: getChannelUpToDateVersion()),
+        ]);
+
+        final flutterVersion = FlutterVersion(
           clock: _testClock,
-          logger: logger,
-          localFrameworkCommitDate: getChannelOutOfDateVersion(),
-          latestFlutterCommitDate: getChannelUpToDateVersion(),
-        ).run();
+          fs: fs,
+          flutterRoot: flutterRoot,
+          git: git,
+          platform: FakePlatform(),
+          logger: testLogger,
+          cache: cache,
+        );
+        await flutterVersion.checkFlutterVersionFreshness();
 
-        expect(logger.statusText, contains('A new version of Flutter is available!'));
+        expect(testLogger.statusText, isEmpty);
         expect(cache.setVersionStamp, true);
+        final VersionCheckStamp savedStamp = await VersionCheckStamp.load(cache, testLogger);
+        expect(savedStamp.lastTimeVersionWasChecked, _testClock.now());
+        expect(savedStamp.lastKnownRemoteVersion, getChannelUpToDateVersion());
+        expect(processManager, hasNoRemainingExpectations);
       });
 
       testWithoutContext('pings server when version stamp is out-of-date', () async {
-        final flutterVersion = FakeFlutterVersion(branch: channel);
+        const flutterUpstreamUrl = 'https://github.com/flutter/flutter.git';
         final stamp = VersionCheckStamp(
           lastTimeVersionWasChecked: _stampOutOfDate,
-          lastKnownRemoteVersion: _testClock.ago(const Duration(days: 2)),
+          lastKnownRemoteVersion: getChannelOutOfDateVersion(),
         );
         cache.versionStamp = json.encode(stamp);
 
-        await VersionFreshnessValidator(
-          version: flutterVersion,
-          cache: cache,
-          clock: _testClock,
-          logger: testLogger,
-          localFrameworkCommitDate: getChannelOutOfDateVersion(),
-          latestFlutterCommitDate: getChannelUpToDateVersion(),
-        ).run();
+        processManager.addCommands(<FakeCommand>[
+          ...mockLocalGitVersionCheckCommands(
+            channel: channel,
+            flutterUpstreamUrl: flutterUpstreamUrl,
+            localCommitDate: getChannelUpToDateVersion(),
+          ),
+          ...mockServerPingGitCommands(remoteCommitDate: getChannelUpToDateVersion()),
+        ]);
 
-        expect(testLogger.statusText, contains('A new version of Flutter is available!'));
+        final flutterVersion = FlutterVersion(
+          clock: _testClock,
+          fs: fs,
+          flutterRoot: flutterRoot,
+          git: git,
+          platform: FakePlatform(),
+          logger: testLogger,
+          cache: cache,
+        );
+        await flutterVersion.checkFlutterVersionFreshness();
+
+        expect(testLogger.statusText, isEmpty);
+        expect(cache.setVersionStamp, true);
+        final VersionCheckStamp savedStamp = await VersionCheckStamp.load(cache, testLogger);
+        expect(savedStamp.lastTimeVersionWasChecked, _testClock.now());
+        expect(savedStamp.lastKnownRemoteVersion, getChannelUpToDateVersion());
+        expect(processManager, hasNoRemainingExpectations);
       });
 
-      testWithoutContext(
-        'does not print warning when unable to connect to server if not out of date',
-        () async {
-          final flutterVersion = FakeFlutterVersion(branch: channel);
-          cache.versionStamp = '{}';
+      testWithoutContext('records check timestamp when pinging server fails', () async {
+        const flutterUpstreamUrl = 'https://github.com/flutter/flutter.git';
+        cache.versionStamp = null;
 
-          await VersionFreshnessValidator(
-            version: flutterVersion,
-            cache: cache,
-            clock: _testClock,
-            logger: testLogger,
-            localFrameworkCommitDate: getChannelUpToDateVersion(),
-            // latestFlutterCommitDate defaults to null because we failed to get remote version
-          ).run();
+        processManager.addCommands(<FakeCommand>[
+          ...mockLocalGitVersionCheckCommands(
+            channel: channel,
+            flutterUpstreamUrl: flutterUpstreamUrl,
+            localCommitDate: getChannelUpToDateVersion(),
+          ),
+          const FakeCommand(command: <String>['git', 'fetch', '--tags'], exitCode: 1),
+        ]);
 
-          expect(testLogger.statusText, isEmpty);
-        },
-      );
+        final flutterVersion = FlutterVersion(
+          clock: _testClock,
+          fs: fs,
+          flutterRoot: flutterRoot,
+          git: git,
+          platform: FakePlatform(),
+          logger: testLogger,
+          cache: cache,
+        );
+        await flutterVersion.checkFlutterVersionFreshness();
 
-      testWithoutContext(
-        'prints warning when unable to connect to server if really out of date',
-        () async {
+        expect(testLogger.statusText, isEmpty);
+        expect(cache.setVersionStamp, true);
+        final VersionCheckStamp savedStamp = await VersionCheckStamp.load(cache, testLogger);
+        expect(savedStamp.lastTimeVersionWasChecked, _testClock.now());
+        expect(savedStamp.lastKnownRemoteVersion, isNull);
+        expect(processManager, hasNoRemainingExpectations);
+      });
+
+      group('$VersionFreshnessValidator for $channel', () {
+        testWithoutContext(
+          'prints nothing when Flutter installation looks out-of-date but is actually up-to-date',
+          () async {
+            final flutterVersion = FakeFlutterVersion(branch: channel);
+            final stamp = VersionCheckStamp(
+              lastTimeVersionWasChecked: _stampOutOfDate,
+              lastKnownRemoteVersion: getChannelOutOfDateVersion(),
+            );
+            cache.versionStamp = json.encode(stamp);
+
+            await VersionFreshnessValidator(
+              version: flutterVersion,
+              cache: cache,
+              clock: _testClock,
+              logger: testLogger,
+              localFrameworkCommitDate: getChannelOutOfDateVersion(),
+              latestFlutterCommitDate: getChannelOutOfDateVersion(),
+            ).run();
+
+            expect(testLogger.statusText, isEmpty);
+          },
+        );
+
+        testWithoutContext('does not print warning if printed recently', () async {
           final flutterVersion = FakeFlutterVersion(branch: channel);
           final stamp = VersionCheckStamp(
-            lastTimeVersionWasChecked: _stampOutOfDate,
-            lastKnownRemoteVersion: _testClock.ago(const Duration(days: 2)),
+            lastTimeVersionWasChecked: _stampUpToDate,
+            lastKnownRemoteVersion: getChannelUpToDateVersion(),
+            lastTimeWarningWasPrinted: _testClock.now(),
           );
           cache.versionStamp = json.encode(stamp);
 
@@ -694,16 +831,84 @@ void main() {
             clock: _testClock,
             logger: testLogger,
             localFrameworkCommitDate: getChannelOutOfDateVersion(),
-            // latestFlutterCommitDate defaults to null because we failed to get remote version
+            latestFlutterCommitDate: getChannelUpToDateVersion(),
           ).run();
 
-          final Duration frameworkAge = _testClock.now().difference(getChannelOutOfDateVersion());
-          expect(
-            testLogger.statusText,
-            contains('WARNING: your installation of Flutter is ${frameworkAge.inDays} days old.'),
-          );
-        },
-      );
+          expect(testLogger.statusText, isEmpty);
+        });
+
+        testWithoutContext(
+          'prints new version available warning and updates warning timestamp in stamp',
+          () async {
+            final flutterVersion = FakeFlutterVersion(branch: channel);
+            final stamp = VersionCheckStamp(
+              lastTimeVersionWasChecked: _stampUpToDate,
+              lastKnownRemoteVersion: getChannelUpToDateVersion(),
+            );
+            cache.versionStamp = json.encode(stamp);
+
+            await VersionFreshnessValidator(
+              version: flutterVersion,
+              cache: cache,
+              clock: _testClock,
+              logger: testLogger,
+              localFrameworkCommitDate: getChannelOutOfDateVersion(),
+              latestFlutterCommitDate: getChannelUpToDateVersion(),
+            ).run();
+
+            expect(testLogger.statusText, contains('A new version of Flutter is available!'));
+            expect(cache.setVersionStamp, true);
+            final VersionCheckStamp savedStamp = await VersionCheckStamp.load(cache, testLogger);
+            expect(savedStamp.lastTimeWarningWasPrinted, _testClock.now());
+          },
+        );
+
+        testWithoutContext(
+          'does not print warning when unable to connect to server if not out of date',
+          () async {
+            final flutterVersion = FakeFlutterVersion(branch: channel);
+            cache.versionStamp = '{}';
+
+            await VersionFreshnessValidator(
+              version: flutterVersion,
+              cache: cache,
+              clock: _testClock,
+              logger: testLogger,
+              localFrameworkCommitDate: getChannelUpToDateVersion(),
+              // latestFlutterCommitDate defaults to null because we failed to get remote version
+            ).run();
+
+            expect(testLogger.statusText, isEmpty);
+          },
+        );
+
+        testWithoutContext(
+          'prints warning when unable to connect to server if really out of date',
+          () async {
+            final flutterVersion = FakeFlutterVersion(branch: channel);
+            final stamp = VersionCheckStamp(
+              lastTimeVersionWasChecked: _stampOutOfDate,
+              lastKnownRemoteVersion: _testClock.ago(const Duration(days: 2)),
+            );
+            cache.versionStamp = json.encode(stamp);
+
+            await VersionFreshnessValidator(
+              version: flutterVersion,
+              cache: cache,
+              clock: _testClock,
+              logger: testLogger,
+              localFrameworkCommitDate: getChannelOutOfDateVersion(),
+              // latestFlutterCommitDate defaults to null because we failed to get remote version
+            ).run();
+
+            final Duration frameworkAge = _testClock.now().difference(getChannelOutOfDateVersion());
+            expect(
+              testLogger.statusText,
+              contains('WARNING: your installation of Flutter is ${frameworkAge.inDays} days old.'),
+            );
+          },
+        );
+      });
 
       group('$VersionCheckStamp for $channel', () {
         void expectDefault(VersionCheckStamp stamp) {
@@ -1629,6 +1834,70 @@ void main() {
     expect(processManager, hasNoRemainingExpectations);
   });
 
+  // Shorebird release commits without refs would otherwise report a prerelease.
+  testUsingContext('determine uses the release trailer on the requested revision', () {
+    const revision = 'abcd1234';
+    processManager.addCommands([
+      const FakeCommand(command: ['git', 'tag', '--points-at', revision]),
+      const FakeCommand(
+        command: [
+          'git',
+          'for-each-ref',
+          '--contains',
+          revision,
+          '--format',
+          '%(refname:short)',
+          'refs/remotes/origin/flutter_release/*',
+        ],
+      ),
+      mockReleaseTrailer(revision, stdout: 'Shorebird-Flutter-Version: 3.50.4\n\n'),
+    ]);
+
+    final GitTagVersion version = GitTagVersion.determine(
+      FakePlatform(),
+      git: git,
+      gitRef: revision,
+      workingDirectory: '.',
+    );
+    expect(version.frameworkVersionFor(revision), '3.50.4');
+    expect(processManager, hasNoRemainingExpectations);
+  });
+
+  const marker = 'Shorebird-Flutter-Version: 3.50.4';
+  for (final (String reason, FakeCommand lookup) in [
+    ('missing', mockReleaseTrailer('HEAD')),
+    ('malformed', mockReleaseTrailer('HEAD', stdout: '$marker-rc1')),
+    ('noncanonical', mockReleaseTrailer('HEAD', stdout: 'Shorebird-Flutter-Version: 3.050.4')),
+    ('duplicate', mockReleaseTrailer('HEAD', stdout: '$marker\n$marker')),
+    ('empty duplicate', mockReleaseTrailer('HEAD', stdout: '$marker\nShorebird-Flutter-Version: ')),
+    ('failed lookup', mockReleaseTrailer('HEAD', stdout: marker, exitCode: 1)),
+    (
+      'process error',
+      mockReleaseTrailer('HEAD', exception: const ProcessException('git', ['log'])),
+    ),
+  ]) {
+    testUsingContext('determine falls back when checking a Shorebird trailer ($reason)', () {
+      processManager.addCommands([
+        const FakeCommand(command: ['git', 'tag', '--points-at', 'HEAD']),
+        ...mockGitTagHistory(
+          latestTag: '3.50.4',
+          headRef: 'HEAD',
+          ancestorRef: 'abcd1234',
+          commitsBetweenRefs: 1,
+          releaseTrailer: lookup,
+        ),
+      ]);
+
+      final GitTagVersion version = GitTagVersion.determine(
+        FakePlatform(),
+        git: git,
+        workingDirectory: '.',
+      );
+      expect(version.frameworkVersionFor('abcd5678'), '3.50.5-0.0.pre-1');
+      expect(processManager, hasNoRemainingExpectations);
+    });
+  }
+
   testUsingContext('determine skips non-stable shorebird flutter_release branches', () {
     const headRevision = 'abcd1234';
     processManager.addCommands(<FakeCommand>[
@@ -1649,6 +1918,7 @@ void main() {
         ],
         stdout: 'origin/flutter_release/3.41.4-rc2',
       ),
+      mockReleaseTrailer('HEAD'),
       // Falls through to tag-based fallback.
       const FakeCommand(
         command: <String>[
@@ -1681,6 +1951,60 @@ void main() {
     expect(gitTagVersion.frameworkVersionFor(headRevision), '3.41.5-0.0.pre-48');
     expect(processManager, hasNoRemainingExpectations);
   });
+
+  testUsingContext('parse keeps a shorebird side version from flutter.version.json', () {
+    final GitTagVersion version = GitTagVersion.parse('3.47.9-sb.1');
+    expect(version.frameworkVersionFor('abcd1234'), '3.47.9-sb.1');
+    expect(version.x, 3);
+    expect(version.y, 47);
+    expect(version.z, 9);
+  });
+
+  for (final (String why, String branches, String expected) in <(String, String, String)>[
+    ('only the side branch holds HEAD', 'origin/flutter_release/3.47.9-sb.12', '3.47.9-sb.12'),
+    (
+      'the stable and side branches hold HEAD',
+      'origin/flutter_release/3.47.9\norigin/flutter_release/3.47.9-sb.12',
+      '3.47.9',
+    ),
+    (
+      'an rc and the side branch hold HEAD',
+      'origin/flutter_release/3.47.9-rc1\norigin/flutter_release/3.47.9-sb.1',
+      '3.47.9-sb.1',
+    ),
+  ]) {
+    testUsingContext('determine reports a shorebird side version by its name: $why', () {
+      processManager.addCommands(<FakeCommand>[
+        const FakeCommand(
+          command: <String>['git', 'tag', '--points-at', 'HEAD'],
+          // No tag at HEAD.
+        ),
+        FakeCommand(
+          command: const <String>[
+            'git',
+            'for-each-ref',
+            '--contains',
+            'HEAD',
+            '--format',
+            '%(refname:short)',
+            'refs/remotes/origin/flutter_release/*',
+          ],
+          stdout: branches,
+        ),
+      ]);
+      final platform = FakePlatform();
+
+      final GitTagVersion gitTagVersion = GitTagVersion.determine(
+        platform,
+        git: git,
+        workingDirectory: '.',
+      );
+      expect(gitTagVersion.frameworkVersionFor('abcd1234'), expected);
+      expect(gitTagVersion.x, 3);
+      expect(gitTagVersion.z, 9);
+      expect(processManager, hasNoRemainingExpectations);
+    });
+  }
 
   testUsingContext(
     'determine picks stable branch over rc branch from shorebird flutter_release',
@@ -1793,32 +2117,13 @@ void main() {
         processManager.addCommand(
           FakeCommand(command: <String>['git', 'tag', '--points-at', headRevision]),
         );
-        // determine newest tag
-        processManager.addCommand(
-          const FakeCommand(
-            command: <String>[
-              'git',
-              'for-each-ref',
-              '--sort=-v:refname',
-              '--count=1',
-              '--format=%(refname:short)',
-              'refs/tags/[0-9]*.*.*',
-            ],
-            stdout: '1.0.0',
-          ),
-        );
-
-        processManager.addCommand(
-          FakeCommand(
-            command: <String>['git', 'merge-base', headRevision, '1.0.0'],
-            stdout: 'REVISION_BASE',
-          ),
-        );
-
-        processManager.addCommand(
-          FakeCommand(
-            command: <String>['git', 'rev-list', '--count', 'REVISION_BASE..$headRevision'],
-            stdout: '10',
+        // Include Shorebird's release checks before upstream's tag lookup.
+        processManager.addCommands(
+          mockGitTagHistory(
+            latestTag: '1.0.0',
+            headRef: headRevision,
+            ancestorRef: 'REVISION_BASE',
+            commitsBetweenRefs: 10,
           ),
         );
       }
@@ -2084,6 +2389,10 @@ void main() {
             environment: <String, String>{'PATH': '/usr/bin'},
           ),
         );
+        // Shorebird's trailer lookup must also use the SDK's Git environment.
+        processManager.addCommand(
+          mockReleaseTrailer('REVISION_A', environment: const {'PATH': '/usr/bin'}),
+        );
         processManager.addCommand(
           const FakeCommand(
             command: <String>[
@@ -2125,6 +2434,94 @@ void main() {
         ),
       },
     );
+
+    testWithoutContext('sanitizeGitUrl strips credentials while preserving standard remotes', () {
+      const cases = <String, String>{
+        'https://ghp_secret@github.com/flutter/flutter.git':
+            'https://github.com/flutter/flutter.git',
+        'https://x-access-token:ghs_secret@github.com/flutter/flutter.git':
+            'https://github.com/flutter/flutter.git',
+        'https://@github.com/flutter/flutter.git': 'https://github.com/flutter/flutter.git',
+        'http://user:pass@example.com:8080/flutter/flutter.git?token=secret#frag':
+            'http://example.com:8080/flutter/flutter.git',
+        'https://github.com/flutter/flutter.git?access_token=secret#frag':
+            'https://github.com/flutter/flutter.git',
+        'https://github.com/flutter/flutter.git': 'https://github.com/flutter/flutter.git',
+        'ssh://git@github.com/flutter/flutter.git': 'ssh://git@github.com/flutter/flutter.git',
+        'ssh://git:secret@github.com/flutter/flutter.git':
+            'ssh://git@github.com/flutter/flutter.git',
+        'ssh://:secret@github.com/flutter/flutter.git': 'ssh://github.com/flutter/flutter.git',
+        'git@github.com:flutter/flutter.git': 'git@github.com:flutter/flutter.git',
+        '/local/path/to/flutter': '/local/path/to/flutter',
+        'unknown source': 'unknown source',
+      };
+
+      for (final MapEntry(:String key, :String value) in cases.entries) {
+        expect(sanitizeGitUrl(key), value, reason: 'Failed for $key');
+      }
+    });
+
+    testUsingContext('FlutterVersion sanitizes cached repositoryUrl from flutter.version.json', () {
+      final Directory cacheDir =
+          fs.directory(flutterRoot).childDirectory('bin').childDirectory('cache')
+            ..createSync(recursive: true);
+      final File versionFile = cacheDir.childFile('flutter.version.json');
+      fs.directory(flutterRoot).childDirectory('.git').createSync();
+
+      versionFile.writeAsStringSync(
+        jsonEncode(<String, String>{
+          'frameworkVersion': '1.0.0',
+          'channel': 'master',
+          'repositoryUrl': 'https://ghp_leaked_token@github.com/flutter/flutter.git',
+          'frameworkRevision': 'REVISION_A',
+          'frameworkCommitDate': '2021-01-01',
+          'engineRevision': 'abc',
+          'dartSdkVersion': '1.0.0',
+          'devToolsVersion': '1.0.0',
+          'flutterVersion': '1.0.0',
+        }),
+      );
+
+      final version = FlutterVersion(
+        cache: cache,
+        fs: fs,
+        git: git,
+        flutterRoot: flutterRoot,
+        logger: testLogger,
+        platform: FakePlatform(),
+      );
+
+      expect(version.repositoryUrl, 'https://github.com/flutter/flutter.git');
+      expect(processManager, hasNoRemainingExpectations);
+    }, overrides: <Type, Generator>{Platform: () => FakePlatform()});
+
+    testWithoutContext(
+      'VersionUpstreamValidator sanitizes FLUTTER_GIT_URL in comparisons and errors',
+      () {
+        final VersionCheckError? matchError = VersionUpstreamValidator(
+          platform: FakePlatform(
+            environment: const <String, String>{
+              'FLUTTER_GIT_URL': 'https://token@github.com/my-fork/flutter.git',
+            },
+          ),
+          version: FakeFlutterVersion(repositoryUrl: 'https://github.com/my-fork/flutter.git'),
+        ).run();
+        expect(matchError, isNull);
+
+        final VersionCheckError? mismatchError = VersionUpstreamValidator(
+          platform: FakePlatform(
+            environment: const <String, String>{
+              'FLUTTER_GIT_URL': 'https://token@github.com/other-fork/flutter.git',
+            },
+          ),
+          version: FakeFlutterVersion(repositoryUrl: 'https://github.com/my-fork/flutter.git'),
+        ).run();
+        expect(mismatchError, isNotNull);
+        expect(mismatchError!.message, isNot(contains('token')));
+        expect(mismatchError.message, contains('https://github.com/my-fork/flutter.git'));
+        expect(mismatchError.message, contains('https://github.com/other-fork/flutter.git'));
+      },
+    );
   });
 }
 
@@ -2156,6 +2553,7 @@ class FakeCache extends Fake implements Cache {
   void setStampFor(String artifactName, String version) {
     if (artifactName == VersionCheckStamp.flutterVersionCheckStampFile) {
       setVersionStamp = true;
+      versionStamp = version;
     }
   }
 }

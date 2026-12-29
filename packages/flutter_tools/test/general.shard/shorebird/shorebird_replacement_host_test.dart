@@ -230,13 +230,13 @@ aot_patch_full_replacement: true
   });
 
   testWithoutContext('macOS rejects default, universal, duplicate and empty architecture sets', () {
-    expect(shorebirdValidateMacOSReplacementArchitectures(<DarwinArch>[DarwinArch.arm64]), 'arm64');
-    expect(shorebirdValidateMacOSReplacementArchitectures(<DarwinArch>[DarwinArch.x86_64]), 'x64');
-    for (final architectures in <List<DarwinArch>>[
-      getDarwinArchsFromEnv(<String, String>{}),
-      <DarwinArch>[DarwinArch.arm64, DarwinArch.x86_64],
-      <DarwinArch>[],
-      <DarwinArch>[DarwinArch.arm64, DarwinArch.arm64],
+    expect(shorebirdValidateMacOSReplacementArchitectures(<CpuArch>[CpuArch.arm64]), 'arm64');
+    expect(shorebirdValidateMacOSReplacementArchitectures(<CpuArch>[CpuArch.x64]), 'x64');
+    for (final architectures in <List<CpuArch>>[
+      getCpuArchsFromEnv(<String, String>{}),
+      <CpuArch>[CpuArch.arm64, CpuArch.x64],
+      <CpuArch>[],
+      <CpuArch>[CpuArch.arm64, CpuArch.arm64],
     ]) {
       expect(
         () => shorebirdValidateMacOSReplacementArchitectures(architectures),

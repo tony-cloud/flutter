@@ -193,7 +193,7 @@ Map<String, String> _replacementBuildKey(Environment environment) {
   }
   final String targetOS = shorebirdTargetOS(environment.defines[kTargetPlatform])!;
   if (targetOS == 'macos') {
-    shorebirdValidateMacOSReplacementArchitectures(getDarwinArchsFromEnv(environment.defines));
+    shorebirdValidateMacOSReplacementArchitectures(getCpuArchsFromEnv(environment.defines));
   }
   final buildMode = BuildMode.fromCliName(environment.defines[kBuildMode]!);
   if (buildMode != BuildMode.release) {
@@ -209,14 +209,14 @@ Map<String, String> _replacementBuildKey(Environment environment) {
     buildMode: buildMode,
     targetOS: targetOS,
     targetArch: targetOS == 'macos'
-        ? shorebirdValidateMacOSReplacementArchitectures(getDarwinArchsFromEnv(environment.defines))
+        ? shorebirdValidateMacOSReplacementArchitectures(getCpuArchsFromEnv(environment.defines))
         : 'arm64',
   )..validate(inputs.hostAbi);
   return <String, String>{
     'shorebirdReplacementTargetOS': targetOS,
     if (targetOS == 'macos')
       'shorebirdReplacementTargetArch': shorebirdValidateMacOSReplacementArchitectures(
-        getDarwinArchsFromEnv(environment.defines),
+        getCpuArchsFromEnv(environment.defines),
       ),
     'shorebirdReplacementProfile': 'full-replacement-v1',
     ...inputs.buildKey,

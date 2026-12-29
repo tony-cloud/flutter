@@ -2,7 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-import 'dart:convert';
 import 'dart:ffi' show Abi;
 
 import 'package:file/file.dart';
@@ -22,6 +21,7 @@ import '../base/project_migrator.dart';
 import '../base/version.dart';
 import '../build_info.dart';
 import '../cache.dart';
+import '../convert.dart';
 import '../ios/xcodeproj.dart';
 import '../migrations/cocoapods_script_symlink.dart';
 import '../migrations/cocoapods_toolchain_directory_migration.dart';
@@ -102,18 +102,15 @@ class CocoaPods {
   CocoaPods({
     required FileSystem fileSystem,
     required ProcessManager processManager,
-    required XcodeProjectInterpreter xcodeProjectInterpreter,
+    required this._xcodeProjectInterpreter,
     required Logger logger,
     required Platform platform,
-    required Analytics analytics,
+    required this._analytics,
     Abi? currentAbi,
-    String? Function()? managedFlutterRoot,
+    this._managedFlutterRoot,
   }) : _fileSystem = fileSystem,
        _processManager = processManager,
-       _xcodeProjectInterpreter = xcodeProjectInterpreter,
        _logger = logger,
-       _analytics = analytics,
-       _managedFlutterRoot = managedFlutterRoot,
        _processUtils = ProcessUtils(processManager: processManager, logger: logger),
        _operatingSystemUtils = OperatingSystemUtils(
          fileSystem: fileSystem,
@@ -371,7 +368,7 @@ class CocoaPods {
       // See https://github.com/flutter/flutter/issues/10873.
       'COCOAPODS_DISABLE_STATS': 'true',
       'LANG': 'en_US.UTF-8',
-      if (managedRoot != null) 'SHOREBIRD_MANAGED_FLUTTER_ROOT': managedRoot,
+      'SHOREBIRD_MANAGED_FLUTTER_ROOT': ?managedRoot,
     };
 
     // Shorebird-specific: when a build trace is active, stream pod install

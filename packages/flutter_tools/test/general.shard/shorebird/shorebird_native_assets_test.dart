@@ -431,11 +431,15 @@ void main() {
                 '--shorebird-native-assets-target=${targetOS}_$targetArch',
                 '--verbosity=error',
                 '--native-assets=/native_assets.yaml',
+                '--recorded-uses=$build/recorded_uses.json',
                 'org-dartlang-root:///lib/main.dart',
               ],
               onRun: (List<String> command) {
                 expect(descriptor.existsSync(), isFalse);
                 if (success) {
+                  environment.buildDir
+                      .childFile(KernelSnapshot.recordedUsesFileName)
+                      .writeAsStringSync(KernelSnapshot.recordedUsesEmptyContent);
                   descriptor.writeAsStringSync('$expectedDescriptor\n');
                   if (redirected) {
                     fileSystem.file(reportedKernel).writeAsStringSync('fresh redirected kernel');

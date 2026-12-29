@@ -1,0 +1,135 @@
+name: shorebird_engine_version
+
+# Fails when bin/internal/engine.version names an engine Shorebird never
+# built. bin/flutter downloads its Dart SDK and engine artifacts from
+# download.shorebird.dev keyed by that hash, so an unbuilt pin (most often
+# upstream's value, carried in by a rebase onto a new upstream tag) turns
+# every other job in shorebird_ci red at the download, before a test runs.
+# This says so in seconds, by name, instead.
+#
+# The fix is a `chore: bump engine to <sha>` commit pinning an engine
+# _build_engine built: after the post-ship rebase of shorebird/dev, the
+# shipped flutter_release/<version>'s engine.version; otherwise the engine
+# built from this branch's tip.
+#
+# It also fails when bin/internal/shorebird_upstream_engine.json doesn't map
+# that engine, maps it to an upstream engine other than the one the engine's
+# artifacts_manifest.yaml says it was built on, or to one whose CanvasKit
+# Flutter's CDN doesn't serve. flutter_tools
+# (shorebird/shorebird_canvaskit.dart) loads CanvasKit from gstatic at the mapped upstream revision and falls back to
+# our own engine revision when the file maps another engine; gstatic has no
+# CanvasKit for ours, so a web build then renders blank. release_flutter's
+# pin writes both files in one commit; a hand engine bump must too.
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  pull_request:
+  push:
+    branches:
+      - shorebird/dev
+      - flutter_release/**
+      - flutter_release_ex/**
+
+permissions:
+  contents: read
+
+jobs:
+  engine-version:
+    name: Check Flutter engine pins
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: 📚 Git Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: |
+            DEPS
+            bin/internal/engine.version
+            bin/internal/shorebird_dart_sdk.pins
+            bin/internal/shorebird_dart_sdk.sh
+            bin/internal/shorebird_upstream_engine.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Check the fork's engine and Dart SDK lock
+        if: github.repository != 'shorebirdtech/flutter'
+        run: |
+          FLUTTER_ROOT="$PWD"
+          ENGINE_VERSION="$(< bin/internal/engine.version)"
+          source bin/internal/shorebird_dart_sdk.sh
+          shorebird::read_lock
+          if [[ ! "$ENGINE_VERSION" =~ ^[0-9a-f]{40}$ || "$LOCK_MATCHES" != 1 ]]; then
+            echo "::error file=bin/internal/shorebird_dart_sdk.pins::The SDK lock must match engine.version and the Dart SDK revision in DEPS."
+            exit 1
+          fi
+
+      - name: 🔩 Check download.shorebird.dev serves the pinned engine
+        if: github.repository == 'shorebirdtech/flutter'
+        run: |
+          file=bin/internal/engine.version
+          if [ ! -f "$file" ]; then
+            echo "::error file=$file::$file is missing, so bin/flutter would fall back to a content-aware hash Shorebird never built. Restore the pin."
+            exit 1
+          fi
+          # Read it as bin/internal/update_engine_version.sh does, so a pin
+          # with stray whitespace fails here as it would there.
+          engine="$(< "$file")"
+          if [[ ! "$engine" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error file=$file::'$engine' is not a full 40-hex engine SHA."
+            exit 1
+          fi
+          missing=0
+          # The two Dart SDKs shorebird_ci's runners download first.
+          for zip in dart-sdk-linux-x64.zip dart-sdk-darwin-arm64.zip; do
+            url="https://download.shorebird.dev/flutter_infra_release/flutter/$engine/$zip"
+            status="$(curl -sS -o /dev/null -w '%{http_code}' --head --location --retry 3 "$url")"
+            echo "$status $url"
+            if [ "$status" != 200 ]; then
+              missing=1
+            fi
+          done
+          if [ "$missing" != 0 ]; then
+            echo "::error file=bin/internal/engine.version::Engine $engine has no Shorebird artifacts on download.shorebird.dev, so bin/flutter cannot download its Dart SDK. Pin an engine _build_engine built (a 'chore: bump engine to <sha>' commit); git log -p -- bin/internal/engine.version shows the previous pins."
+            exit 1
+          fi
+
+      - name: 🎨 Check shorebird_upstream_engine.json maps the pinned engine
+        if: github.repository == 'shorebirdtech/flutter'
+        run: |
+          file=bin/internal/shorebird_upstream_engine.json
+          engine="$(< bin/internal/engine.version)"
+          fix="Write {\"engine\":\"$engine\",\"upstreamEngine\":\"<flutter_engine_revision from download.shorebird.dev/shorebird/$engine/artifacts_manifest.yaml>\"}, as release_flutter's pin does, in the same commit as engine.version."
+          if [ ! -f "$file" ]; then
+            echo "::error file=$file::$file is missing, so web builds load CanvasKit from gstatic at our engine revision, which 404s. $fix"
+            exit 1
+          fi
+          if ! mapped="$(jq -er '.engine' "$file")" || ! upstream="$(jq -er '.upstreamEngine' "$file")"; then
+            echo "::error file=$file::$file is not JSON with string engine and upstreamEngine. $fix"
+            exit 1
+          fi
+          if [ "$mapped" != "$engine" ]; then
+            echo "::error file=$file::$file maps another engine than engine.version ($engine), so web builds load CanvasKit from gstatic at our engine revision, which 404s. $fix"
+            exit 1
+          fi
+          # The engine's own manifest records the upstream engine it was built
+          # on, the same value release_flutter writes as upstreamEngine.
+          manifest="https://download.shorebird.dev/shorebird/$engine/artifacts_manifest.yaml"
+          if ! built_on="$(curl -sSf --location --retry 3 "$manifest" | sed -n 's/^flutter_engine_revision: *//p')" || [ -z "$built_on" ]; then
+            echo "::error file=$file::Could not read flutter_engine_revision from $manifest."
+            exit 1
+          fi
+          if [ "$upstream" != "$built_on" ]; then
+            echo "::error file=$file::upstreamEngine is not $built_on, the upstream engine $manifest says engine $engine is built on. $fix"
+            exit 1
+          fi
+          url="https://www.gstatic.com/flutter-canvaskit/$upstream/canvaskit.wasm"
+          status="$(curl -sS -o /dev/null -w '%{http_code}' --head --location --retry 3 "$url")"
+          echo "$status $url"
+          if [ "$status" != 200 ]; then
+            echo "::error file=$file::Flutter's CDN has no CanvasKit for upstreamEngine $upstream, so web builds would render blank. $fix"
+            exit 1
+          fi

@@ -160,6 +160,7 @@ class _BinaryPlistKeys {
   late final int _references;
   late final int _offsets;
 
+  // The following uses sync* because validation stops decoding keys at the first duplicate.
   Iterable<String> read() sync* {
     final int trailer = raw.length - 32;
     if (trailer < 8) {

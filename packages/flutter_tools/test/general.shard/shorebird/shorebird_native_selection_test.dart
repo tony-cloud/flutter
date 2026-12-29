@@ -65,7 +65,7 @@ void main() {
       testWithoutContext('$platform $arch validates ELF AOT and exact target', () {
         environment = writeNativeSelectionManifest(fs, platform: platform, arches: <String>[arch]);
         read().validateTarget(
-          getTargetPlatformForName('$platform-${arch == 'aarch64' ? 'arm64' : 'x64'}'),
+          TargetPlatform.fromName('$platform-${arch == 'aarch64' ? 'arm64' : 'x64'}'),
           <String, String>{},
         );
       });

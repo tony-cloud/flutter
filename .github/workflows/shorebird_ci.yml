@@ -14,35 +14,230 @@ on:
 env:
   FLUTTER_STORAGE_BASE_URL: https://download.shorebird.dev
 
+permissions:
+  # The engine workflows look up earlier passes, which are artifacts
+  # (shorebird/ci/engine_pass.sh); a called workflow gets no more than this.
+  actions: read
+  contents: read
+  # The changes job lists the PR's files.
+  pull-requests: read
+
 jobs:
+  # These tests build apps with the flutter tool against the prebuilt engine
+  # named in bin/internal/engine.version, so a PR that changes nothing under
+  # packages/ or bin/ (engine sources, DEPS and Dart rolls, other workflows,
+  # shorebird/ci) can't change their result. Such PRs skip them; pushes to
+  # shorebird/dev always run the Linux ones (release branches get no push
+  # run). The repo is public, so standard GitHub runners are free; the iOS
+  # job's xlarge runner and the Namespace Mac runner are billed.
+  #
+  # Mac jobs run only where a Mac is what's tested (the CI section of
+  # AGENTS.md has the table):
+  # - release PRs (head branch release/*) run every Mac test job, so a
+  #   release candidate gets the full Mac set before it ships (the iOS
+  #   engine build runs on them by the engine filter, as release PRs change
+  #   DEPS);
+  # - iOS tests (the xlarge runner, billed) gate releases, not landings:
+  #   they run on release PRs, on PRs labeled ios-tests (the author's call,
+  #   for a change an iOS build reads; label it, then "Re-run all jobs")
+  #   and on PRs too big to list (an upstream merge). Never on push;
+  # - the macOS Android smoke test runs when bin/internal/engine.version
+  #   changes (new darwin host artifacts, the Mac-only thing it covers) or
+  #   the tool code that picks host artifacts by host OS does;
+  # - the macOS leg of the tool tests runs only on release PRs: nearly all
+  #   fake the host platform, so the Linux leg covers them day to day; the
+  #   few needing a real Mac (Xcode's clang for native assets) test
+  #   upstream code we rarely change.
+  #
+  # It also decides whether a PR runs the engine jobs (engine-tests,
+  # ios-engine-build, android-engine-build): only when it touches DEPS,
+  # engine/ or their workflows. Those are the only jobs that compile the PR's
+  # engine sources; the Android and iOS tests above use the prebuilt engine.
+  # Release PRs always run engine-tests, so the release gate reads the
+  # engine unit tests on the exact commit that ships: a release that changes
+  # no DEPS or engine/ (its roll already did) would otherwise be read on a
+  # roll-branch commit nothing ran CI on. The release's own engine build
+  # covers the engine build jobs.
+  # ios-engine-build skips a PR whose engine changes are all in another
+  # platform's directory (shell/platform/{android,linux,windows,fuchsia}).
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      tests: ${{ steps.filter.outputs.tests }}
+      engine: ${{ steps.filter.outputs.engine }}
+      engine_tests: ${{ steps.filter.outputs.engine_tests }}
+      ios_tests: ${{ steps.filter.outputs.ios_tests }}
+      ios_engine: ${{ steps.filter.outputs.ios_engine }}
+      mac_android: ${{ steps.filter.outputs.mac_android }}
+      tools_os: ${{ steps.filter.outputs.tools_os }}
+    steps:
+      - id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          EVENT_LABELS: ${{ join(github.event.pull_request.labels.*.name, '\n') }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          HEAD_REF: ${{ github.head_ref }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          tests_re='^(packages/|bin/|pubspec\.(yaml|lock)$|\.github/workflows/shorebird_ci\.yml$)'
+          # Tool code that downloads or picks host artifacts by host OS: an
+          # Android build on a Mac host takes its own branch through it.
+          mac_host_re='^(bin/internal/engine\.version|packages/flutter_tools/lib/src/(artifacts|cache|flutter_cache)\.dart)$'
+          engine_re='^(DEPS$|engine/|\.github/workflows/shorebird_(engine_tests|ios_engine_build|android_engine_build)\.yml$)'
+          not_ios_engine_re='^(engine/src/flutter/shell/platform/(android|linux|windows|fuchsia)/|\.github/workflows/shorebird_(engine_tests|android_engine_build)\.yml$)'
+
+          # all: run every test job (the file list is unknown or too long).
+          # mac: run every Mac test job (a release PR).
+          all=false
+          mac=false
+          files=
+          case "$EVENT" in
+            pull_request)
+              [[ "$HEAD_REF" == release/* ]] && mac=true
+              # pulls/N/files stops at 3,000 files without saying so; a PR
+              # that big (an upstream merge) runs everything.
+              if [[ "$CHANGED_FILES" -ge 3000 ]]; then
+                all=true
+              else
+                files=$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[] | .filename, (.previous_filename // empty)')
+              fi
+              ;;
+            *)
+              # A push to shorebird/dev: the files it changed. compare lists
+              # at most 300, and a new branch has no before; run everything.
+              if [[ "$BEFORE" =~ ^0+$ ]] || ! files=$(gh api "repos/$REPO/compare/$BEFORE...$SHA" --jq '.files[] | .filename, (.previous_filename // empty)') || [[ $(wc -l <<< "$files") -ge 300 ]]; then
+                all=true
+              fi
+              ;;
+          esac
+
+          # Filtered into variables rather than piped into grep -q: under
+          # pipefail, grep -q exiting early fails the pipeline with SIGPIPE.
+          test_files=$(grep -E "$tests_re" <<< "$files" || true)
+          engine_files=$(grep -E "$engine_re" <<< "$files" || true)
+
+          # The engine jobs run on PRs only: pushes run the engine workflows
+          # by their own push triggers, and a release's engine build covers
+          # its release PR.
+          engine=false
+          ios_engine=false
+          if [[ "$EVENT" == pull_request ]]; then
+            if [[ "$all" == true ]]; then
+              engine=true
+              ios_engine=true
+            elif [[ -n "$engine_files" ]]; then
+              engine=true
+              if grep -qvE "$not_ios_engine_re" <<< "$engine_files"; then
+                ios_engine=true
+              else
+                echo "Engine changes are all in other platforms' code; skipping the iOS engine build."
+              fi
+            else
+              echo "No changes to DEPS or engine/; skipping the engine jobs."
+            fi
+          fi
+
+          tests=false
+          ios_tests=false
+          mac_android=false
+          if [[ "$all" == true || "$mac" == true || "$EVENT" == push || -n "$test_files" ]]; then
+            tests=true
+          else
+            echo "No changes under packages/ or bin/; skipping the tests."
+          fi
+          # The PR's labels as they are now, not as the event saw them, so
+          # "Re-run all jobs" after adding ios-tests picks it up; if the API
+          # call fails, the event's labels.
+          labels=
+          if [[ "$EVENT" == pull_request ]]; then
+            labels=$(gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name') ||
+              labels=$(printf '%b' "$EVENT_LABELS")
+          fi
+          if [[ "$mac" == true || ( "$EVENT" == pull_request && "$all" == true ) ]] ||
+            grep -qx ios-tests <<< "$labels"; then
+            ios_tests=true
+          else
+            echo "Not a release PR or labeled ios-tests; skipping the iOS tests."
+          fi
+          if [[ "$all" == true || "$mac" == true ]]; then
+            mac_android=true
+          else
+            if grep -qE "$mac_host_re" <<< "$files"; then
+              mac_android=true
+            else
+              echo "No change to engine.version or host-artifact code; skipping the macOS Android smoke test."
+            fi
+          fi
+          if [[ "$mac" == true ]]; then
+            tools_os='["ubuntu-latest","macos-latest"]'
+          else
+            tools_os='["ubuntu-latest"]'
+          fi
+
+          {
+            echo "tests=$tests"
+            echo "engine=$engine"
+            # See the comment above this job: release PRs always run engine-tests.
+            # mac is true exactly on release PRs.
+            if [[ "$engine" == true || "$mac" == true ]]; then
+              echo "engine_tests=true"
+            else
+              echo "engine_tests=false"
+            fi
+            echo "ios_tests=$ios_tests"
+            echo "ios_engine=$ios_engine"
+            echo "mac_android=$mac_android"
+            echo "tools_os=$tools_os"
+          } | tee -a "$GITHUB_OUTPUT"
+
   # NOTE: Windows is not included because shorebird_tests depends on
   # flutter_flavorizr which requires Xcode. Additionally, flutter_tools
   # tests on Windows would need additional setup work.
 
   flutter-tools-tests:
+    needs: changes
+    if: needs.changes.outputs.tests == 'true'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(needs.changes.outputs.tools_os) }}
 
     runs-on: ${{ matrix.os }}
 
     name: 🛠️ Flutter Tools Tests (${{ matrix.os }})
 
+    # Invoked via dev/bots/test.dart to match shorebird_release_tests.yml
+    # (--timeout=2000ms and root workspace package_config.json).
+    env:
+      SHARD: tool_tests
+      SUBSHARD: general
+      BOT: "true"
+      FLUTTER_SUPPRESS_ANALYTICS: "true"
+
     steps:
       - name: 📚 Git Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: 🎯 Setup Dart
-        uses: dart-lang/setup-dart@v1
+      - name: 🐦 Flutter (Dart SDK and engine artifacts for engine.version)
+        run: |
+          bin/flutter --version
+          echo "$GITHUB_WORKSPACE/bin" >> "$GITHUB_PATH"
 
-      - name: 🐦 Run Flutter Tools Tests
-        run: ../../bin/flutter test test/general.shard
-        working-directory: packages/flutter_tools
+      - name: 🧪 Run Flutter Tools Tests
+        run: |
+          bin/flutter pub get -C dev/bots
+          bin/cache/dart-sdk/bin/dart dev/bots/test.dart
 
   shorebird-android-tests:
+    needs: changes
+    if: needs.changes.outputs.tests == 'true'
     # Android tests run on Ubuntu (faster runners, no macOS needed)
     runs-on: ubuntu-latest
 
@@ -50,20 +245,21 @@ jobs:
 
     steps:
       - name: 📚 Git Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: 🎯 Setup Dart
-        uses: dart-lang/setup-dart@v1
+        uses: dart-lang/setup-dart@6afc89df92d6eb3834022f73cd65adc8cdfcb92d # v1.8.1
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: "zulu"
           java-version: "17"
 
       - name: 📦 Cache Gradle
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.gradle/caches
@@ -77,28 +273,30 @@ jobs:
         working-directory: packages/shorebird_tests
 
   shorebird-ios-tests:
-    # iOS tests require macOS and Xcode on a standard hosted runner.
+    needs: changes
+    if: needs.changes.outputs.ios_tests == 'true'
     runs-on: macos-latest
 
     name: 🍎 Shorebird iOS Tests
 
     steps:
       - name: 📚 Git Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: 🎯 Setup Dart
-        uses: dart-lang/setup-dart@v1
+        uses: dart-lang/setup-dart@6afc89df92d6eb3834022f73cd65adc8cdfcb92d # v1.8.1
 
       # warmUpTemplateProject builds an APK when the Gradle cache is empty.
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: "zulu"
           java-version: "17"
 
       - name: 📦 Cache Gradle
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.gradle/caches
@@ -113,28 +311,32 @@ jobs:
         working-directory: packages/shorebird_tests
 
   shorebird-macos-android-smoke-test:
-    # Quick sanity check that Android builds work on macOS too. Its own job so
-    # it runs alongside the iOS tests instead of after them.
+    needs: changes
+    if: needs.changes.outputs.mac_android == 'true'
+    # Quick sanity check that Android builds work on a macOS host too: they
+    # use the darwin gen_snapshot and host artifacts engine.version names.
+    # Its own job so it runs alongside the iOS tests instead of after them.
     runs-on: macos-latest
 
     name: 🤖 Shorebird Android Smoke Test (macOS)
 
     steps:
       - name: 📚 Git Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: 🎯 Setup Dart
-        uses: dart-lang/setup-dart@v1
+        uses: dart-lang/setup-dart@6afc89df92d6eb3834022f73cd65adc8cdfcb92d # v1.8.1
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: "zulu"
           java-version: "17"
 
       - name: 📦 Cache Gradle
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.gradle/caches
@@ -150,15 +352,128 @@ jobs:
           # Enables streaming subprocess output for debugging timeouts.
           VERBOSE: "1"
 
+  # Three of upstream's analyze validations, the ones the fork's own edits
+  # break: ktlint over the Kotlin we change in the Flutter Gradle plugin and
+  # dart format over every Dart file. The rest of the shard runs only in
+  # shorebird_release_tests.yml, at 17 minutes against about 8 for these
+  # three. Unconditional rather than behind changes, because the format
+  # validation reads dev/, examples/ and docs/, which that filter leaves out.
+  analyze-lint-format:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    name: 🧹 Kotlin Lint and Dart Format
+
+    env:
+      # Upstream's bots set these. The tool skips its analytics and
+      # first-run messages.
+      BOT: "true"
+      FLUTTER_SUPPRESS_ANALYTICS: "true"
+
+    steps:
+      - name: 📚 Git Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The tool reads its version from tags.
+          fetch-depth: 0
+          persist-credentials: false
+
+      # ktlint runs on the JVM. Upstream's analyze target asks for open_jdk 21.
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: "zulu"
+          java-version: "21"
+
+      - name: 📦 ktlint
+        run: |
+          mkdir -p "$RUNNER_TEMP/ktlint-bin"
+          curl -fsSL -o "$RUNNER_TEMP/ktlint-bin/ktlint" https://github.com/ktlint/ktlint/releases/download/1.5.0/ktlint
+          echo "a16be01dcc480aab2f55f444b620142152f66e31564b3b9376506d624c28a2ad  $RUNNER_TEMP/ktlint-bin/ktlint" | sha256sum --check -
+          chmod a+x "$RUNNER_TEMP/ktlint-bin/ktlint"
+          echo "$RUNNER_TEMP/ktlint-bin" >> "$GITHUB_PATH"
+
+      - name: 🐦 Flutter (Dart SDK and engine artifacts for engine.version)
+        run: |
+          bin/flutter --version
+          echo "$GITHUB_WORKSPACE/bin" >> "$GITHUB_PATH"
+
+      - name: 🧹 Run Kotlin Lint and Dart Format Checks
+        run: |
+          bin/flutter pub get -C dev/bots
+          bin/cache/dart-sdk/bin/dart --enable-asserts dev/bots/analyze.dart --only=lint-kotlin,lint-kotlin-templates,format
+
+  # Catches a workflow GitHub would refuse to start (it fails such a
+  # workflow's runs with no jobs and no error on the PR), plus shellcheck over
+  # every run: script. Scoped to the fork's own workflows, since the other 20
+  # files in that directory are upstream's. Unconditional rather than behind
+  # changes, because that filter doesn't cover shorebird/ci/, where the config
+  # it reads lives.
+  actionlint:
+    runs-on: ubuntu-latest
+    # The image pull is the only network step; bound it so a registry stall
+    # fails fast instead of holding the required check.
+    timeout-minutes: 5
+
+    name: 🔍 Lint Workflows
+
+    steps:
+      - name: 📚 Git Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # The image bundles shellcheck. Its digest is actionlint 1.7.12. Pulled
+      # through mirror.gcr.io, Google's Docker Hub cache: anonymous Docker Hub
+      # pulls from shared runner IPs hit its rate limit. The digest pins the
+      # same image either way. Before bumping the digest, check it resolves:
+      # `docker pull mirror.gcr.io/rhysd/actionlint@sha256:<new>`.
+      - name: 🔍 Run actionlint
+        run: |
+          docker run --rm -v "${GITHUB_WORKSPACE}:/repo" --workdir /repo \
+            mirror.gcr.io/rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 \
+            -color -config-file shorebird/ci/actionlint.yaml \
+            .github/workflows/shorebird_*.yml
+
+  # The engine workflows, here rather than on their own pull_request
+  # triggers so the required `ci` check below waits on them: before, engine
+  # PRs could land with them pending or red (#316).
+  engine-tests:
+    needs: changes
+    if: needs.changes.outputs.engine_tests == 'true'
+    uses: ./.github/workflows/shorebird_engine_tests.yml
+    secrets:
+      DART_SDK_DEPLOY_KEY: ${{ secrets.DART_SDK_DEPLOY_KEY }}
+
+  ios-engine-build:
+    needs: changes
+    if: needs.changes.outputs.ios_engine == 'true'
+    uses: ./.github/workflows/shorebird_ios_engine_build.yml
+    secrets:
+      DART_SDK_DEPLOY_KEY: ${{ secrets.DART_SDK_DEPLOY_KEY }}
+
+  android-engine-build:
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
+    uses: ./.github/workflows/shorebird_android_engine_build.yml
+    secrets:
+      DART_SDK_DEPLOY_KEY: ${{ secrets.DART_SDK_DEPLOY_KEY }}
+
   # Aggregator required by branch protection on shorebird/dev so the rule can
   # list a single context ("ci") instead of every matrix-expanded job above.
+  # Skipped jobs (see changes) pass it.
   ci:
     if: always()
     needs:
+      - changes
       - flutter-tools-tests
       - shorebird-android-tests
       - shorebird-ios-tests
       - shorebird-macos-android-smoke-test
+      - analyze-lint-format
+      - actionlint
+      - engine-tests
+      - ios-engine-build
+      - android-engine-build
     runs-on: ubuntu-latest
     steps:
       - if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}

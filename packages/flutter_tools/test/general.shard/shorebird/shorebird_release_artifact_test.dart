@@ -243,9 +243,9 @@ void main() {
       final int tail = yaml.indexOf(kShorebirdBuildManifestKey);
       final String head = yaml.substring(0, tail);
       final List<String> parts = yaml.trimRight().split(' ').last.split('.');
-      final manifest =
-          jsonDecode(utf8.decode(base64Url.decode(base64Url.normalize(parts[1]))))
-              as Map<String, Object?>;
+      final manifest = jsonDecode(
+        utf8.decode(base64Url.decode(base64Url.normalize(parts[1]))),
+      ) as Map<String, Object?>;
       String b64(List<int> bytes) => base64Url.encode(bytes).replaceAll('=', '');
       for (final invalid in <String>[
         'auto_update: maybe',
@@ -999,7 +999,7 @@ void main() {
         expect(processManager.hasRemainingExpectations, isFalse);
       },
       overrides: <Type, Generator>{
-        AndroidSdk: () => AndroidSdk(fs.directory(sdk), fileSystem: fs),
+        AndroidSdk: () => AndroidSdk(fs.directory(sdk)),
         FileSystem: () => fs,
         Java: () => FakeJava(binary: java),
         Platform: () => FakePlatform(operatingSystem: 'windows'),
@@ -1236,10 +1236,10 @@ void main() {
       ),
       image,
     );
-    final String baselinePath = '/spki-baseline.so';
+    const baselinePath = '/spki-baseline.so';
     final Uint8List baseline = _elf(0x3e, salt: 1);
     write(baselinePath, baseline);
-    final String selectionFile = '/spki-selection.json';
+    const selectionFile = '/spki-selection.json';
     const appId = '00000000-0000-4000-8000-000000000001';
     write(
       selectionFile,
