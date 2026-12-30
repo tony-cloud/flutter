@@ -14,7 +14,7 @@ vars = {
   'flutter_git': 'https://flutter.googlesource.com',
   'skia_git': 'https://skia.googlesource.com',
   'llvm_git': 'https://llvm.googlesource.com',
-  "dart_sdk_revision": "db9291d54e3bf8be71c6ca5f0495e90a7d05c2a8",
+  "dart_sdk_revision": "e5239acff8f2e3ec3cc2cc90aa072ae44cff5b32",
   "dart_sdk_git": "https://github.com/tony-cloud/dart-sdk.git",
   "updater_git": "https://github.com/tony-cloud/shorebird-updater.git",
   "updater_rev": "fd56a276086e729c2e882438af83e2e67c72ee85",
