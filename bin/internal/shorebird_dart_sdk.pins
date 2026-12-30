@@ -3,5 +3,5 @@
 # shorebird-workspace scripts/dart_sdk_lock.py; do not edit by hand.
 schema open-shorebird.dart-sdk-lock
 contract_version 1
-engine_revision 0b63fbb053c8792c6c45d1ffa531e65f4937d043
-dart_sdk_revision db9291d54e3bf8be71c6ca5f0495e90a7d05c2a8
+engine_revision abce8153932c84e0322803c3dfd16611150945b2
+dart_sdk_revision e5239acff8f2e3ec3cc2cc90aa072ae44cff5b32
