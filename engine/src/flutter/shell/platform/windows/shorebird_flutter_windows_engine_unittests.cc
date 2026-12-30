@@ -4,6 +4,7 @@
 
 #include "flutter/shell/platform/windows/flutter_windows_engine.h"
 
+#include <atomic>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -110,9 +111,11 @@ class ShorebirdFlutterWindowsEngineTest : public WindowsTest {
     auto updater = std::make_unique<PreparedMemoryUpdater>();
     updater_ = updater.get();
     shorebird::Updater::SetInstanceForTesting(std::move(updater));
-    auto signal = CREATE_NATIVE_ENTRY(
-        [this](Dart_NativeArguments args) { dart_entered_.Signal(); });
-    GetContext().AddNativeFunction("Signal", signal);
+    auto signal = CREATE_FFI_LAMBDA([this]() {
+      ++dart_entry_count_;
+      dart_entered_.Signal();
+    });
+    GetContext().AddFfiNativeFunction("Signal", signal);
   }
 
   void TearDown() override {
@@ -186,6 +189,7 @@ class ShorebirdFlutterWindowsEngineTest : public WindowsTest {
   fml::ScopedTemporaryDirectory temporary_;
   std::filesystem::path assets_path_;
   fml::AutoResetWaitableEvent dart_entered_;
+  std::atomic<int> dart_entry_count_{0};
   std::vector<std::string> path_loads_;
   std::vector<std::vector<uint64_t>> begin_at_path_load_;
 };
@@ -209,6 +213,7 @@ TEST_F(ShorebirdFlutterWindowsEngineTest,
   ExpectDartEntered();
   EXPECT_EQ(engine->view(kImplicitViewId), nullptr);
   engine.reset();
+  EXPECT_EQ(dart_entry_count_.load(), 1);
 
   // A recreated engine must reuse the same loaded selection after both the
   // original input lease and engine have gone. These bytes cannot load an ELF.
@@ -222,6 +227,7 @@ TEST_F(ShorebirdFlutterWindowsEngineTest,
   EXPECT_TRUE(second_lease.expired());
   ExpectDartEntered();
   engine.reset();
+  EXPECT_EQ(dart_entry_count_.load(), 2);
 
   // A returned loader refusal for an already running selection must not
   // replace it with the bundled image in another engine.
@@ -232,6 +238,7 @@ TEST_F(ShorebirdFlutterWindowsEngineTest,
   QueueBase();
   engine = BuildEngine();
   EXPECT_FALSE(engine->Run());
+  EXPECT_EQ(dart_entry_count_.load(), 2);
   EXPECT_TRUE(path_loads_.empty());
   EXPECT_FALSE(updater_->committed_base);
   EXPECT_TRUE(updater_->aborted.empty());
