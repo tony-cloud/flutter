@@ -624,7 +624,12 @@ class ShorebirdArtifactResolver {
     } else {
       return null;
     }
-    final ShorebirdArtifactCatalog catalog = await _loadCatalog(engine, origins, fetch);
+    final ShorebirdArtifactCatalog catalog = await _loadCatalog(
+      engine,
+      origins,
+      fetch,
+      offline: offline || offlineByDefault,
+    );
     final ShorebirdCatalogArtifact? artifact = catalog.artifacts[route];
     if (artifact != null) {
       final Uri resolved = artifact.custom
@@ -674,8 +679,9 @@ class ShorebirdArtifactResolver {
   Future<ShorebirdArtifactCatalog> _loadCatalog(
     String engine,
     ShorebirdArtifactOrigins origins,
-    ShorebirdFetch fetch,
-  ) async {
+    ShorebirdFetch fetch, {
+    bool offline = false,
+  }) async {
     final ShorebirdArtifactCatalog? loaded = _catalog;
     if (loaded != null && loaded.engineRevision == engine) {
       return loaded;
@@ -708,6 +714,17 @@ class ShorebirdArtifactResolver {
       catalogBytes = file.readAsBytesSync();
       final File signature = _fileSystem.file('$explicit.sig');
       signatureBytes = signature.existsSync() ? signature.readAsBytesSync() : null;
+    } else if (offline) {
+      if (cachedCatalog.existsSync()) {
+        source = cachedCatalog.path;
+        catalogBytes = cachedCatalog.readAsBytesSync();
+        signatureBytes = cachedSignature.existsSync() ? cachedSignature.readAsBytesSync() : null;
+      } else {
+        throw ShorebirdOriginException(
+          'The signed artifact catalog for engine $engine is unavailable offline. '
+          'Pre-populate the cache or set SHOREBIRD_ARTIFACT_CATALOG to a local copy.',
+        );
+      }
     } else {
       final Uri catalogUrl = Uri.parse(
         '${origins.artifactStoreUrl}/shorebird/$engine/$kShorebirdCatalogFileName',

@@ -268,6 +268,12 @@ abstract class BuildSubCommand extends FlutterCommand {
   }) {
     requiresPubspecYaml();
     usesFatalWarningsOption(verboseHelp: verboseHelp);
+    argParser.addFlag(
+      'offline',
+      negatable: false,
+      hide: !verboseHelp,
+      help: 'Use cached packages and artifacts without accessing the network.',
+    );
   }
 
   @protected

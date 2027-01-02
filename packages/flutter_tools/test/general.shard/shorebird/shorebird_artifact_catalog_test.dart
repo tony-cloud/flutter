@@ -762,6 +762,64 @@ void main() {
       expect(warnings.single, contains('using the cached verified artifact catalog'));
     });
 
+    test('SHOREBIRD_ARTIFACT_OFFLINE=1 reads cached legacy catalog without hitting network', () async {
+      final Uri url = engineUrl('https://storage.googleapis.com', 'sky_engine.zip');
+      // Populate verified cache first.
+      await resolver(
+        <String, String>{},
+      ).resolve(url, serving(kLegacyCatalog, kLegacyProdSignature));
+      fetched.clear();
+      warnings.clear();
+
+      // With SHOREBIRD_ARTIFACT_OFFLINE=1, resolve reads cache directly with zero fetch calls.
+      final ShorebirdResolvedDownload resolved = (await resolver(
+        <String, String>{'SHOREBIRD_ARTIFACT_OFFLINE': '1'},
+      ).resolve(url, serving(null, null, error: 'network must not be called')))!;
+      expect(resolved.sha256, isNotNull);
+      expect(fetched, isEmpty);
+      expect(warnings, isEmpty);
+
+      // Tampered cached catalog is still refused offline.
+      fileSystem
+          .file(
+            '$_flutterRoot/bin/cache/shorebird/artifact-catalog/$kFixtureEngine/artifact-catalog.v1.json',
+          )
+          .writeAsStringSync(kLegacyCatalog.replaceFirst('"size":3', '"size":4'));
+      await expectLater(
+        resolver(<String, String>{'SHOREBIRD_ARTIFACT_OFFLINE': '1'}).resolve(
+          url,
+          serving(null, null, error: 'network must not be called'),
+        ),
+        throwsA(
+          isA<ShorebirdOriginException>().having(
+            (e) => e.message,
+            'message',
+            contains('Refusing the artifact catalog'),
+          ),
+        ),
+      );
+      expect(fetched, isEmpty);
+
+      // Missing cached catalog fails fast offline without touching network.
+      fileSystem
+          .directory('$_flutterRoot/bin/cache/shorebird/artifact-catalog/$kFixtureEngine')
+          .deleteSync(recursive: true);
+      await expectLater(
+        resolver(<String, String>{'SHOREBIRD_ARTIFACT_OFFLINE': '1'}).resolve(
+          url,
+          serving(null, null, error: 'network must not be called'),
+        ),
+        throwsA(
+          isA<ShorebirdOriginException>().having(
+            (e) => e.message,
+            'message',
+            contains('unavailable offline'),
+          ),
+        ),
+      );
+      expect(fetched, isEmpty);
+    });
+
     test('a tampered catalog from the store is refused, not replaced by the cache', () async {
       final Uri url = engineUrl('https://storage.googleapis.com', 'sky_engine.zip');
       await resolver(

@@ -1682,11 +1682,14 @@ abstract class FlutterCommand extends Command<void> {
     project.checkForDeprecation(deprecationBehavior: deprecationBehavior);
 
     if (shouldRunPub) {
+      final bool offlinePub =
+          _cache.shorebirdOffline ||
+          (argParser.options.containsKey('offline') && boolArg('offline'));
       await pub.get(
         context: PubContext.getVerifyContext(name),
         project: project,
         checkUpToDate: cachePubGet,
-        offline: _cache.shorebirdManagedApple,
+        offline: offlinePub,
       );
     }
     return project;
